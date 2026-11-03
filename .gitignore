@@ -12,3 +12,8 @@ __pycache__/
 .DS_Store
 
 .env
+
+# Базы данных, создаются при запуске
+*.db
+*.db-wal
+*.db-shm
