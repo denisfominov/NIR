@@ -1,0 +1,81 @@
+import pytest
+
+from backend.news import fetch
+from backend.news.fetch import fetch_all, fetch_source
+from backend.news.sources import SOURCES
+
+RSS = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>T</title>
+<item><title>Rate kept at 14%</title><link>https://example.com/a</link><description>&lt;p&gt;Board decision&lt;/p&gt;</description>
+<pubDate>Fri, 11 Sep 2026 13:30:00 +0300</pubDate></item>
+<item><title>No date</title><link>https://example.com/b</link></item>
+<item><title>Over limit</title><link>https://example.com/c</link></item>
+</channel></rss>"""
+
+SOURCE = {"id": "x", "name": "Example", "url": "https://example.com/rss", "country": "KZ", "max_items": 2}
+
+
+def test_parse_items():
+    items, status = fetch_source(SOURCE, get=lambda url: RSS)
+    assert status == {"source": "x", "ok": True, "items": 2, "error": None}
+    a, b = items
+    assert (a["title"], a["url"], a["country"], a["source"]) == ("Rate kept at 14%", "https://example.com/a", "KZ", "Example")
+    assert a["published_at"] == "2026-09-11T10:30:00+00:00"
+    assert a["summary"] == "<p>Board decision</p>"
+    assert b["published_at"] is None and b["fetched_at"]
+    assert a["id"] != b["id"]
+
+
+def test_failed_source_does_not_stop_others():
+    def get(url):
+        if "bad" in url:
+            raise RuntimeError("HTTP 404")
+        return RSS
+    items, statuses = fetch_all([SOURCE, {**SOURCE, "id": "bad", "url": "https://bad.example.com"}], get=get)
+    assert len(items) == 2
+    assert statuses[1] == {"source": "bad", "ok": False, "items": 0, "error": "HTTP 404"}
+
+
+class Response:
+    def __init__(self, status_code, content=b""):
+        self.status_code = status_code
+        self.content = content
+
+
+def fake_get(monkeypatch, *responses):
+    calls = []
+
+    def get(url, **kwargs):
+        calls.append(kwargs["headers"]["User-Agent"])
+        answer = responses[len(calls) - 1]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(fetch.httpx, "get", get)
+    return calls
+
+
+def test_download_retries_server_error(monkeypatch):
+    calls = fake_get(monkeypatch, Response(503), Response(200, RSS))
+    assert fetch.download("https://example.com/rss") == RSS
+    assert calls == [fetch.USER_AGENT] * 2
+
+
+def test_download_does_not_retry_client_error(monkeypatch):
+    calls = fake_get(monkeypatch, Response(404))
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        fetch.download("https://example.com/rss")
+    assert len(calls) == 1
+
+
+def test_download_reports_network_error(monkeypatch):
+    error = fetch.httpx.ConnectError("refused")
+    fake_get(monkeypatch, error, error)
+    with pytest.raises(RuntimeError, match="network: ConnectError"):
+        fetch.download("https://example.com/rss")
+
+
+def test_sources_have_unique_ids_and_https_urls():
+    ids = [s["id"] for s in SOURCES]
+    assert len(ids) == len(set(ids))
+    assert all(s["url"].startswith("https://") for s in SOURCES)
