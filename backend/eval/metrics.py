@@ -59,3 +59,25 @@ def bootstrap_interval(values: Sequence[float], level: float = 0.95, samples: in
     tail = (1 - level) / 2 * 100
     low, high = np.percentile(stats, [tail, 100 - tail])
     return float(low), float(high)
+
+
+def paired_permutation_test(first: Sequence[float], second: Sequence[float], samples: int = 10_000,
+                            seed: int = 0) -> float:
+    """Двусторонний p-value для разницы средних двух методов на одних и тех же компаниях.
+
+    Для каждой компании берется разница метрик. Если методы равноценны, знак каждой разницы случаен, поэтому
+    знаки переворачиваются наугад и считается, как часто средняя разница по модулю не меньше наблюдаемой.
+    """
+    a = np.asarray(first, dtype=float)
+    b = np.asarray(second, dtype=float)
+    if a.shape != b.shape:
+        raise ValueError("у методов должны быть метрики по одним и тем же компаниям")
+    if a.size == 0:
+        raise ValueError("нет значений для теста")
+    diffs = a - b
+    observed = abs(diffs.mean())
+    rng = np.random.default_rng(seed)
+    signs = rng.choice([-1.0, 1.0], size=(samples, diffs.size))
+    extreme = np.count_nonzero(np.abs((signs * diffs).mean(axis=1)) >= observed - 1e-12)
+    # +1 в числителе и знаменателе: наблюдаемая разметка знаков тоже одна из возможных, p-value не бывает нулевым
+    return float((extreme + 1) / (samples + 1))

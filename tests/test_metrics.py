@@ -2,7 +2,8 @@ import math
 
 import pytest
 
-from backend.eval.metrics import bootstrap_interval, dcg, ndcg_at_k, precision_at_k, recall_at_k
+from backend.eval.metrics import (bootstrap_interval, dcg, ndcg_at_k, paired_permutation_test, precision_at_k,
+                                  recall_at_k)
 
 
 def test_dcg_discounts_by_position():
@@ -64,3 +65,30 @@ def test_bootstrap_of_constant_values_is_a_point():
 def test_bootstrap_needs_values():
     with pytest.raises(ValueError):
         bootstrap_interval([])
+
+
+def test_permutation_test_sees_consistent_gain():
+    better = [0.6, 0.7, 0.55, 0.8, 0.65, 0.7, 0.6, 0.75, 0.68, 0.72]
+    worse = [value - 0.1 for value in better]
+    # все 10 разниц одного знака: точный p-value = 2 / 2**10, приближение не может быть меньше 1 / (samples + 1)
+    assert paired_permutation_test(better, worse, samples=5000) < 0.01
+
+
+def test_permutation_test_without_difference():
+    values = [0.3, 0.5, 0.7, 0.4]
+    assert paired_permutation_test(values, values, samples=1000) == 1.0
+
+
+def test_permutation_test_mixed_signs_is_not_significant():
+    first = [0.5, 0.4, 0.6, 0.3, 0.55, 0.45]
+    second = [0.4, 0.5, 0.5, 0.4, 0.45, 0.55]
+    assert paired_permutation_test(first, second, samples=2000) > 0.3
+
+
+def test_permutation_test_repeats_with_seed_and_checks_input():
+    a, b = [0.1, 0.4, 0.3], [0.2, 0.2, 0.1]
+    assert paired_permutation_test(a, b, seed=3) == paired_permutation_test(a, b, seed=3)
+    with pytest.raises(ValueError):
+        paired_permutation_test([0.1], [0.1, 0.2])
+    with pytest.raises(ValueError):
+        paired_permutation_test([], [])
