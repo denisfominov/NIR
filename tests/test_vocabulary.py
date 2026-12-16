@@ -34,3 +34,17 @@ def test_industry_factors_are_topics():
     topics = load()["topics"]
     for key, entry in load()["industries"].items():
         assert entry["factors"] and set(entry["factors"]) <= topics.keys(), key
+
+
+def test_industry_words_have_no_company_names():
+    # название компании ищется по ее профилю, иначе новость об одной компании попадала бы в отрасль всех остальных
+    companies = {"газпром", "лукойл", "северсталь", "норникель", "магнит", "x5", "яндекс", "камаз", "русгидро",
+                 "сбербанк"}
+    for key, entry in load()["industries"].items():
+        assert not companies & set(entry["words"]), key
+
+
+def test_no_ambiguous_steel_word():
+    # «прокат» без уточнения – это и прокат стали, и прокат фильмов
+    assert "прокат" not in load()["industries"]["metals_mining"]["words"]
+    assert "прокат" not in load()["topics"]["commodities:metals"]["words"]
