@@ -60,6 +60,19 @@ uv run python -m backend.news.schedule --minutes 30
 новости, где компания названа; M1 – BM25 по словам профиля. Срез новостей (`backend/eval/slice.py`) делится на dev
 и test по времени, в репозиторий идет манифест среза без текстов новостей.
 
+## Эксперимент
+
+```bash
+uv run python -m backend.eval.run slice --start 2026-12-15 --boundary 2026-12-29 --end 2027-01-12
+uv run python -m backend.eval.run pool --set dev
+uv run python -m backend.eval.run report --set dev
+```
+
+`slice` делит новости из локальной базы на dev и test по времени и пишет манифесты в `data/slices/`. `pool`
+прогоняет все методы по каждой компании и добавляет объединение их первых десяти новостей в файлы разметки
+`data/labels/<набор>/`. Протокол разметки – `data/labels/README.md`. `report` считает метрики по размеченным парам
+и пишет таблицу в `results/<набор>.md`.
+
 ## Тесты
 
 ```bash

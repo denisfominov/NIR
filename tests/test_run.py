@@ -1,0 +1,79 @@
+from datetime import datetime, timezone
+
+import pytest
+
+from backend.company.schema import CompanyProfile
+from backend.eval import run
+from backend.eval.labels import read_rows, set_label
+from backend.news.store import connect, regroup, save_items
+
+
+def at(day, hour=12):
+    return datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+
+
+def raw(id, title, day):
+    t = at(day).isoformat()
+    return {"id": id, "source_id": "tass", "source": "TASS", "country": "RU", "official": False,
+            "url": f"https://tass.example/{id}", "title": title, "summary": "", "body": "", "has_text": False,
+            "published_at": t, "fetched_at": t}
+
+
+COMPANY = CompanyProfile.model_validate({
+    "id": "fert", "name": "Тестагро", "size": "large", "okved": "20.15", "region": "Москва",
+    "products": [{"value": "удобрения", "source": "s", "terms": ["фосфорные удобрения"]}],
+    "sources": [{"id": "s", "title": "Отчет", "url": "https://example.org", "accessed": "2026-12-14"}],
+})
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    db = tmp_path / "news.db"
+    conn = connect(db)
+    save_items(conn, [
+        raw("n1", "Тестагро открыла новый завод", 15),
+        raw("n2", "Цены на фосфорные удобрения выросли", 16),
+        raw("n3", "Прогноз погоды на выходные", 17),
+        raw("n4", "Тестагро отчиталась о продажах", 20),
+    ])
+    regroup(conn)
+    conn.commit()
+    monkeypatch.setattr(run, "SLICES", tmp_path / "slices")
+    monkeypatch.setattr(run, "LABELS", tmp_path / "labels")
+    monkeypatch.setattr(run, "RESULTS", tmp_path / "results")
+    monkeypatch.setattr(run, "load_profiles", lambda: {"fert": COMPANY})
+    return db, tmp_path
+
+
+def test_slice_pool_label_and_report(setup):
+    db, root = setup
+    assert run.make_slices(at(15, 0), at(19, 0), at(22, 0), db) == {"dev": 3, "test": 1}
+
+    added = run.pool_set("dev", depth=10, db=db)
+    rows = read_rows(root / "labels" / "dev" / "fert.csv")
+    assert added == {"fert": 3} and sorted(r["news_id"] for r in rows) == ["n1", "n2", "n3"]
+    assert run.pool_set("dev", depth=10, db=db) == {"fert": 0}
+
+    path = root / "labels" / "dev" / "fert.csv"
+    set_label(path, "n1", 2)
+    set_label(path, "n2", 3)
+    set_label(path, "n3", 0)
+    text = run.report("dev", db).read_text(encoding="utf-8")
+    assert "размеченных пар: 3" in text
+    m3 = next(line for line in text.splitlines() if line.startswith("| M3 профиль"))
+    m0 = next(line for line in text.splitlines() if line.startswith("| M0 свежесть"))
+    # профиль ставит удобрения и компанию выше прогноза погоды, свежесть – наоборот
+    assert float(m3.split("|")[2]) > float(m0.split("|")[2])
+
+
+def test_evaluate_skips_companies_without_labels():
+    ranked = {"a": {"m": ["x", "y"]}, "b": {"m": ["z"]}}
+    table = run.evaluate(ranked, {"a": {"x": 3}})
+    assert table["m"]["companies"] == ["a"] and table["m"]["nDCG@10"] == [1.0]
+
+
+def test_cli_parses_commands(monkeypatch):
+    calls = []
+    monkeypatch.setattr(run, "make_slices", lambda *args: calls.append(args) or {"dev": 0, "test": 0})
+    run.main(["slice", "--start", "2026-12-15", "--boundary", "2026-12-29", "--end", "2027-01-12"])
+    assert calls[0][1] == datetime(2026, 12, 29, tzinfo=timezone.utc)
