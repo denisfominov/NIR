@@ -1,0 +1,57 @@
+{
+  "id": "positive",
+  "name": "Positive Technologies",
+  "aliases": [
+    "Позитив Текнолоджиз",
+    "Группа Позитив",
+    "Positive"
+  ],
+  "ticker": "POSI",
+  "size": "large",
+  "okved": "62.01",
+  "region": "Москва",
+  "description": "Разработчик программ для информационной безопасности.",
+  "products": [
+    {
+      "value": "системы кибербезопасности MaxPatrol SIEM, MaxPatrol VM, PT Sandbox и другие",
+      "source": "wiki",
+      "terms": [
+        "кибербезопасность",
+        "информационная безопасность",
+        "siem",
+        "хакерская атака",
+        "кибератака",
+        "уязвимость"
+      ]
+    }
+  ],
+  "customers": [
+    {
+      "value": "более 2000 клиентов, в том числе 80% крупнейших российских компаний",
+      "source": "wiki",
+      "terms": [
+        "защита инфраструктуры"
+      ]
+    }
+  ],
+  "topics": [
+    {
+      "key": "it_regulation",
+      "reason": "спрос растет от требований к защите информации",
+      "source": "wiki"
+    },
+    {
+      "key": "sanctions",
+      "reason": "под санкциями США с 2021 года",
+      "source": "wiki"
+    }
+  ],
+  "sources": [
+    {
+      "id": "wiki",
+      "title": "Positive Technologies – Википедия",
+      "url": "https://ru.wikipedia.org/wiki/Positive_Technologies",
+      "accessed": "2026-12-14"
+    }
+  ]
+}

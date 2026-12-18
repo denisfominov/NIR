@@ -1,0 +1,52 @@
+{
+  "id": "sovcomflot",
+  "name": "Совкомфлот",
+  "aliases": [
+    "ПАО «Совкомфлот»",
+    "Новошип",
+    "Sovcomflot"
+  ],
+  "ticker": "FLOT",
+  "size": "large",
+  "okved": "50.20",
+  "region": "Санкт-Петербург",
+  "description": "Морские перевозки, один из крупнейших танкерных перевозчиков.",
+  "products": [
+    {
+      "value": "морские перевозки нефти и газа танкерным флотом",
+      "source": "wiki",
+      "terms": [
+        "танкер",
+        "танкерный флот",
+        "морские перевозки нефти",
+        "газовоз",
+        "фрахт"
+      ]
+    }
+  ],
+  "topics": [
+    {
+      "key": "sanctions",
+      "reason": "под санкциями ЕС, США и других стран",
+      "source": "wiki"
+    },
+    {
+      "key": "commodities:oil_gas",
+      "reason": "перевозит нефть и газ",
+      "source": "wiki"
+    },
+    {
+      "key": "logistics",
+      "reason": "ставки фрахта определяют выручку",
+      "source": "wiki"
+    }
+  ],
+  "sources": [
+    {
+      "id": "wiki",
+      "title": "Совкомфлот – Википедия",
+      "url": "https://ru.wikipedia.org/wiki/Совкомфлот",
+      "accessed": "2026-12-14"
+    }
+  ]
+}

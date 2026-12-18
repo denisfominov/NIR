@@ -1,0 +1,61 @@
+{
+  "id": "headhunter",
+  "name": "HeadHunter",
+  "aliases": [
+    "hh.ru",
+    "Хедхантер",
+    "Zarplata.ru"
+  ],
+  "ticker": "HEAD",
+  "size": "large",
+  "okved": "63.12",
+  "okved_extra": [
+    "78.10"
+  ],
+  "region": "Москва",
+  "description": "Онлайн-рекрутинг: сайт hh.ru, Zarplata.ru, CRM для подбора Talantix, сеть «Сетка».",
+  "products": [
+    {
+      "value": "сервис поиска работы и сотрудников hh.ru: 84 млн резюме, 1,19 млн вакансий",
+      "source": "wiki",
+      "terms": [
+        "вакансии",
+        "резюме",
+        "поиск работы",
+        "подбор персонала",
+        "работодатели"
+      ]
+    }
+  ],
+  "markets": [
+    {
+      "value": "Россия, Беларусь, Казахстан",
+      "source": "wiki",
+      "terms": []
+    }
+  ],
+  "countries": [
+    "БЕЛАРУСЬ",
+    "КАЗАХСТАН"
+  ],
+  "topics": [
+    {
+      "key": "labor_market",
+      "reason": "выручка зависит от того, сколько вакансий публикуют работодатели",
+      "source": "wiki"
+    },
+    {
+      "key": "consumer_demand",
+      "reason": "найм растет вместе с экономикой",
+      "source": "wiki"
+    }
+  ],
+  "sources": [
+    {
+      "id": "wiki",
+      "title": "HeadHunter – Википедия",
+      "url": "https://ru.wikipedia.org/wiki/HeadHunter",
+      "accessed": "2026-12-14"
+    }
+  ]
+}
