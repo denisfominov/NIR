@@ -37,12 +37,16 @@ class Source(BaseModel):
 
 
 class Fact(BaseModel):
-    """Утверждение о компании и источник, где оно написано."""
+    """Утверждение о компании, источник, где оно написано, и короткие фразы для поиска в новостях.
+
+    `value` – текст для человека, `terms` – то, что ищется в новости («апатитовый концентрат», «NPK»).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     value: str = Field(min_length=1)
     source: str
+    terms: list[str] = []
 
 
 class Topic(BaseModel):
