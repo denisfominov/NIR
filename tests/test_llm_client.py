@@ -1,0 +1,65 @@
+import json
+
+import httpx
+import pytest
+
+from backend.config import Settings
+from backend.llm.client import CachedClient, HttpClient, LLMUnavailable, OffClient, make_client, parse_json
+
+MESSAGES = [{"role": "user", "content": "Привет"}]
+
+
+def server(answer="{\"links\": []}", status=200):
+    seen = []
+
+    def handle(request):
+        seen.append(json.loads(request.content))
+        if status != 200:
+            return httpx.Response(status)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    return httpx.MockTransport(handle), seen
+
+
+def test_http_client_sends_deterministic_json_request():
+    transport, seen = server()
+    client = HttpClient("http://llm.local/v1/", "test-model", transport=transport)
+    assert client.chat(MESSAGES) == "{\"links\": []}"
+    assert seen[0]["model"] == "test-model" and seen[0]["temperature"] == 0 and seen[0]["seed"] == 0
+    assert seen[0]["response_format"] == {"type": "json_object"}
+
+
+def test_http_errors_become_unavailable():
+    transport, _ = server(status=500)
+    with pytest.raises(LLMUnavailable):
+        HttpClient("http://llm.local/v1", "m", transport=transport).chat(MESSAGES)
+    with pytest.raises(LLMUnavailable):
+        OffClient().chat(MESSAGES)
+
+
+def test_cache_answers_repeated_questions_without_the_model(tmp_path):
+    transport, seen = server()
+    client = CachedClient(HttpClient("http://llm.local/v1", "m", transport=transport), tmp_path / "cache.db")
+    client.chat(MESSAGES)
+    client.chat(MESSAGES)
+    again = CachedClient(HttpClient("http://llm.local/v1", "m", transport=transport), tmp_path / "cache.db")
+    again.chat(MESSAGES)
+    assert len(seen) == 1 and client.calls == 1 and client.hits == 1 and again.hits == 1
+    other = [{"role": "user", "content": "Другой вопрос"}]
+    client.chat(other)
+    assert len(seen) == 2
+
+
+def test_make_client_by_settings(tmp_path):
+    assert isinstance(make_client(Settings(llm_backend="off")), OffClient)
+    cached = make_client(Settings(_env_file=None, llm_backend="openai", llm_model="test-model",
+                                  llm_cache_path=tmp_path / "c.db"))
+    assert isinstance(cached, CachedClient) and cached.model == "test-model"
+    with pytest.raises(ValueError):
+        make_client(Settings(llm_backend="magic"))
+
+
+def test_parse_json_tolerates_code_fences_and_garbage():
+    assert parse_json("```json\n{\"a\": 1}\n```") == {"a": 1}
+    assert parse_json("не json") == {}
+    assert parse_json("[1, 2]") == {}

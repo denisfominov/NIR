@@ -12,6 +12,13 @@ class Settings(BaseSettings):
     company_data_dir: Path = REPO_ROOT / "data"
     news_db_path: Path = REPO_ROOT / "news.db"
 
+    # языковая модель: off или любой OpenAI-совместимый сервер, см. backend/llm/client.py
+    llm_backend: str = "off"
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_model: str = "qwen2.5:14b-instruct"
+    llm_api_key: str = ""
+    llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
+
 
 @lru_cache
 def get_settings():
