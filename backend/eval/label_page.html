@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Разметка новостей</title>
+<style>
+  :root { --ink: #1f2328; --muted: #6a737d; --line: #d8dee4; --paper: #fbfaf7; --accent: #2f6f5e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+  header { display: flex; gap: 12px; align-items: center; padding: 10px 20px; border-bottom: 1px solid var(--line); }
+  header select { font: inherit; padding: 4px 8px; }
+  #status { color: var(--muted); margin-left: auto; }
+  main { display: grid; grid-template-columns: 360px 1fr; gap: 24px; padding: 20px; max-width: 1280px; }
+  aside { border-right: 1px solid var(--line); padding-right: 20px; }
+  h2 { margin: 0 0 4px; font-size: 18px; }
+  h3 { margin: 14px 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  ul { margin: 0; padding-left: 18px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  article h1 { font-size: 21px; line-height: 1.3; margin: 0 0 6px; }
+  .text { white-space: pre-wrap; max-height: 48vh; overflow: auto; margin-top: 10px; }
+  .grades { display: flex; gap: 8px; margin-top: 18px; }
+  .grades button { flex: 1; padding: 10px; font: inherit; border: 1px solid var(--line); background: #fff;
+                   border-radius: 6px; cursor: pointer; text-align: left; }
+  .grades button:hover { border-color: var(--accent); }
+  .grades b { display: block; font-size: 20px; color: var(--accent); }
+  input[name=note] { width: 100%; margin-top: 10px; padding: 6px 8px; font: inherit; border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<header>
+  <select id="pick"></select>
+  <span id="status"></span>
+</header>
+<main>
+  <aside id="company"></aside>
+  <article id="news"></article>
+</main>
+<script>
+const GRADES = [["0", "не касается"], ["1", "косвенно"], ["2", "заметно"], ["3", "критично"]];
+const pick = document.getElementById("pick");
+let current = null;
+
+function list(title, items) {
+  if (!items || !items.length) return "";
+  return `<h3>${title}</h3><ul>${items.map(i => `<li>${escape(i)}</li>`).join("")}</ul>`;
+}
+function escape(text) {
+  return String(text ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+}
+
+async function loadProgress() {
+  const previous = pick.value;
+  const sets = await (await fetch("/api/progress")).json();
+  pick.innerHTML = sets.map(s => `<option value="${s.set}/${s.company}">${s.set} · ${s.company} · ${s.done}/${s.total}</option>`).join("");
+  const chosen = sets.find(s => `${s.set}/${s.company}` === previous) || sets.find(s => s.done < s.total);
+  if (chosen) pick.value = `${chosen.set}/${chosen.company}`;
+}
+
+async function loadNext() {
+  const [set, company] = pick.value.split("/");
+  const data = await (await fetch(`/api/next?set=${set}&company=${company}`)).json();
+  const c = data.company;
+  document.getElementById("company").innerHTML = `<h2>${escape(c.name)}</h2>
+    <div class="meta">ОКВЭД ${escape(c.okved)} · ${escape(c.region)}</div><p>${escape(c.description)}</p>
+    ${list("Продукты", c.products)}${list("Сырье и затраты", c.inputs)}${list("Рынки", c.markets)}
+    ${list("Покупатели", c.customers)}${list("Поставщики", c.suppliers)}${list("Страны", c.countries)}
+    ${list("Чувствительна к", c.topics)}`;
+  document.getElementById("status").textContent = `осталось ${data.left} из ${data.total}`;
+  current = data.news ? {set, company, news_id: data.news.id} : null;
+  const box = document.getElementById("news");
+  if (!data.news) { box.innerHTML = "<h1>Все пары этой компании размечены</h1>"; return; }
+  const n = data.news;
+  box.innerHTML = `<h1>${escape(n.title)}</h1>
+    <div class="meta">${escape(n.source)} · ${escape(n.published_at)} · <a href="${escape(n.url)}" target="_blank" rel="noopener">источник</a></div>
+    <div class="text">${escape(n.summary)}${n.body && n.body !== n.summary ? "\n\n" + escape(n.body) : ""}</div>
+    <div class="grades">${GRADES.map(([g, label]) => `<button data-grade="${g}"><b>${g}</b>${label}</button>`).join("")}</div>
+    <input name="note" placeholder="заметка, если оценка спорная">`;
+  box.querySelectorAll("button").forEach(b => b.onclick = () => save(Number(b.dataset.grade)));
+}
+
+async function save(grade) {
+  if (!current) return;
+  const note = document.querySelector("input[name=note]").value;
+  await fetch("/api/label", {method: "POST", headers: {"Content-Type": "application/json"},
+                             body: JSON.stringify({...current, grade, note})});
+  await loadProgress();
+  await loadNext();
+}
+
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  if (["0", "1", "2", "3"].includes(e.key)) save(Number(e.key));
+});
+pick.onchange = loadNext;
+loadProgress().then(loadNext);
+</script>
+</body>
+</html>

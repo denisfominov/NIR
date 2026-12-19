@@ -73,6 +73,9 @@ uv run python -m backend.eval.run report --set dev
 `data/labels/<набор>/`. Протокол разметки – `data/labels/README.md`. `report` считает метрики по размеченным парам
 и пишет таблицу в `results/<набор>.md`.
 
+Страница разметки: `uv run uvicorn backend.eval.label_app:app --port 8010`, затем http://localhost:8010. Слева
+профиль компании, справа новость, оценка – клавишами 0–3.
+
 ## Тесты
 
 ```bash
