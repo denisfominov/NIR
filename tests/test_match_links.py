@@ -1,0 +1,108 @@
+import json
+from datetime import datetime, timezone
+
+from backend.company.schema import CompanyProfile
+from backend.match.links import LinkRanker, check, link_score, messages, normalize, profile_facts
+
+NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
+
+COMPANY = CompanyProfile.model_validate({
+    "id": "fert", "name": "Тестагро", "aliases": ["ПАО «Тестагро»"], "size": "large", "okved": "20.15",
+    "region": "Москва", "description": "Производитель удобрений", "countries": ["ИНДИЯ"],
+    "products": [{"value": "фосфорные удобрения", "source": "s", "terms": ["фосфорные удобрения"]}],
+    "inputs": [{"value": "аммиак", "source": "s", "terms": ["аммиак"]}],
+    "topics": [{"key": "fx", "reason": "экспортер", "source": "s"}],
+    "sources": [{"id": "s", "title": "Отчет", "url": "https://example.org", "accessed": "2026-12-14"}],
+})
+
+ITEM = {"id": "n1", "title": "Цены на «фосфорные удобрения» выросли",
+        "summary": "Индия закупит больше удобрений. Аммиак подешевел на 5%.",
+        "published_at": "2026-12-16T00:00:00+00:00"}
+
+
+class FakeModel:
+    model = "fake"
+
+    def __init__(self, answers):
+        self.answers = answers
+        self.asked = []
+
+    def chat(self, messages):
+        self.asked.append(messages)
+        news = messages[1]["content"].split("Новость:\n", 1)[1]
+        return json.dumps(self.answers.get(news.split("\n")[0], {"links": []}), ensure_ascii=False)
+
+
+def test_fact_ids_are_unique_and_short():
+    ids = [fact.id for fact in profile_facts(COMPANY)]
+    assert ids == ["n1", "o1", "p1", "r1", "t1", "g1", "g2"]
+
+
+def test_prompt_contains_facts_and_news():
+    system, user = messages(COMPANY, ITEM)
+    assert "цитат" in system["content"]
+    assert "p1 – продукт: фосфорные удобрения" in user["content"] and ITEM["title"] in user["content"]
+
+
+def test_normalize_quotes_case_and_spaces():
+    assert normalize("«Фосфорные»  удобрения — Ёмкость") == '"фосфорные" удобрения - емкость'
+
+
+def test_check_keeps_verified_links_and_counts_rejected():
+    answer = {"links": [
+        {"fact": "p1", "quote": "фосфорные удобрения", "why": "цена продукта"},
+        {"fact": "r1", "quote": "Аммиак подешевел на 5%."},
+        {"fact": "p1", "quote": "удобрения подорожали вдвое"},   # такой цитаты в новости нет
+        {"fact": "x9", "quote": "Индия закупит"},                  # такого факта нет
+        {"fact": "p1", "quote": "на"},                             # короче трех букв
+        "мусор",
+    ]}
+    kept, rejected = check(answer, profile_facts(COMPANY), ITEM)
+    assert [(link.fact, link.in_title) for link in kept] == [("p1", True), ("r1", False)]
+    assert rejected == {"quote_not_found": 2, "unknown_fact": 1, "format": 1}
+    kept, rejected = check(answer, profile_facts(COMPANY), ITEM, check_quotes=False)
+    assert len(kept) == 4 and rejected == {"unknown_fact": 1, "format": 1}
+
+
+def test_quote_must_be_whole_words():
+    item = {"id": "n", "title": "ПИК начал продажи", "summary": "Спикер рынка ждет простой."}
+    answer = {"links": [{"fact": "n1", "quote": "ПИК"}, {"fact": "p1", "quote": "пикер"},
+                        {"fact": "r1", "quote": "рост"}]}
+    kept, rejected = check(answer, profile_facts(COMPANY), item)
+    assert [(link.quote, link.in_title) for link in kept] == [("пик", True)]
+    assert rejected == {"quote_not_found": 2}
+
+
+def test_company_link_needs_company_name_in_quote():
+    item = {"id": "n", "title": "Акции ПАО «Тестагро» выросли", "summary": "Рынок удобрений растет."}
+    answer = {"links": [{"fact": "n1", "quote": "ПАО «Тестагро»"}, {"fact": "n1", "quote": "Рынок удобрений"}]}
+    kept, rejected = check(answer, profile_facts(COMPANY), item, company=COMPANY)
+    assert [link.quote for link in kept] == ['пао "тестагро'] and rejected == {"name_not_in_quote": 1}
+    kept, _ = check(answer, profile_facts(COMPANY), item, check_quotes=False, company=COMPANY)
+    assert len(kept) == 2
+
+
+def test_link_score_counts_kind_once_and_ignores_geo_alone():
+    kept, _ = check({"links": [{"fact": "g2", "quote": "Индия закупит"}]}, profile_facts(COMPANY), ITEM)
+    assert link_score(kept) == 0.0
+    kept, _ = check({"links": [{"fact": "p1", "quote": "фосфорные удобрения"},
+                               {"fact": "r1", "quote": "Аммиак подешевел"},
+                               {"fact": "g2", "quote": "Индия закупит"}]}, profile_facts(COMPANY), ITEM)
+    assert link_score(kept) == 2.0 * 1.5 + 0.5
+
+
+def test_ranker_asks_only_candidates_and_drops_unlinked_news():
+    items = [ITEM,
+             {"id": "n2", "title": "Аммиак в порту", "summary": "Отгрузки выросли.",
+              "published_at": "2026-12-15T00:00:00+00:00"},
+             {"id": "n3", "title": "Погода на выходные", "summary": "Будет снег.",
+              "published_at": "2026-12-16T00:00:00+00:00"}]
+    model = FakeModel({ITEM["title"]: {"links": [{"fact": "p1", "quote": "фосфорные удобрения"}]},
+                       "Аммиак в порту": {"links": [{"fact": "r1", "quote": "аммиак закончился"}]}})
+    ranker = LinkRanker(model)
+    assert ranker(COMPANY, items, NOW) == ["n1"]
+    asked = {m[1]["content"].split("Новость:\n", 1)[1].split("\n")[0] for m in model.asked}
+    assert asked == {ITEM["title"], "Аммиак в порту"}     # прогноз погоды не нашел ни M3, ни BM25
+    assert ranker.stats["proposed"] == 2 and ranker.stats["kept"] == 1
+    assert ranker.stats["rejected_quote_not_found"] == 1
+    assert LinkRanker(model, check_quotes=False)(COMPANY, items, NOW) == ["n1", "n2"]

@@ -64,6 +64,29 @@ def test_slice_pool_label_and_report(setup):
     m0 = next(line for line in text.splitlines() if line.startswith("| M0 свежесть"))
     # профиль ставит удобрения и компанию выше прогноза погоды, свежесть – наоборот
     assert float(m3.split("|")[2]) > float(m0.split("|")[2])
+    assert "## Абляция" in text and "| M3 без name" in text and "LLM_BACKEND=off" in text
+
+
+def test_report_with_model_adds_m4_and_link_stats(setup):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+
+    class Model:
+        model = "fake"
+
+        def chat(self, messages):
+            text = messages[1]["content"]
+            if "фосфорные удобрения" in text.split("Новость:", 1)[1]:
+                return '{"links": [{"fact": "p1", "quote": "фосфорные удобрения"}, {"fact": "p1", "quote": "нет"}]}'
+            return '{"links": []}'
+
+    assert run.pool_set("dev", db=db, client=Model()) == {"fert": 3}
+    for news_id, grade in (("n1", 2), ("n2", 3), ("n3", 0)):
+        set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
+    text = run.report("dev", db, client=Model()).read_text(encoding="utf-8")
+    m4 = next(line for line in text.splitlines() if line.startswith("| M4 связи LLM"))
+    assert float(m4.split("|")[2]) > 0 and "| M4 без проверки цитат" in text
+    assert "Модель: fake" in text and "цитаты нет в тексте – " in text
 
 
 def test_evaluate_skips_companies_without_labels():
