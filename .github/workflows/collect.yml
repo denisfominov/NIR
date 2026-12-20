@@ -1,23 +1,33 @@
-# Сбор новостей по расписанию, пока ноутбук со сборщиком спит. База живет в кэше Actions, каждый запуск берет
-# последнюю версию и сохраняет новую. Ручной запуск (workflow_dispatch) еще и выкладывает базу артефактом, ее
-# забирают командой `gh run download` и вливают в локальную: `uv run python -m backend.news.merge news.db`.
+# Сбор новостей в облаке, пока ноутбук со сборщиком выключен. Запуск по расписанию GitHub почти не выполнял (один
+# запуск за 6 часов при расписании раз в 10–30 минут), поэтому сбор запускается вручную на нужное число часов:
+#   gh workflow run collect.yml -f hours=10
+# или на сайте GitHub: Actions → collect → Run workflow, поле hours. Сбор идет каждые 15 минут: окно самых быстрых
+# лент (ТАСС, Интерфакс) около 3 часов. Каждые 2 часа база сохраняется в кэш Actions и запускается следующая часть на
+# оставшиеся часы, так запуск не упирается в лимит времени задачи и при сбое теряется не больше 2 часов.
+# База выкладывается артефактом, ее вливают в локальную: `uv run python -m backend.news.merge news.db`.
 name: collect
 
 on:
-  schedule:
-    # GitHub не гарантирует запуск по расписанию и под нагрузкой часть запусков пропускает: при «раз в 30 минут»
-    # за первые 6 часов прошел один запуск. Поэтому расписание чаще, чем нужно окну ТАСС и Интерфакса (около 3 часов)
-    - cron: "3,13,23,33,43,53 * * * *"
   workflow_dispatch:
+    inputs:
+      hours:
+        description: "сколько часов собирать (0 – один сбор)"
+        default: "0"
 
 concurrency:
   group: collect
   cancel-in-progress: false
 
+permissions:
+  contents: read
+  actions: write          # чтобы запустить следующую часть
+
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 150
+    env:
+      HOURS: ${{ inputs.hours }}
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -27,7 +37,15 @@ jobs:
           key: news-db-${{ github.run_id }}
           restore-keys: news-db-
       - run: uv sync --locked
-      - run: uv run python -m backend.news.store
+      - name: collect every 15 minutes for up to 2 hours
+        run: |
+          part=$(( HOURS < 2 ? HOURS : 2 ))
+          stop=$(( $(date +%s) + part * 3600 ))
+          while true; do
+            uv run python -m backend.news.store || true
+            [ "$(date +%s)" -ge "$stop" ] && break
+            sleep 900
+          done
         env:
           NEWS_DB_PATH: news.db
           LLM_BACKEND: "off"
@@ -37,8 +55,13 @@ jobs:
           path: news.db
           key: news-db-${{ github.run_id }}
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'workflow_dispatch'
+        if: always()
         with:
           name: news-db
           path: news.db
           retention-days: 3
+      - name: start the next part
+        if: ${{ fromJSON(inputs.hours) > 2 }}
+        run: gh workflow run collect.yml --ref "$GITHUB_REF_NAME" -f hours=$(( HOURS - 2 ))
+        env:
+          GH_TOKEN: ${{ github.token }}
