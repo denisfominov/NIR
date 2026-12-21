@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from backend.eval.slice import load_slice, read_manifest, restore, split_by_time, write_manifest
+from backend.eval.slice import load_slice, read_manifest, restore, split_by_time, week_of, weeks, write_manifest
 from backend.news.store import connect, regroup, save_items
 
 
@@ -61,3 +61,11 @@ def test_manifest_has_no_texts_and_restores_from_db(conn, tmp_path):
     manifest["items"].append({"id": "lost", "source_id": "x", "url": "", "title": "", "published_at": "",
                               "group_size": 1})
     assert restore(conn, manifest)[1] == ["lost"]
+
+
+def test_weeks_go_back_from_the_end():
+    assert weeks(at(15, 0), at(29, 0)) == [(at(15, 0), at(22, 0)), (at(22, 0), at(29, 0))]
+    assert weeks(at(15, 0), at(19, 0)) == [(at(15, 0), at(19, 0))]
+    assert weeks(at(10, 0), at(29, 0))[0] == (at(10, 0), at(15, 0))
+    assert week_of(at(22, 0).isoformat(), at(15, 0), at(29, 0)) == (at(22, 0), at(29, 0))
+    assert week_of(at(29, 0).isoformat(), at(15, 0), at(29, 0)) is None

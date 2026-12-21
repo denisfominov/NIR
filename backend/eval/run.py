@@ -6,13 +6,16 @@
 
 `slice` пишет манифесты `data/slices/dev.json` и `test.json`. `pool` прогоняет все методы по каждой компании и
 дописывает объединение их первых `depth` новостей в файлы разметки. `report` считает метрики по размеченным парам и
-пишет таблицу в `results/<набор>.md`: среднее по компаниям, бутстреп-интервал, p-value парного теста против M3,
+пишет таблицу в `results/<набор>.md`: среднее по лентам, бутстреп-интервал, p-value парного теста против M3,
 покрытие разметкой. Вторая таблица – абляция: M3 без одного признака и M4 без проверки цитат.
 
 Методы на языковой модели (M4) включаются, если в `.env` задан `LLM_BACKEND`. Их ответы кэшируются, поэтому пул
 и отчет по одному набору обращаются к модели один раз. Варианты абляции в пул не входят: их новости вне пула
 считаются нерелевантными, поэтому для них в таблице есть столбец покрытия.
-Лента каждой компании строится на момент конца части: методы видят все новости части, но не новости из будущего.
+Часть делится на недели (`slice.weeks`). Для каждой компании и недели строится своя лента на конец недели, все методы
+видят одни и те же новости этой недели и не видят новостей из будущего. Единица оценки – лента «компания × неделя».
+Ленты, где среди размеченных новостей нет ни одной с оценкой выше 0, в среднее не входят: nDCG у всех методов там 0,
+и такие ленты только сближают методы. Их число пишется в отчет.
 """
 
 import argparse
@@ -23,7 +26,7 @@ from pathlib import Path
 from backend.company.load import load_profiles
 from backend.config import REPO_ROOT
 from backend.eval import baselines, labels, metrics
-from backend.eval.slice import load_slice, read_manifest, restore, split_by_time, write_manifest
+from backend.eval.slice import load_slice, read_manifest, restore, split_by_time, weeks, write_manifest
 from backend.llm.client import OffClient, make_client
 from backend.match.links import PROMPT_VERSION, LinkRanker
 from backend.match.score import KINDS, Weights, rank
@@ -79,42 +82,62 @@ def make_slices(start: datetime, boundary: datetime, end: datetime, db: Path | N
     return {"dev": len(dev), "test": len(test)}
 
 
-def load_set(name: str, db: Path | None = None) -> tuple[list[dict], datetime]:
+def load_set(name: str, db: Path | None = None) -> tuple[list[dict], datetime, datetime]:
     manifest = read_manifest(SLICES / f"{name}.json")
     items, missing = restore(connect(db), manifest)
     if missing:
         print(f"нет в локальной базе: {len(missing)} новостей из {len(manifest['items'])}")
-    return items, datetime.fromisoformat(manifest["end"])
+    return items, datetime.fromisoformat(manifest["start"]), datetime.fromisoformat(manifest["end"])
 
 
-def rankings(items, now, methods=METHODS, k=10, companies=None) -> dict[str, dict[str, list[str]]]:
-    """{компания: {метод: id новостей по порядку}}."""
+def rankings(items, start, end, methods=METHODS, k=10, companies=None) -> dict[tuple, dict[str, list[str]]]:
+    """{(компания, конец недели): {метод: id новостей по порядку}}."""
     companies = companies or load_profiles()
-    return {cid: {name: method(company, items, now, k=k) for name, method in methods.items()}
-            for cid, company in companies.items()}
+    ranked = {}
+    for week_start, week_end in weeks(start, end):
+        window = [item for item in items if week_start.isoformat() <= item["published_at"] < week_end.isoformat()]
+        for cid, company in companies.items():
+            ranked[cid, f"{week_end:%Y-%m-%d}"] = {name: method(company, window, week_end, k=k)
+                                                   for name, method in methods.items()}
+    return ranked
 
 
 def pool_set(name: str, depth: int = 10, db: Path | None = None, client=None) -> dict[str, int]:
-    items, now = load_set(name, db)
+    items, start, end = load_set(name, db)
     added = {}
-    for cid, by_method in rankings(items, now, methods(client), k=depth).items():
-        pooled = labels.pool(by_method, depth=depth, seed=f"{name}:{cid}")
-        added[cid] = labels.add_to_label_file(LABELS / name / f"{cid}.csv", pooled)
+    for (cid, week), by_method in rankings(items, start, end, methods(client), k=depth).items():
+        pooled = labels.pool(by_method, depth=depth, seed=f"{name}:{cid}:{week}")
+        added[cid] = added.get(cid, 0) + labels.add_to_label_file(LABELS / name / f"{cid}.csv", pooled)
     return added
 
 
-def evaluate(ranked: dict[str, dict[str, list[str]]], judged: dict[str, dict[str, int]]) -> dict[str, dict]:
-    """Метрики по методам на компаниях, у которых есть разметка."""
-    companies = sorted(cid for cid in ranked if judged.get(cid))
+def week_labels(items, start, end, judged: dict[str, dict[str, int]]) -> dict[tuple[str, str], dict[str, int]]:
+    """Разметка компании, разложенная по неделям: в идеальную ленту недели идут только новости этой недели."""
+    week = {}
+    for week_start, week_end in weeks(start, end):
+        for item in items:
+            if week_start.isoformat() <= item["published_at"] < week_end.isoformat():
+                week[item["id"]] = f"{week_end:%Y-%m-%d}"
+    split = {}
+    for cid, grades in judged.items():
+        for news_id, grade in grades.items():
+            if news_id in week:
+                split.setdefault((cid, week[news_id]), {})[news_id] = grade
+    return split
+
+
+def evaluate(ranked: dict, judged: dict) -> dict[str, dict]:
+    """Метрики по методам на лентах, где есть хотя бы одна размеченная новость с оценкой выше 0."""
+    feeds = sorted(key for key in ranked if any(judged.get(key, {}).values()))
     table = {}
     for method in next(iter(ranked.values())):
-        per_company = {
-            "nDCG@10": [metrics.ndcg_at_k(ranked[cid][method], judged[cid], 10) for cid in companies],
-            "P@10": [metrics.precision_at_k(ranked[cid][method], judged[cid], 10) for cid in companies],
-            "покрытие": [sum(news_id in judged[cid] for news_id in ranked[cid][method][:10])
-                         / max(len(ranked[cid][method][:10]), 1) for cid in companies],
+        per_feed = {
+            "nDCG@10": [metrics.ndcg_at_k(ranked[key][method], judged[key], 10) for key in feeds],
+            "P@10": [metrics.precision_at_k(ranked[key][method], judged[key], 10) for key in feeds],
+            "покрытие": [sum(news_id in judged[key] for news_id in ranked[key][method][:10])
+                         / max(len(ranked[key][method][:10]), 1) for key in feeds],
         }
-        table[method] = {"companies": companies, **per_company}
+        table[method] = {"feeds": feeds, **per_feed}
     return table
 
 
@@ -149,15 +172,19 @@ def llm_note(found: dict[str, Method], client) -> str:
 
 
 def report(name: str, db: Path | None = None, client=None) -> Path:
-    items, now = load_set(name, db)
-    judged = {path.stem: labels.read_labels(path) for path in sorted((LABELS / name).glob("*.csv"))}
+    items, start, end = load_set(name, db)
+    by_company = {path.stem: labels.read_labels(path) for path in sorted((LABELS / name).glob("*.csv"))}
+    judged = week_labels(items, start, end, by_company)
     main_methods, variants = methods(client), ablation(client)
-    table = evaluate(rankings(items, now, main_methods), judged)
-    variant_table = evaluate(rankings(items, now, {REFERENCE: main_methods[REFERENCE], **variants}), judged)
-    pairs = sum(len(grades) for grades in judged.values())
-    companies = len(next(iter(table.values()))["companies"])
-    text = (f"# Результаты: {name}\n\nНовостей: {len(items)}, компаний с разметкой: {companies}, "
-            f"размеченных пар: {pairs}. Момент ленты: {now:%Y-%m-%d %H:%M} UTC.\n\n{format_table(table)}\n\n"
+    table = evaluate(rankings(items, start, end, main_methods), judged)
+    variant_table = evaluate(rankings(items, start, end, {REFERENCE: main_methods[REFERENCE], **variants}), judged)
+    pairs = sum(len(grades) for grades in by_company.values())
+    feeds = len(next(iter(table.values()))["feeds"])
+    empty = sum(1 for grades in judged.values() if grades and not any(grades.values()))
+    week_ends = ", ".join(f"{week_end:%d.%m}" for _, week_end in weeks(start, end))
+    text = (f"# Результаты: {name}\n\nНовостей: {len(items)}, размеченных пар: {pairs}. Ленты строятся на конец "
+            f"каждой недели ({week_ends}). Лент «компания × неделя» в оценке: {feeds}, исключено лент без "
+            f"релевантных новостей: {empty}.\n\n{format_table(table)}\n\n"
             f"## Абляция\n\n{format_table(variant_table)}\n\n{llm_note(main_methods, client)}")
     RESULTS.mkdir(exist_ok=True)
     path = RESULTS / f"{name}.md"

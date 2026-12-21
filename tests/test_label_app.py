@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from backend.company.schema import CompanyProfile
 from backend.eval import label_app
 from backend.eval.labels import add_to_label_file, read_labels
+from backend.eval.slice import write_manifest
 from backend.news.store import connect, save_items
 
 COMPANY = CompanyProfile.model_validate({
@@ -24,7 +25,10 @@ def client(tmp_path, monkeypatch):
                        "has_text": False, "published_at": t, "fetched_at": t} for i in ("a", "b")])
     conn.commit()
     add_to_label_file(tmp_path / "labels" / "dev" / "fert.csv", ["a", "b"])
+    write_manifest([], tmp_path / "slices" / "dev.json", start="2026-12-15T00:00:00+00:00",
+                   end="2026-12-29T00:00:00+00:00")
     monkeypatch.setattr(label_app, "LABELS", tmp_path / "labels")
+    monkeypatch.setattr(label_app, "SLICES", tmp_path / "slices")
     monkeypatch.setattr(label_app, "load_profiles", lambda: {"fert": COMPANY})
     monkeypatch.setattr(label_app, "connect", lambda: connect(db))
     return TestClient(label_app.app), tmp_path
@@ -41,6 +45,7 @@ def test_next_pair_shows_company_and_news_then_saves_grade(client):
     data = app.get("/api/next", params={"set": "dev", "company": "fert"}).json()
     assert data["company"]["products"] == ["фосфорные удобрения"]
     assert data["news"]["id"] == "a" and data["left"] == 2
+    assert data["news"]["week"] == "15.12–22.12"
 
     response = app.post("/api/label", json={"set": "dev", "company": "fert", "news_id": "a", "grade": 2})
     assert response.json() == {"ok": True}

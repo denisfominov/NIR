@@ -84,5 +84,7 @@ def by_bm25(company: CompanyProfile, items, now: datetime, k: int = 10) -> list[
     query = profile_query(company)
     scored = [(index.score(query, i), item) for i, item in enumerate(items)]
     scored = [(s, item) for s, item in scored if s > 0]
-    scored.sort(key=lambda pair: (-pair[0], _published(pair[1]), pair[1]["id"]))
+    # при равном балле выше более свежая новость, как у остальных методов
+    scored.sort(key=lambda pair: (_published(pair[1]), pair[1]["id"]), reverse=True)
+    scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item["id"] for _, item in scored[:k]]

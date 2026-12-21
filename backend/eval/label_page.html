@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <title>Разметка новостей</title>
 <style>
-  :root { --ink: #1f2328; --muted: #6a737d; --line: #d8dee4; --paper: #fbfaf7; --accent: #2f6f5e; }
+  :root { --ink: #111; --muted: #666; --line: #ccc; --paper: #fff; --accent: #0b57d0; }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+  body { margin: 0; font: 14px/1.5 Arial, Helvetica, sans-serif; color: var(--ink); background: var(--paper); }
   header { display: flex; gap: 12px; align-items: center; padding: 10px 20px; border-bottom: 1px solid var(--line); }
   header select { font: inherit; padding: 4px 8px; }
   #status { color: var(--muted); margin-left: auto; }
@@ -20,7 +20,7 @@
   .text { white-space: pre-wrap; max-height: 48vh; overflow: auto; margin-top: 10px; }
   .grades { display: flex; gap: 8px; margin-top: 18px; }
   .grades button { flex: 1; padding: 10px; font: inherit; border: 1px solid var(--line); background: #fff;
-                   border-radius: 6px; cursor: pointer; text-align: left; }
+                   cursor: pointer; text-align: left; }
   .grades button:hover { border-color: var(--accent); }
   .grades b { display: block; font-size: 20px; color: var(--accent); }
   input[name=note] { width: 100%; margin-top: 10px; padding: 6px 8px; font: inherit; border: 1px solid var(--line); }
@@ -71,6 +71,7 @@ async function loadNext() {
   if (!data.news) { box.innerHTML = "<h1>Все пары этой компании размечены</h1>"; return; }
   const n = data.news;
   box.innerHTML = `<h1>${escape(n.title)}</h1>
+    ${n.week ? `<div class="meta">лента за неделю ${escape(n.week)}: важна ли новость на этой неделе</div>` : ""}
     <div class="meta">${escape(n.source)} · ${escape(n.published_at)} · <a href="${escape(n.url)}" target="_blank" rel="noopener">источник</a></div>
     <div class="text">${escape(n.summary)}${n.body && n.body !== n.summary ? "\n\n" + escape(n.body) : ""}</div>
     <div class="grades">${GRADES.map(([g, label]) => `<button data-grade="${g}"><b>${g}</b>${label}</button>`).join("")}</div>

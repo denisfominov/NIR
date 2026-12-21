@@ -10,10 +10,11 @@
 
 import json
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 MANIFEST_FIELDS = ("id", "source_id", "url", "title", "published_at", "group_size")
+WEEK = timedelta(days=7)
 
 
 def _published(row) -> str:
@@ -44,6 +45,20 @@ def split_by_time(items: list[dict], boundary: datetime) -> tuple[list[dict], li
     dev = [item for item in items if item["published_at"] < edge]
     test = [item for item in items if item["published_at"] >= edge]
     return dev, test
+
+
+def weeks(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """Недели части от конца к началу: [конец - 7 дней, конец), затем неделя раньше. Первая может быть короче."""
+    found = []
+    moment = end
+    while moment > start:
+        found.append((max(start, moment - WEEK), moment))
+        moment -= WEEK
+    return found[::-1]
+
+
+def week_of(published: str, start: datetime, end: datetime) -> tuple[datetime, datetime] | None:
+    return next(((a, b) for a, b in weeks(start, end) if a.isoformat() <= published < b.isoformat()), None)
 
 
 def write_manifest(items: list[dict], path: Path, **meta) -> None:

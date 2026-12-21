@@ -6,6 +6,7 @@
 базы. Какой метод нашел новость, не показывается.
 """
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -15,9 +16,11 @@ from pydantic import BaseModel, Field
 from backend.company.load import load_profiles
 from backend.config import REPO_ROOT
 from backend.eval import labels
+from backend.eval.slice import read_manifest, week_of
 from backend.news.store import connect
 
 LABELS = REPO_ROOT / "data" / "labels"
+SLICES = REPO_ROOT / "data" / "slices"
 PAGE = Path(__file__).with_name("label_page.html")
 
 app = FastAPI(title="Разметка новостей")
@@ -47,6 +50,16 @@ def _company_card(company) -> dict:
             "topics": [topic.reason for topic in company.topics]}
 
 
+def _week(set_name: str, published: str) -> str:
+    """Неделя ленты, в которую попала новость: оценка дается для этой недели."""
+    path = SLICES / f"{set_name}.json"
+    if not path.exists():
+        return ""
+    manifest = read_manifest(path)
+    found = week_of(published, datetime.fromisoformat(manifest["start"]), datetime.fromisoformat(manifest["end"]))
+    return f"{found[0]:%d.%m}–{found[1]:%d.%m}" if found else ""
+
+
 @app.get("/", response_class=HTMLResponse)
 def page():
     return PAGE.read_text(encoding="utf-8")
@@ -74,6 +87,7 @@ def next_pair(set: str, company: str):
     if row is None:
         raise HTTPException(404, f"новости {news_id} нет в локальной базе")
     news = {key: row[key] for key in ("id", "source", "url", "title", "summary", "body", "published_at")}
+    news["week"] = _week(set, row["published_at"] or row["fetched_at"])
     return {"company": _company_card(profile), "news": news, "left": len(todo), "total": len(rows)}
 
 

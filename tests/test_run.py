@@ -89,10 +89,21 @@ def test_report_with_model_adds_m4_and_link_stats(setup):
     assert "Модель: fake" in text and "цитаты нет в тексте – " in text
 
 
-def test_evaluate_skips_companies_without_labels():
-    ranked = {"a": {"m": ["x", "y"]}, "b": {"m": ["z"]}}
-    table = run.evaluate(ranked, {"a": {"x": 3}})
-    assert table["m"]["companies"] == ["a"] and table["m"]["nDCG@10"] == [1.0]
+def test_evaluate_skips_feeds_without_relevant_news():
+    ranked = {"a": {"m": ["x", "y"]}, "b": {"m": ["z"]}, "c": {"m": ["w"]}}
+    table = run.evaluate(ranked, {"a": {"x": 3}, "c": {"w": 0}})
+    assert table["m"]["feeds"] == ["a"] and table["m"]["nDCG@10"] == [1.0]
+
+
+def test_two_weeks_give_two_feeds_with_their_own_news(setup):
+    db, root = setup
+    run.make_slices(at(9, 0), at(23, 0), at(24, 0), db)
+    items, start, end = run.load_set("dev", db)
+    ranked = run.rankings(items, start, end, {"M3 профиль": run.METHODS["M3 профиль"]})
+    assert ranked["fert", "2026-12-16"]["M3 профиль"] == ["n1"]
+    assert ranked["fert", "2026-12-23"]["M3 профиль"] == ["n4", "n2"]
+    judged = run.week_labels(items, start, end, {"fert": {"n1": 2, "n4": 3}})
+    assert judged == {("fert", "2026-12-16"): {"n1": 2}, ("fert", "2026-12-23"): {"n4": 3}}
 
 
 def test_cli_parses_commands(monkeypatch):
