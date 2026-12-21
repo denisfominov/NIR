@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Новости для компании</title>
+<style>
+  body { margin: 0; font: 14px/1.5 Arial, Helvetica, sans-serif; color: #111; background: #fff; }
+  header { padding: 12px 24px; border-bottom: 1px solid #ccc; display: flex; gap: 12px; align-items: center; }
+  header b { font-size: 17px; margin-right: auto; }
+  select { font: inherit; padding: 3px 6px; }
+  main { max-width: 820px; margin: 0 auto; padding: 8px 24px 40px; }
+  .item { padding: 12px 0; border-bottom: 1px solid #e5e5e5; }
+  .item a { color: #0b57d0; font-size: 16px; text-decoration: none; }
+  .item a:hover { text-decoration: underline; }
+  .meta { color: #666; font-size: 12px; }
+  .why { margin-top: 4px; font-size: 12px; }
+  .why span { display: inline-block; margin: 2px 6px 0 0; padding: 1px 6px; background: #eee; border: 1px solid #ddd;
+            max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: top; }
+</style>
+</head>
+<body>
+<header>
+  <b>Новости для компании</b>
+  <select id="company"></select>
+  <select id="method"><option value="profile">по профилю</option><option value="links">через модель</option></select>
+</header>
+<main id="feed"></main>
+<script>
+const esc = t => String(t ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const company = document.getElementById("company"), method = document.getElementById("method");
+const feed = document.getElementById("feed");
+
+async function load() {
+  feed.innerHTML = "<p class=meta>Загрузка…</p>";
+  const response = await fetch(`/api/feed/${company.value}?method=${method.value}`);
+  if (!response.ok) { feed.innerHTML = `<p>${esc((await response.json()).detail)}</p>`; return; }
+  const items = await response.json();
+  const meta = n => [n.source, new Date(n.published_at).toLocaleString("ru"),
+                     n.sources > 1 ? `источников: ${n.sources}` : ""].filter(Boolean).map(esc).join(" · ");
+  const hint = w => `${w.reason}: «${w.quote}»${w.why ? " – " + w.why : ""}`;
+  const why = n => n.why.map(w => `<span title="${esc(hint(w))}">${esc(w.reason)}</span>`).join("");
+  feed.innerHTML = items.length ? items.map(n => `<div class="item">
+      <a href="${esc(n.url)}" target="_blank" rel="noopener">${esc(n.title)}</a>
+      <div class="meta">${meta(n)}</div><div class="why">${why(n)}</div>
+    </div>`).join("") : "<p>За последние трое суток подходящих новостей нет.</p>";
+}
+
+fetch("/api/companies").then(r => r.json()).then(list => {
+  company.innerHTML = list.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+  load();
+});
+company.onchange = load;
+method.onchange = load;
+</script>
+</body>
+</html>
