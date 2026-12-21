@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from ..config import get_settings
 from . import store
 
-INTERVAL_MINUTES = 30
+INTERVAL_MINUTES = 10
 
 
 def _now():

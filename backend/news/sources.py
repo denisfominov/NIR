@@ -8,7 +8,6 @@ SOURCES = [
     {"id": "rbc", "name": "RBC", "url": "https://rssexport.rbc.ru/rbcnews/news/30/full.rss", "country": "RU"},
     {"id": "rg", "name": "Rossiyskaya Gazeta", "url": "https://rg.ru/xml/index.xml", "country": "RU"},
     {"id": "izvestia", "name": "Izvestia", "url": "https://iz.ru/xml/rss/all.xml", "country": "RU"},
-    {"id": "forbes", "name": "Forbes Russia", "url": "https://www.forbes.ru/newrss.xml", "country": "RU"},
     {"id": "finam", "name": "Finam", "url": "https://www.finam.ru/analysis/conews/rsspoint/", "country": "RU"},
     {"id": "banki", "name": "Banki.ru", "url": "https://www.banki.ru/xml/news.rss", "country": "RU"},
     {"id": "retail", "name": "Retail.ru", "url": "https://www.retail.ru/rss/news/", "country": "RU"},
