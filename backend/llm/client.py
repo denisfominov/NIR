@@ -27,6 +27,11 @@ class LLMUnavailable(RuntimeError):
     """Модель выключена в настройках или сервер не отвечает."""
 
 
+# Изредка сервер обрывает ответ на одной новости (модель зацикливается). Такая новость пропускается, а несколько
+# ошибок подряд значат, что сервер недоступен, и прогон останавливается.
+MAX_ERRORS_IN_ROW = 3
+
+
 class OffClient:
     model = "off"
 
@@ -46,7 +51,8 @@ class HttpClient:
                                  transport=transport)
 
     def chat(self, messages: list[dict]) -> str:
-        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed,
+        # max_tokens обрывает зациклившийся ответ, обычный ответ в 2–3 раза короче
+        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed, "max_tokens": 800,
                 "response_format": {"type": "json_object"}}
         try:
             response = self.http.post("/chat/completions", json=body)

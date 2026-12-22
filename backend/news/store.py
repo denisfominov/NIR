@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS news_groups (
     sources TEXT NOT NULL,
     first_seen TEXT
 );
+CREATE TABLE IF NOT EXISTS translations (
+    item_id TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS collect_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,

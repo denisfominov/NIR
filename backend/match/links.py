@@ -20,7 +20,7 @@ from pathlib import Path
 
 from backend import factors, vocabulary
 from backend.company.schema import CompanyProfile
-from backend.llm.client import parse_json
+from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, parse_json
 from backend.eval.baselines import by_bm25
 from backend.match.score import Weights, freshness, matcher_for, rank
 
@@ -152,9 +152,22 @@ class LinkRanker:
         self.check_quotes = check_quotes
         self.depth = depth
         self.stats = Counter()
+        self.errors_in_row = 0
+
+    def ask(self, company: CompanyProfile, item) -> dict:
+        try:
+            answer = parse_json(self.client.chat(messages(company, item)))
+        except LLMUnavailable:
+            self.errors_in_row += 1
+            if self.errors_in_row >= MAX_ERRORS_IN_ROW:
+                raise
+            self.stats["model_errors"] += 1
+            return {}
+        self.errors_in_row = 0
+        return answer
 
     def judge(self, company: CompanyProfile, item, now: datetime) -> Judgement:
-        answer = parse_json(self.client.chat(messages(company, item)))
+        answer = self.ask(company, item)
         links, rejected = check(answer, profile_facts(company), item, self.check_quotes, company)
         self.stats["news"] += 1
         self.stats["proposed"] += len(links) + sum(rejected.values())

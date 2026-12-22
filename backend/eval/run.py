@@ -168,7 +168,8 @@ def llm_note(found: dict[str, Method], client) -> str:
             f"{stats['news']} новостям, проверку не прошли {rejected} ({rejected / proposed:.0%}): цитаты нет в "
             f"тексте – {stats['rejected_quote_not_found']}, в цитате нет названия компании – "
             f"{stats['rejected_name_not_in_quote']}, нет такого факта – {stats['rejected_unknown_fact']}, "
-            f"неверный формат – {stats['rejected_format']}.\n")
+            f"неверный формат – {stats['rejected_format']}. Ошибок сервера модели (новость пропущена): "
+            f"{stats['model_errors']}.\n")
 
 
 def report(name: str, db: Path | None = None, client=None) -> Path:

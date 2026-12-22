@@ -5,13 +5,15 @@
 на dev не видит новостей из будущего.
 
 В репозиторий кладется манифест среза: id, источник, ссылка, заголовок, дата. Тексты принадлежат изданиям и в
-манифест не попадают, их дает локальная база сборщика.
+манифест не попадают, их дает локальная база сборщика. Новости зарубежных лент читаются в переводе на русский.
 """
 
 import json
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
+
+from backend.news import translate
 
 MANIFEST_FIELDS = ("id", "source_id", "url", "title", "published_at", "group_size")
 WEEK = timedelta(days=7)
@@ -37,7 +39,7 @@ def load_slice(conn: sqlite3.Connection, start: datetime, end: datetime) -> list
         item["published_at"] = _published(row)
         item["sources"] = json.loads(item.pop("group_sources") or "[]") or [item["source"]]
         items.append(item)
-    return sorted(items, key=lambda item: (item["published_at"], item["id"]))
+    return sorted(translate.apply(conn, items), key=lambda item: (item["published_at"], item["id"]))
 
 
 def split_by_time(items: list[dict], boundary: datetime) -> tuple[list[dict], list[dict]]:
@@ -86,4 +88,4 @@ def restore(conn: sqlite3.Connection, manifest: dict) -> tuple[list[dict], list[
             items.append({**found[entry["id"]], "published_at": entry["published_at"],
                           "group_size": entry["group_size"]})
     missing = [news_id for news_id in wanted if news_id not in found]
-    return items, missing
+    return translate.apply(conn, items), missing

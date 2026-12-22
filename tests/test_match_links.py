@@ -1,7 +1,10 @@
 import json
 from datetime import datetime, timezone
 
+import pytest
+
 from backend.company.schema import CompanyProfile
+from backend.llm.client import LLMUnavailable
 from backend.match.links import LinkRanker, check, link_score, messages, normalize, profile_facts
 
 NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
@@ -106,3 +109,25 @@ def test_ranker_asks_only_candidates_and_drops_unlinked_news():
     assert ranker.stats["proposed"] == 2 and ranker.stats["kept"] == 1
     assert ranker.stats["rejected_quote_not_found"] == 1
     assert LinkRanker(model, check_quotes=False)(COMPANY, items, NOW) == ["n1", "n2"]
+
+
+class BrokenModel:
+    model = "broken"
+
+    def __init__(self, fail_titles):
+        self.fail_titles = fail_titles
+
+    def chat(self, messages):
+        if messages[1]["content"].split("Новость:\n", 1)[1].split("\n")[0] in self.fail_titles:
+            raise LLMUnavailable("500")
+        return '{"links": [{"fact": "p1", "quote": "фосфорные удобрения"}]}'
+
+
+def test_single_server_error_skips_news_and_many_stop_the_run():
+    ranker = LinkRanker(BrokenModel({"Аммиак в порту"}))
+    items = [ITEM, {"id": "n2", "title": "Аммиак в порту", "summary": "", "published_at": ITEM["published_at"]}]
+    assert ranker(COMPANY, items, NOW) == ["n1"] and ranker.stats["model_errors"] == 1
+    down = LinkRanker(BrokenModel({"a", "b", "c"}))
+    assert down.ask(COMPANY, {"title": "a"}) == {} and down.ask(COMPANY, {"title": "b"}) == {}
+    with pytest.raises(LLMUnavailable):
+        down.ask(COMPANY, {"title": "c"})

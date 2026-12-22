@@ -72,6 +72,7 @@ async function loadNext() {
   const n = data.news;
   box.innerHTML = `<h1>${escape(n.title)}</h1>
     ${n.week ? `<div class="meta">лента за неделю ${escape(n.week)}: важна ли новость на этой неделе</div>` : ""}
+    ${n.original ? `<div class="meta">перевод, оригинал: ${escape(n.original)}</div>` : ""}
     <div class="meta">${escape(n.source)} · ${escape(n.published_at)} · <a href="${escape(n.url)}" target="_blank" rel="noopener">источник</a></div>
     <div class="text">${escape(n.summary)}${n.body && n.body !== n.summary ? "\n\n" + escape(n.body) : ""}</div>
     <div class="grades">${GRADES.map(([g, label]) => `<button data-grade="${g}"><b>${g}</b>${label}</button>`).join("")}</div>

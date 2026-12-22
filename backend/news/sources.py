@@ -16,4 +16,18 @@ SOURCES = [
     {"id": "kursiv", "name": "Kursiv", "url": "https://kz.kursiv.media/feed/", "country": "KZ"},
     {"id": "belta", "name": "BelTA", "url": "https://www.belta.by/rss/all", "country": "BY"},
     {"id": "gazetauz", "name": "Gazeta.uz", "url": "https://www.gazeta.uz/ru/rss/", "country": "UZ"},
+    # зарубежные ленты на английском: санкции, сырье и решения других стран часто сначала появляются там
+    {"id": "eu_council", "name": "Council of the EU", "url": "https://www.consilium.europa.eu/en/rss/pressreleases.ashx",
+     "country": "EU", "official": True},
+    {"id": "bbc", "name": "BBC Business", "url": "https://feeds.bbci.co.uk/news/business/rss.xml", "country": "GB"},
+    {"id": "cnbc", "name": "CNBC", "url": "https://www.cnbc.com/id/10001147/device/rss/rss.html", "country": "US"},
+    {"id": "oilprice", "name": "OilPrice", "url": "https://oilprice.com/rss/main", "country": "US"},
+    {"id": "scmp", "name": "South China Morning Post", "url": "https://www.scmp.com/rss/92/feed", "country": "HK"},
+    {"id": "cgtn", "name": "CGTN Business", "url": "https://www.cgtn.com/subscribe/rss/section/business.xml",
+     "country": "CN"},
+    {"id": "et", "name": "Economic Times", "url": "https://economictimes.indiatimes.com/rssfeedsdefault.cms",
+     "country": "IN"},
 ]
+
+# ленты на английском: их заголовки и анонсы переводятся на русский (`backend/news/translate.py`)
+ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et"}
