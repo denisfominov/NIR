@@ -17,7 +17,7 @@ from backend.company.load import load_profiles
 from backend.config import REPO_ROOT
 from backend.eval import labels
 from backend.eval.slice import read_manifest, week_of
-from backend.news import translate
+from backend.news import fulltext, translate
 from backend.news.store import connect
 
 LABELS = REPO_ROOT / "data" / "labels"
@@ -88,7 +88,7 @@ def next_pair(set: str, company: str):
     row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
     if row is None:
         raise HTTPException(404, f"новости {news_id} нет в локальной базе")
-    row = translate.apply(conn, [dict(row)])[0]
+    row = translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
     news = {key: row[key] for key in ("id", "source", "url", "title", "summary", "body", "published_at")}
     news["original"] = row.get("title_original", "")
     news["week"] = _week(set, row["published_at"] or row["fetched_at"])

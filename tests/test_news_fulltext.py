@@ -1,0 +1,58 @@
+import httpx
+
+from backend.eval.slice import load_slice
+from backend.news import fulltext
+from backend.news.store import connect, regroup, save_items
+
+PAGE = """<html><head><title>x</title></head><body><nav>Главная | Рубрики | Войти</nav>
+<article><h1>Северсталь подняла цены</h1>
+<p>Компания повысила цены на горячекатаный прокат на 5% с января. Решение связано с ростом цен на руду и уголь,
+сообщили в пресс-службе металлургического комбината.</p>
+<p>Аналитики ожидают, что за Северсталью последуют другие производители стали.</p></article>
+<footer>Все права защищены</footer></body></html>"""
+
+
+def raw(id, source, title, url=None, body=""):
+    t = "2026-12-18T12:00:00+00:00"
+    return {"id": id, "source_id": source, "source": source.upper(), "country": "RU", "official": False,
+            "url": url if url is not None else f"https://example.org/{id}", "title": title, "summary": "",
+            "body": body, "has_text": bool(body), "published_at": t, "fetched_at": t}
+
+
+def fake_http(pages):
+    def handler(request):
+        page = pages.get(request.url.path.strip("/"))
+        return httpx.Response(200, html=page) if page else httpx.Response(403)
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_extract_drops_menu_and_title():
+    text = fulltext.extract(PAGE, "Северсталь подняла цены")
+    assert text.startswith("Компания повысила цены")
+    assert "Аналитики" in text and "Войти" not in text and "права защищены" not in text
+
+
+def test_fetches_only_needed_pages_once(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw("a", "kommersant", "Северсталь подняла цены"), raw("b", "vedomosti", "Закрытая страница"),
+                      raw("c", "tass", "ТАСС"), raw("d", "bbc", "English"), raw("e", "kursiv", "С текстом", body="Есть"),
+                      raw("f", "rbc", "Без ссылки", url="")])
+    http = fake_http({"a": PAGE})
+    assert fulltext.fetch_bodies(conn, http, pause=0) == {"with_text": 1, "without_text": 1}
+    statuses = dict(conn.execute("SELECT item_id, status FROM bodies").fetchall())
+    assert statuses == {"a": 200, "b": 403}
+    assert fulltext.pending(conn) == []
+
+
+def test_slice_gets_lead_from_own_page_or_group(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    # одна новость в двух лентах: главная запись – ТАСС без страницы, текст есть у Коммерсанта
+    save_items(conn, [raw("t", "tass", "Северсталь подняла цены на прокат"),
+                      raw("k", "kommersant", "Северсталь подняла цены на прокат")])
+    regroup(conn)
+    fulltext.fetch_bodies(conn, fake_http({"k": PAGE}), pause=0)
+    items = load_slice(conn, *[__import__("datetime").datetime.fromisoformat(t)
+                               for t in ("2026-12-18T00:00:00+00:00", "2026-12-19T00:00:00+00:00")])
+    assert len(items) == 1
+    assert items[0]["body"].startswith("Компания повысила цены")
+    assert len(items[0]["body"]) <= fulltext.LEAD_CHARS

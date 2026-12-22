@@ -7,7 +7,7 @@
 `slice` пишет манифесты `data/slices/dev.json` и `test.json`. `pool` прогоняет все методы по каждой компании и
 дописывает объединение их первых `depth` новостей в файлы разметки. `report` считает метрики по размеченным парам и
 пишет таблицу в `results/<набор>.md`: среднее по лентам, бутстреп-интервал, p-value парного теста против M3,
-покрытие разметкой. Вторая таблица – абляция: M3 без одного признака и M4 без проверки цитат.
+покрытие разметкой. Вторая таблица – абляция: M3 без одного признака или без текста статьи, M4 без проверки цитат.
 
 Методы на языковой модели (M4) включаются, если в `.env` задан `LLM_BACKEND`. Их ответы кэшируются, поэтому пул
 и отчет по одному набору обращаются к модели один раз. Варианты абляции в пул не входят: их новости вне пула
@@ -62,9 +62,18 @@ def methods(client=None) -> dict[str, Method]:
     return found
 
 
+def headline_only(method: Method) -> Method:
+    """Метод, который видит только заголовок и анонс: так проверяется, что дает текст статьи."""
+    def variant(company, items, now, k=10):
+        return method(company, [{**item, "body": ""} for item in items], now, k=k)
+    return variant
+
+
 def ablation(client=None) -> dict[str, Method]:
-    """Варианты для абляции: M3 без одного признака, без свежести, без бонуса заголовка; M4 без проверки цитат."""
+    """Варианты для абляции: M3 без одного признака, без свежести, без бонуса заголовка, без текста статьи;
+    M4 без проверки цитат."""
     found = {f"M3 без {kind}": by_profile(Weights().without(kind)) for kind in (*KINDS, "freshness", "title")}
+    found["M3 без текста статьи"] = headline_only(by_profile())
     if client is not None and not isinstance(client, OffClient):
         found["M4 без проверки цитат"] = LinkRanker(client, check_quotes=False)
     return found

@@ -1,0 +1,119 @@
+"""Полный текст новости со страницы издания.
+
+Большинство лент отдает только заголовок и короткий анонс, а по одному заголовку важность новости для компании
+часто не понять. Поэтому страница новости скачивается один раз, текст статьи извлекается библиотекой trafilatura
+(Barbaresi, 2021) и хранится в таблице `bodies`. При чтении среза начало статьи (`LEAD_CHARS` знаков) подставляется
+в поле `body`, его видят все методы и разметчик.
+
+    uv run python -m backend.news.fulltext --since 2026-12-15
+
+Страницы не скачиваются:
+- у зарубежных лент: текст пришлось бы переводить моделью целиком, переводятся только заголовок и анонс;
+- у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403.
+
+Если у главной записи группы повторов текста нет (например, это ТАСС), берется текст другой записи той же группы.
+"""
+
+import argparse
+import time
+from datetime import datetime, timezone
+
+import httpx
+import trafilatura
+
+from backend.news.sources import ENGLISH
+from backend.news.store import connect
+
+NO_PAGE = {"tass", "finam", "eu_council"}
+LEAD_CHARS = 1500
+PAUSE_SECONDS = 0.3
+USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per article)"
+
+
+def pending(conn, since: str = "") -> list[dict]:
+    """Новости, у которых нет текста из ленты и страница еще не скачивалась."""
+    skip = sorted(ENGLISH | NO_PAGE)
+    rows = conn.execute(
+        f"SELECT i.id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
+        f"WHERE b.item_id IS NULL AND i.body = '' AND i.url != '' AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
+        f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
+        (*skip, since)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def extract(html: str, title: str = "") -> str:
+    """Текст статьи без меню и рекламы. Заголовок и ссылки в начале текста убираются: они уже есть в записи."""
+    text = trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True) or ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    while lines and (lines[0].startswith("http") or _same_heading(lines[0], title)):
+        lines.pop(0)
+    return "\n".join(lines)
+
+
+def _same_heading(line: str, title: str) -> bool:
+    """Строка – заголовок той же новости: у издания он бывает короче или длиннее, чем в ленте."""
+    line, title = line.lower().strip(" ."), title.lower().strip(" .")
+    return bool(line and title) and (line in title or (title in line and len(line) < len(title) + 40))
+
+
+def download(http: httpx.Client, item) -> tuple[int, str]:
+    """Код ответа и текст статьи. При ошибке сети – код 0."""
+    try:
+        response = http.get(item["url"])
+    except httpx.HTTPError:
+        return 0, ""
+    if response.status_code != 200:
+        return response.status_code, ""
+    return 200, extract(response.text, item["title"])
+
+
+def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE_SECONDS, log=print) -> dict:
+    """Скачивает страницы новых новостей. Неудачная попытка тоже записывается, чтобы не повторять ее."""
+    found = failed = 0
+    for n, item in enumerate(pending(conn, since), 1):
+        status, text = download(http, item)
+        with conn:
+            conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?)",
+                         (item["id"], status, text, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+        found += bool(text)
+        failed += not text
+        if n % 200 == 0:
+            log(f"страниц {n}, с текстом {found}")
+        time.sleep(pause)
+    return {"with_text": found, "without_text": failed}
+
+
+def apply(conn, items: list[dict]) -> list[dict]:
+    """Подставляет начало статьи в `body`, если ленты дали только анонс. Сначала своя страница, потом страница
+    другой записи той же группы повторов."""
+    need = [item for item in items if not item.get("body") and item.get("source_id") not in ENGLISH]
+    own, by_group = {}, {}
+    for start in range(0, len(need), 500):
+        chunk = need[start:start + 500]
+        marks = ", ".join("?" * len(chunk))
+        own.update(conn.execute(
+            f"SELECT item_id, text FROM bodies WHERE text != '' AND item_id IN ({marks})",
+            [item["id"] for item in chunk]).fetchall())
+        groups = [item.get("group_id") or "" for item in chunk]
+        # самый длинный текст группы
+        by_group.update(conn.execute(
+            f"SELECT i.group_id, b.text FROM bodies b JOIN news_items i ON i.id = b.item_id "
+            f"WHERE b.text != '' AND i.group_id IN ({marks}) ORDER BY LENGTH(b.text)", groups).fetchall())
+    need_ids = {item["id"] for item in need}
+    result = []
+    for item in items:
+        text = own.get(item["id"]) or by_group.get(item.get("group_id") or "")
+        result.append({**item, "body": text[:LEAD_CHARS]} if text and item["id"] in need_ids else item)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Полный текст новостей со страниц изданий")
+    parser.add_argument("--since", default="", help="дата, с которой скачивать, например 2026-12-15")
+    args = parser.parse_args(argv)
+    with httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as http:
+        print(fetch_bodies(connect(), http, args.since))
+
+
+if __name__ == "__main__":
+    main()

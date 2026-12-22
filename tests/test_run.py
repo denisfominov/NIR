@@ -111,3 +111,12 @@ def test_cli_parses_commands(monkeypatch):
     monkeypatch.setattr(run, "make_slices", lambda *args: calls.append(args) or {"dev": 0, "test": 0})
     run.main(["slice", "--start", "2026-12-15", "--boundary", "2026-12-29", "--end", "2027-01-12"])
     assert calls[0][1] == datetime(2026, 12, 29, tzinfo=timezone.utc)
+
+
+def test_headline_only_variant_does_not_see_article_text():
+    items = [{**raw("a", "Рынок вырос", 16), "body": "Тестагро увеличила выпуск удобрений"},
+             {**raw("b", "Прогноз погоды", 16), "body": ""}]
+    full = run.by_profile()(COMPANY, items, at(17))
+    assert full == ["a"]
+    assert run.headline_only(run.by_profile())(COMPANY, items, at(17)) == []
+    assert "M3 без текста статьи" in run.ablation()

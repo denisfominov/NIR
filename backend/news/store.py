@@ -42,6 +42,12 @@ CREATE TABLE IF NOT EXISTS translations (
     summary TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bodies (
+    item_id TEXT PRIMARY KEY,
+    status INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS collect_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
