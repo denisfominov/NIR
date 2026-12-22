@@ -2,6 +2,11 @@
 
 Слова приводятся к начальной форме (pymorphy3), «ё» заменяется на «е». Фраза ищется как последовательность лемм,
 поэтому «ценами на сталь» находит фразу «цена на сталь».
+
+Название компании бывает обычным словом: «Победа», «Магнит», «Полюс», «Лента», «ПИК». Такое имя (`ambiguous`)
+засчитывается, только если в тексте оно похоже на имя собственное: написано с большой буквы и стоит в кавычках или
+не в начале предложения, а имя из одних заглавных букв написано заглавными. Иначе «победа хоккеистов» находила бы
+авиакомпанию «Победа».
 """
 
 import re
@@ -10,7 +15,9 @@ from functools import lru_cache
 
 import pymorphy3
 
-WORD = re.compile(r"[a-zа-яё0-9]+(?:-[a-zа-яё0-9]+)*")
+WORD = re.compile(r"[a-zа-яё0-9]+(?:-[a-zа-яё0-9]+)*", re.I)
+PROPER_TAGS = {"Name", "Surn", "Patr", "Geox", "Orgn", "Trad", "Abbr"}
+QUOTES = "«\"„“'"
 
 
 @lru_cache(maxsize=1)
@@ -24,7 +31,27 @@ def lemma(word: str) -> str:
 
 
 def words(text: str) -> list[str]:
-    return WORD.findall(text.lower())
+    return [word.lower() for word in WORD.findall(text)]
+
+
+def ambiguous(name: str) -> bool:
+    """Имя из одного слова, которое есть в словаре как обычное слово, а не как имя собственное."""
+    found = words(name)
+    if len(found) != 1:
+        return False
+    parsed = _morph().parse(found[0])[0]
+    return parsed.is_known and not PROPER_TAGS & set(re.split(r"[ ,]", str(parsed.tag)))
+
+
+def looks_proper(text: str, start: int, end: int) -> bool:
+    """Слово text[start:end] написано как имя собственное."""
+    word = text[start:end]
+    if len(word) > 1 and word.isupper():
+        return True
+    if not word[:1].isupper():
+        return False
+    before = text[:start].rstrip()
+    return bool(before) and (before[-1] in QUOTES or before[-1] not in ".!?:\n")
 
 
 def lemmas(text: str) -> list[str]:
@@ -38,26 +65,34 @@ class PhraseMatcher:
     в ленту.
     """
 
-    def __init__(self, phrases: Mapping[str, Iterable[str]]):
-        self._index: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    def __init__(self, phrases: Mapping[str, Iterable[str]], strict: Iterable[str] = ()):
+        """`strict` – фразы, которые засчитываются, только если написаны как имя собственное."""
+        strict = set(strict)
+        self._index: dict[str, list[tuple[tuple[str, ...], str, bool, bool]]] = {}
         for key, items in phrases.items():
             for phrase in items:
                 lemmatized = tuple(lemmas(phrase))
                 if lemmatized:
-                    self._index.setdefault(lemmatized[0], []).append((lemmatized, key))
+                    entry = (lemmatized, key, phrase in strict, phrase.isupper() and len(phrase) > 1)
+                    self._index.setdefault(lemmatized[0], []).append(entry)
 
     def __len__(self):
         return sum(len(entries) for entries in self._index.values())
 
     def find(self, text: str) -> dict[str, list[str]]:
-        surface = words(text)
+        spans = [match.span() for match in WORD.finditer(text)]
+        surface = [text[a:b].lower() for a, b in spans]
         tokens = [lemma(word) for word in surface]
         found: dict[str, list[str]] = {}
         for start, token in enumerate(tokens):
-            for phrase, key in self._index.get(token, ()):
-                if tuple(tokens[start:start + len(phrase)]) == phrase:
-                    fragment = " ".join(surface[start:start + len(phrase)])
-                    hits = found.setdefault(key, [])
-                    if fragment not in hits:
-                        hits.append(fragment)
+            for phrase, key, strict, upper in self._index.get(token, ()):
+                if tuple(tokens[start:start + len(phrase)]) != phrase:
+                    continue
+                a, b = spans[start]
+                if strict and not (text[a:b].isupper() if upper else looks_proper(text, a, b)):
+                    continue
+                fragment = " ".join(surface[start:start + len(phrase)])
+                hits = found.setdefault(key, [])
+                if fragment not in hits:
+                    hits.append(fragment)
         return found

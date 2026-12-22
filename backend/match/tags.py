@@ -13,7 +13,8 @@ FACTOR_KEY = {"industries": factors.industry, "topics": str, "countries": factor
 
 
 def news_text(item) -> str:
-    return " ".join(part for part in (item.get("title", ""), item.get("summary", ""), item.get("body", "")) if part)
+    # части с новой строки: так начало анонса считается началом предложения (см. `text.looks_proper`)
+    return "\n".join(part for part in (item.get("title", ""), item.get("summary", ""), item.get("body", "")) if part)
 
 
 @lru_cache(maxsize=1)

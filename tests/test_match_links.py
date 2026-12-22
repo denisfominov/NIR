@@ -131,3 +131,14 @@ def test_single_server_error_skips_news_and_many_stop_the_run():
     assert down.ask(COMPANY, {"title": "a"}) == {} and down.ask(COMPANY, {"title": "b"}) == {}
     with pytest.raises(LLMUnavailable):
         down.ask(COMPANY, {"title": "c"})
+
+
+def test_common_word_name_needs_a_proper_name_in_the_news():
+    airline = COMPANY.model_copy(update={"name": "Победа", "aliases": []})
+    answer = {"links": [{"fact": "n1", "quote": "победу"}]}
+    sport = {"id": "s", "title": "Хоккеисты отметили победу", "summary": "", "published_at": ITEM["published_at"]}
+    kept, rejected = check(answer, profile_facts(airline), sport, company=airline)
+    assert kept == [] and rejected == {"name_not_in_quote": 1}
+    flight = {**sport, "title": "Авиакомпания «Победа» открыла рейсы"}
+    kept, _ = check({"links": [{"fact": "n1", "quote": "«Победа»"}]}, profile_facts(airline), flight, company=airline)
+    assert [link.quote for link in kept] == ['победа']

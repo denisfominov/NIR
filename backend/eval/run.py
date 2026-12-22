@@ -9,7 +9,7 @@
 пишет таблицу в `results/<набор>.md`: среднее по лентам, бутстреп-интервал, p-value парного теста против M3,
 покрытие разметкой. Вторая таблица – абляция: M3 без одного признака или без текста статьи, M4 без проверки цитат.
 
-Методы на языковой модели (M4) включаются, если в `.env` задан `LLM_BACKEND`. Их ответы кэшируются, поэтому пул
+M4 включается, если в `.env` задан `LLM_BACKEND`, M2 – если задан еще и `EMBED_MODEL`. Их ответы кэшируются, поэтому пул
 и отчет по одному набору обращаются к модели один раз. Варианты абляции в пул не входят: их новости вне пула
 считаются нерелевантными, поэтому для них в таблице есть столбец покрытия.
 Часть делится на недели (`slice.weeks`). Для каждой компании и недели строится своя лента на конец недели, все методы
@@ -25,7 +25,7 @@ from pathlib import Path
 
 from backend.company.load import load_profiles
 from backend.config import REPO_ROOT
-from backend.eval import baselines, labels, metrics
+from backend.eval import baselines, dense, labels, metrics
 from backend.eval.slice import load_slice, read_manifest, restore, split_by_time, weeks, write_manifest
 from backend.llm.client import OffClient, make_client
 from backend.match.links import PROMPT_VERSION, LinkRanker
@@ -54,9 +54,11 @@ METHODS: dict[str, Method] = {
 REFERENCE = "M3 профиль"
 
 
-def methods(client=None) -> dict[str, Method]:
-    """Основные методы. M4 – если модель включена."""
+def methods(client=None, embedder=None) -> dict[str, Method]:
+    """Основные методы. M2 – если задана модель эмбеддингов, M4 – если включена языковая модель."""
     found = dict(METHODS)
+    if embedder is not None:
+        found["M2 векторы"] = dense.DenseRanker(embedder)
     if client is not None and not isinstance(client, OffClient):
         found["M4 связи LLM"] = LinkRanker(client)
     return found
@@ -111,10 +113,10 @@ def rankings(items, start, end, methods=METHODS, k=10, companies=None) -> dict[t
     return ranked
 
 
-def pool_set(name: str, depth: int = 10, db: Path | None = None, client=None) -> dict[str, int]:
+def pool_set(name: str, depth: int = 10, db: Path | None = None, client=None, embedder=None) -> dict[str, int]:
     items, start, end = load_set(name, db)
     added = {}
-    for (cid, week), by_method in rankings(items, start, end, methods(client), k=depth).items():
+    for (cid, week), by_method in rankings(items, start, end, methods(client, embedder), k=depth).items():
         pooled = labels.pool(by_method, depth=depth, seed=f"{name}:{cid}:{week}")
         added[cid] = added.get(cid, 0) + labels.add_to_label_file(LABELS / name / f"{cid}.csv", pooled)
     return added
@@ -181,11 +183,11 @@ def llm_note(found: dict[str, Method], client) -> str:
             f"{stats['model_errors']}.\n")
 
 
-def report(name: str, db: Path | None = None, client=None) -> Path:
+def report(name: str, db: Path | None = None, client=None, embedder=None) -> Path:
     items, start, end = load_set(name, db)
     by_company = {path.stem: labels.read_labels(path) for path in sorted((LABELS / name).glob("*.csv"))}
     judged = week_labels(items, start, end, by_company)
-    main_methods, variants = methods(client), ablation(client)
+    main_methods, variants = methods(client, embedder), ablation(client)
     table = evaluate(rankings(items, start, end, main_methods), judged)
     variant_table = evaluate(rankings(items, start, end, {REFERENCE: main_methods[REFERENCE], **variants}), judged)
     pairs = sum(len(grades) for grades in by_company.values())
@@ -216,10 +218,10 @@ def main(argv=None):
     if args.command == "slice":
         print(make_slices(day(args.start), day(args.boundary), day(args.end)))
     elif args.command == "pool":
-        added = pool_set(args.set, client=make_client())
+        added = pool_set(args.set, client=make_client(), embedder=dense.make_embedder())
         print(f"в разметку добавлено {sum(added.values())} пар по {len(added)} компаниям")
     else:
-        print(report(args.set, client=make_client()).read_text(encoding="utf-8"))
+        print(report(args.set, client=make_client(), embedder=dense.make_embedder()).read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

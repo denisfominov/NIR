@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     llm_model: str = "qwen2.5:14b-instruct"
     llm_api_key: str = ""
     llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
+    # модель эмбеддингов для M2 на том же сервере, пустая строка – M2 выключен, см. backend/eval/dense.py
+    embed_model: str = ""
 
 
 @lru_cache

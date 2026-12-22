@@ -20,8 +20,8 @@ from functools import lru_cache
 
 from backend import factors
 from backend.company.schema import CompanyProfile
-from backend.match.tags import news_factors
-from backend.match.text import PhraseMatcher
+from backend.match.tags import news_factors, news_text
+from backend.match.text import PhraseMatcher, ambiguous
 
 KINDS = ("name", "term", "topic", "industry", "geo")
 
@@ -65,7 +65,8 @@ class CompanyMatcher:
 
     def __init__(self, company: CompanyProfile):
         self.company = company
-        self.names = PhraseMatcher({"name": [company.name, *company.aliases]})
+        names = [company.name, *company.aliases]
+        self.names = PhraseMatcher({"name": names}, strict=[name for name in names if ambiguous(name)])
         facts = [fact for group in (company.products, company.inputs, company.markets, company.customers,
                                     company.suppliers) for fact in group]
         self.terms = PhraseMatcher({f"term:{fact.value}": fact.terms for fact in facts if fact.terms})
@@ -82,7 +83,7 @@ class CompanyMatcher:
     def evidence(self, item) -> list[Evidence]:
         title = item.get("title", "")
         title_found = {**self.names.find(title), **self.terms.find(title)}
-        text = " ".join(part for part in (title, item.get("summary", ""), item.get("body", "")) if part)
+        text = news_text(item)
         found = [Evidence("name", key, hits, key in title_found) for key, hits in self.names.find(text).items()]
         found += [Evidence("term", key, hits, key in title_found) for key, hits in self.terms.find(text).items()]
         title_factors = news_factors({"title": title})

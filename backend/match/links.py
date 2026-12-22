@@ -106,6 +106,12 @@ def contains(text: str, quote: str) -> bool:
     return bool(quote) and re.search(rf"(?<!\w){re.escape(quote)}(?!\w)", text) is not None
 
 
+def _names_in(company: CompanyProfile, text: str, quote: str) -> bool:
+    """В цитате есть имя компании, найденное в самой новости: «победа» из «победы хоккеистов» не подходит."""
+    return any(normalize(fragment) in quote for fragments in matcher_for(company).names.find(text).values()
+               for fragment in fragments)
+
+
 def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
           company: CompanyProfile | None = None) -> tuple[list[Link], Counter]:
     """Связи из ответа модели, прошедшие проверку, и счетчик отброшенных по причинам."""
@@ -124,8 +130,7 @@ def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
             rejected["unknown_fact"] += 1
         elif check_quotes and (len(quote) < MIN_QUOTE_CHARS or not contains(text_norm, quote)):
             rejected["quote_not_found"] += 1
-        elif check_quotes and fact.kind == "name" and company is not None \
-                and not matcher_for(company).names.find(quote):
+        elif check_quotes and fact.kind == "name" and company is not None and not _names_in(company, text, quote):
             rejected["name_not_in_quote"] += 1
         else:
             kept.append(Link(fact.id, fact.kind, quote, str(raw.get("why", "")), contains(title_norm, quote)))

@@ -42,5 +42,5 @@ def test_region_factor():
 
 def test_news_text_joins_title_summary_and_body():
     item = {"title": "Заголовок", "summary": "", "body": "Ключевая ставка снижена"}
-    assert news_text(item) == "Заголовок Ключевая ставка снижена"
+    assert news_text(item) == "Заголовок\nКлючевая ставка снижена"
     assert "key_rate" in news_factors(item)
