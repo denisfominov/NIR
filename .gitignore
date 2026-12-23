@@ -17,3 +17,6 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+# Обученная модель M5, пересоздается командой train
+results/*.pkl
