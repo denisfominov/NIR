@@ -2,6 +2,9 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
 <title>Разметка новостей</title>
 <style>
   :root { --ink: #111; --muted: #666; --line: #ccc; --paper: #fff; --accent: #0b57d0; }
@@ -36,7 +39,10 @@
   <article id="news"></article>
 </main>
 <script>
-const GRADES = [["0", "не касается"], ["1", "косвенно"], ["2", "заметно"], ["3", "критично"]];
+// подписи – кратко шкала из data/labels/README.md, та же, что в промпте судьи
+const GRADES = [["0", "не касается"], ["1", "отрасль в целом, статистика, биржевая сводка"],
+                ["2", "события компании, цены и спрос, регулятор, конкуренты"],
+                ["3", "санкции, авария, сделка, суд, резкий скачок цен"]];
 const pick = document.getElementById("pick");
 let current = null;
 
@@ -57,6 +63,11 @@ async function loadProgress() {
 }
 
 async function loadNext() {
+  if (!pick.value) {
+    document.getElementById("news").innerHTML =
+      "<h1>Файлов разметки нет</h1><p>Сначала постройте пул: <code>uv run python -m backend.eval.run pool --set dev</code></p>";
+    return;
+  }
   const [set, company] = pick.value.split("/");
   const data = await (await fetch(`/api/next?set=${set}&company=${company}`)).json();
   const c = data.company;

@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import httpx
 import pytest
@@ -48,6 +49,24 @@ def test_cache_answers_repeated_questions_without_the_model(tmp_path):
     other = [{"role": "user", "content": "Другой вопрос"}]
     client.chat(other)
     assert len(seen) == 2
+
+
+def test_same_question_from_two_processes_does_not_lock_the_cache(tmp_path):
+    path = tmp_path / "cache.db"
+
+    class Racing:
+        """Пока эта модель отвечает, тот же вопрос успевает ответить и записать другой процесс."""
+        model = "m"
+
+        def chat(self, messages):
+            CachedClient(HttpClient("http://llm.local/v1", "m", transport=server("первый")[0]), path).chat(messages)
+            return "второй"
+
+    assert CachedClient(Racing(), path).chat(MESSAGES) == "второй"
+    other = sqlite3.connect(path, timeout=0)                 # блокировка снята сразу
+    with other:
+        other.execute("INSERT INTO answers VALUES ('k', 'm', 'a', 't')")
+    assert other.execute("SELECT answer FROM answers WHERE key != 'k'").fetchone() == ("первый",)
 
 
 def test_make_client_by_settings(tmp_path):

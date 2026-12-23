@@ -62,7 +62,7 @@ class CachedEmbedder:
     def __init__(self, embedder, path: Path):
         self.embedder = embedder
         self.model = embedder.model
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, timeout=60)
         self.conn.execute("CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, model TEXT, vector BLOB)")
         self.memory: dict[str, np.ndarray] = {}
 

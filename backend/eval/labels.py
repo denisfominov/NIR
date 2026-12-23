@@ -94,3 +94,38 @@ def cohen_kappa(first: Sequence[int], second: Sequence[int], quadratic: bool = T
     if disagreement == 0:
         return 1.0
     return float(1 - (weights * observed).sum() / disagreement)
+
+
+REPEAT_SHARE = 0.1
+
+
+def make_repeat(folder: Path, share: float = REPEAT_SHARE, seed: str = "repeat") -> int:
+    """Повторная разметка вслепую: случайные `share` размеченных пар набора копируются без оценок в
+    `<набор>-repeat/`. Выбор воспроизводим, у каждой компании берется хотя бы одна пара."""
+    rng = random.Random(int(hashlib.sha256(seed.encode()).hexdigest(), 16))
+    target = folder.with_name(folder.name + "-repeat")
+    chosen = 0
+    for path in sorted(folder.glob("*.csv")):
+        labeled = sorted(read_labels(path))
+        if not labeled:
+            continue
+        picked = rng.sample(labeled, max(1, round(len(labeled) * share)))
+        chosen += add_to_label_file(target / path.name, picked)
+    return chosen
+
+
+def agreement(folder: Path, other: str = "repeat") -> dict[str, float]:
+    """Согласие разметки набора с `<набор>-<other>`: с повторной разметкой (`repeat`) или с выборкой человека для
+    проверки судьи (`check`). Каппа с квадратичными весами, простая каппа, доля совпадений."""
+    first, second = [], []
+    for path in sorted(folder.with_name(f"{folder.name}-{other}").glob("*.csv")):
+        original = read_labels(folder / path.name)
+        for news_id, grade in read_labels(path).items():
+            if news_id in original:
+                first.append(original[news_id])
+                second.append(grade)
+    if not first:
+        raise ValueError(f"разметка {folder.name}-{other} пуста")
+    return {"pairs": len(first), "kappa_quadratic": cohen_kappa(first, second),
+            "kappa": cohen_kappa(first, second, quadratic=False),
+            "same": sum(a == b for a, b in zip(first, second)) / len(first)}

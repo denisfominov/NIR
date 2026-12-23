@@ -1,5 +1,5 @@
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -75,3 +75,19 @@ def test_bad_answers_go_to_the_fallback_and_a_dead_server_stops_the_run(tmp_path
     save_items(conn, [raw(f"d{i}", "cnbc", f"down {i}") for i in range(9)])
     with pytest.raises(LLMUnavailable):
         translate.translate(conn, Model(), log=lambda _: None)
+
+
+def test_collector_translates_fresh_news_and_survives_without_model(tmp_path, monkeypatch):
+    conn = connect(tmp_path / "news.db")
+    now = datetime.now(timezone.utc)
+    news = [{**raw(f"n{i}", "bbc", f"Copper {i}"), "published_at": (now - timedelta(hours=i)).isoformat()}
+            for i in (1, 2, 3, 30)]
+    save_items(conn, news)
+    monkeypatch.setattr(translate, "make_clients", lambda: (Model(), None))
+    assert translate.translate_recent(conn, limit=2) == {"translated": 2, "failed": 0}
+    assert {row["item_id"] for row in conn.execute("SELECT item_id FROM translations")} == {"n1", "n2"}
+
+    def off():
+        raise LLMUnavailable("модель выключена")
+    monkeypatch.setattr(translate, "make_clients", off)
+    assert translate.translate_recent(conn) == "модель выключена"

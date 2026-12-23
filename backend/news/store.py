@@ -87,10 +87,14 @@ def save_items(conn, items):
 
 
 def recent_items(conn, days=REGROUP_DAYS):
+    """Новости за последние `days` дней и все записи их групп, даже более ранние. Если пересчитать группу только по
+    свежим записям, старые записи останутся со ссылкой на удаленную группу и выпадут из среза."""
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     rows = conn.execute(
-        "SELECT * FROM news_items WHERE COALESCE(published_at, fetched_at) >= ? OR group_id IS NULL ORDER BY id",
-        (since,)).fetchall()
+        """SELECT * FROM news_items WHERE COALESCE(published_at, fetched_at) >= ? OR group_id IS NULL
+           OR group_id IN (SELECT group_id FROM news_items WHERE COALESCE(published_at, fetched_at) >= ?)
+           ORDER BY id""",
+        (since, since)).fetchall()
     return [{**dict(r), "official": bool(r["official"]), "has_text": bool(r["has_text"])} for r in rows]
 
 
@@ -131,11 +135,13 @@ def collect(conn, fetch=fetch_all):
 
 if __name__ == "__main__":
     from .fulltext import fetch_recent
+    from .translate import translate_recent
 
     conn = connect()
     print(f"Database: {get_settings().news_db_path}")
     print(collect(conn))
     print(f"article pages: {fetch_recent(conn)}")
+    print(f"translated: {translate_recent(conn)}")
     count = lambda sql: conn.execute(sql).fetchone()[0]
     print(f"items: {count('SELECT COUNT(*) FROM news_items')}, groups: {count('SELECT COUNT(*) FROM news_groups')}, "
           f"merged groups: {count('SELECT COUNT(*) FROM news_groups WHERE size > 1')}, "

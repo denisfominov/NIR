@@ -31,3 +31,16 @@ SOURCES = [
 
 # ленты на английском: их заголовки и анонсы переводятся на русский (`backend/news/translate.py`)
 ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et"}
+
+# названия изданий для ленты: в базе остается `name` из ленты, по нему записи уже сохранены и закэшированы ответы модели
+TITLES = {"cbr": "Банк России", "interfax": "Интерфакс", "tass": "ТАСС", "prime": "ПРАЙМ", "kommersant": "Коммерсантъ",
+          "vedomosti": "Ведомости", "rbc": "РБК", "rg": "Российская газета", "izvestia": "Известия", "finam": "Финам",
+          "banki": "Банки.ру", "retail": "Retail.ru", "lenta": "Лента.ру", "gazeta": "Газета.ру", "kursiv": "Курсив",
+          "belta": "БелТА", "gazetauz": "Газета.уз", "eu_council": "Совет ЕС", "bbc": "BBC", "cnbc": "CNBC",
+          "oilprice": "OilPrice", "scmp": "South China Morning Post", "cgtn": "CGTN", "et": "Economic Times"}
+
+
+def safe_url(url: str) -> str:
+    """Ссылка на статью из ленты для страницы: только http и https. Ссылку `javascript:` из чужой RSS-ленты браузер
+    выполнил бы при нажатии."""
+    return url if str(url).lower().startswith(("http://", "https://")) else ""

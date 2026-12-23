@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     llm_backend: str = "off"
     llm_base_url: str = "http://localhost:11434/v1"
     llm_model: str = "qwen2.5:14b-instruct"
+    # модель-судья для разметки, другого семейства, чем в M4, см. backend/eval/judge.py
+    judge_model: str = "gemma2:9b"
     llm_api_key: str = ""
     llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
     # модель эмбеддингов для M2 на том же сервере, пустая строка – M2 выключен, см. backend/eval/dense.py

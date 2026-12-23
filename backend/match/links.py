@@ -1,8 +1,8 @@
 """Метод M4: языковая модель находит связи новости с фактами профиля, код проверяет каждую связь по цитате.
 
 Модель получает пронумерованные факты профиля и текст новости и возвращает список связей «факт – цитата». Связь
-принимается, только если факт с таким номером есть в профиле и цитата после нормализации (регистр, ё, кавычки,
-пробелы) дословно и целыми словами есть в тексте новости. Для факта «компания» цитата еще должна содержать ее
+принимается, только если факт с таким номером есть в профиле и цитата дословно и целыми словами есть в тексте
+новости. Регистр, «ё» и знаки между словами не различаются, форма слова различается. Для факта «компания» цитата еще должна содержать ее
 название или другое имя из профиля. Остальные связи отбрасываются и считаются в статистике: доля отброшенных
 показывает, как часто модель выдумывает. Балл считается как в M3 (`backend/match/score.py`): вид связи –
 вес, вид считается один раз, цитата из заголовка дает бонус, география без других связей дает 0, итог умножается на
@@ -23,6 +23,7 @@ from backend.company.schema import CompanyProfile
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, parse_json
 from backend.eval.baselines import by_bm25
 from backend.match.score import Weights, freshness, matcher_for, rank
+from backend.match.text import lemmas
 
 PROMPT_VERSION = "links_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
@@ -101,15 +102,28 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text))
+
+
+def _same_lemmas(text: str, quote: str) -> bool:
+    words = " ".join(lemmas(quote))
+    return bool(words) and f" {words} " in f" {' '.join(lemmas(text))} "
+
+
 def contains(text: str, quote: str) -> bool:
-    """Цитата есть в тексте целыми словами: «ПИК» не находится внутри «спикер»."""
-    return bool(quote) and re.search(rf"(?<!\w){re.escape(quote)}(?!\w)", text) is not None
+    """Цитата есть в тексте целыми словами: «ПИК» не находится внутри «спикер». Слова сравниваются дословно, знаки
+    между ними – нет: модель пропускает кавычки и дефисы («группе черкизово», «денежно кредитной»)."""
+    words = _words(quote)
+    return bool(words) and f" {words} " in f" {_words(text)} "
 
 
 def _names_in(company: CompanyProfile, text: str, quote: str) -> bool:
-    """В цитате есть имя компании, найденное в самой новости: «победа» из «победы хоккеистов» не подходит."""
-    return any(normalize(fragment) in quote for fragments in matcher_for(company).names.find(text).values()
-               for fragment in fragments)
+    """В цитате есть имя компании, найденное в самой новости: «победа» из «победы хоккеистов» не подходит. Имя и
+    цитата сравниваются по словам: сопоставитель возвращает «hh.ru» как «hh ru»."""
+    words = f" {_words(quote)} "
+    return any(f" {_words(normalize(fragment))} " in words
+               for fragments in matcher_for(company).names.find(text).values() for fragment in fragments)
 
 
 def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
@@ -128,8 +142,11 @@ def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
         quote = normalize(str(raw.get("quote", "")).strip(" .,;:\"«»"))
         if fact is None:
             rejected["unknown_fact"] += 1
-        elif check_quotes and (len(quote) < MIN_QUOTE_CHARS or not contains(text_norm, quote)):
-            rejected["quote_not_found"] += 1
+        elif check_quotes and len(quote) < MIN_QUOTE_CHARS:
+            rejected["quote_short"] += 1
+        elif check_quotes and not contains(text_norm, quote):
+            # те же слова в другой форме («нефть» при «нефти» в тексте) считаются отдельно: это не выдумка модели
+            rejected["quote_word_form" if _same_lemmas(text, quote) else "quote_not_found"] += 1
         elif check_quotes and fact.kind == "name" and company is not None and not _names_in(company, text, quote):
             rejected["name_not_in_quote"] += 1
         else:
@@ -157,6 +174,7 @@ class LinkRanker:
         self.check_quotes = check_quotes
         self.depth = depth
         self.stats = Counter()
+        self.source: dict[str, str] = {}  # откуда кандидат: M3, BM25 или оба
         self.errors_in_row = 0
 
     def ask(self, company: CompanyProfile, item) -> dict:
@@ -178,18 +196,24 @@ class LinkRanker:
         self.stats["proposed"] += len(links) + sum(rejected.values())
         self.stats["kept"] += len(links)
         self.stats.update({f"rejected_{reason}": count for reason, count in rejected.items()})
+        self.stats.update(f"kept_{link.kind}" for link in links)
         published = item.get("published_at") or item.get("fetched_at")
         score = link_score(links, self.weights) * freshness(published, now, self.weights.half_life_hours)
         return Judgement(item["id"], score, links, rejected)
 
     def candidates(self, company: CompanyProfile, items, now: datetime) -> list:
-        ids = [match.news_id for match in rank(company, items, now, k=self.depth)]
-        ids += by_bm25(company, items, now, k=self.depth)
+        profile = [match.news_id for match in rank(company, items, now, k=self.depth)]
+        lexical = by_bm25(company, items, now, k=self.depth)
+        self.source = {news_id: "both" if news_id in lexical else "m3" for news_id in profile}
+        self.source.update({news_id: "bm25" for news_id in lexical if news_id not in self.source})
         by_id = {item["id"]: item for item in items}
-        return [by_id[news_id] for news_id in dict.fromkeys(ids)]
+        return [by_id[news_id] for news_id in self.source]
 
     def rank(self, company: CompanyProfile, items, now: datetime, k: int = 10) -> list[Judgement]:
         judged = [self.judge(company, item, now) for item in self.candidates(company, items, now)]
+        for j in judged:
+            self.stats[f"candidates_{self.source[j.news_id]}"] += 1
+            self.stats[f"linked_{self.source[j.news_id]}"] += bool(j.links)
         published = {item["id"]: item.get("published_at") or item.get("fetched_at") or "" for item in items}
         judged = [j for j in judged if j.score > 0]
         judged.sort(key=lambda j: j.news_id)

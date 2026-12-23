@@ -8,6 +8,7 @@ nDCG по Järvelin, Kekäläinen (2002): выигрыш равен оценке
 """
 
 import math
+from statistics import NormalDist
 from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
@@ -81,3 +82,49 @@ def paired_permutation_test(first: Sequence[float], second: Sequence[float], sam
     extreme = np.count_nonzero(np.abs((signs * diffs).mean(axis=1)) >= observed - 1e-12)
     # +1 в числителе и знаменателе: наблюдаемая разметка знаков тоже одна из возможных, p-value не бывает нулевым
     return float((extreme + 1) / (samples + 1))
+
+
+def paired_bootstrap_difference(first: Sequence[float], second: Sequence[float], level: float = 0.95,
+                                samples: int = 10_000, seed: int = 0) -> tuple[float, float, float]:
+    """Средняя разность двух методов и ее перцентильный интервал по парному бутстрепу.
+
+    На каждом повторе выбираются одни и те же компании для обоих методов, поэтому интервал описывает разность, а не
+    два отдельных среднего. Учитывается только то, какие компании попали в выборку. Шум разметки и выбор параметров
+    методов интервал не учитывает.
+    """
+    a = np.asarray(first, dtype=float)
+    b = np.asarray(second, dtype=float)
+    if a.shape != b.shape or a.size == 0:
+        raise ValueError("нужны метрики обоих методов по одним и тем же компаниям")
+    diffs = a - b
+    rng = np.random.default_rng(seed)
+    picks = rng.integers(0, diffs.size, size=(samples, diffs.size))
+    means = diffs[picks].mean(axis=1)
+    tail = (1 - level) / 2 * 100
+    low, high = np.percentile(means, [tail, 100 - tail])
+    return float(diffs.mean()), float(low), float(high)
+
+
+def holm(p_values: Mapping[str, float]) -> dict[str, float]:
+    """Поправка Холма на множественные сравнения: p-value упорядочиваются по возрастанию, i-е умножается на
+    (m - i), затем делается монотонным. Контролирует вероятность хотя бы одной ложной находки среди m сравнений."""
+    order = sorted(p_values, key=p_values.get)
+    m = len(order)
+    adjusted, running = {}, 0.0
+    for i, name in enumerate(order):
+        running = max(running, min(1.0, (m - i) * p_values[name]))
+        adjusted[name] = running
+    return adjusted
+
+
+def detectable_difference(first: Sequence[float], second: Sequence[float], alpha: float = 0.05,
+                          power: float = 0.8) -> float:
+    """Наименьшая разность средних, которую парное сравнение на тех же компаниях заметит с заданной мощностью:
+    (z(1 - alpha/2) + z(power)) * s / sqrt(n), где s – стандартное отклонение разностей по компаниям. Нормальное
+    приближение, как при расчете размера выборки A/B-теста. Считается на dev, чтобы знать, какие различия на test
+    вообще можно отличить от шума при таком числе компаний."""
+    diffs = np.asarray(first, dtype=float) - np.asarray(second, dtype=float)
+    if diffs.size < 2:
+        return float("nan")
+    z = NormalDist().inv_cdf
+    return float((z(1 - alpha / 2) + z(power)) * diffs.std(ddof=1) / math.sqrt(diffs.size))

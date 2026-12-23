@@ -29,6 +29,18 @@ def test_similar_titles_in_one_source_stay_apart():
     assert groups_of(items) == [["a"], ["b"]]
 
 
+def test_template_news_do_not_chain_into_one_group():
+    # каждая соседняя пара похожа, но это разные новости: группа «по цепочке» съела бы их все
+    items = [item("a", "finam", "Чистая прибыль Промомеда по РСБУ за 9 месяцев выросла в 30 раз"),
+             item("b", "prime", "Чистая прибыль Газпрома по РСБУ за 9 месяцев выросла в 3 раза"),
+             item("c", "finam", "Чистая прибыль Газпрома по РСБУ за 9 месяцев составила 114,8 млрд рублей"),
+             item("d", "vedomosti", "Чистая прибыль Газпрома за 9 месяцев составила 114,8 млрд рублей"),
+             item("e", "interfax", "Чистая прибыль Аэрофлота по РСБУ за 9 месяцев упала на 68,7%")]
+    found = groups_of(items)
+    assert ["c", "d"] in found and all(len(group) <= 3 for group in found)
+    assert not any({"a", "c"} <= set(group) or {"a", "e"} <= set(group) for group in found)
+
+
 def test_far_apart_in_time_stay_apart():
     items = [item("a", "tass", "Earthquake of magnitude 7.0 hit Tibet"),
              item("b", "rbc", "Earthquake of magnitude 7.0 hit Tibet", published="2026-10-28T10:00:00+00:00")]

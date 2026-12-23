@@ -28,6 +28,8 @@ def fake_http(pages):
 
 def test_extract_drops_menu_and_title():
     text = fulltext.extract(PAGE, "Северсталь подняла цены")
+    # результат не зависит от уже обработанных страниц: тот же текст на пятой странице не пропадает
+    assert all(fulltext.extract(PAGE, "Северсталь подняла цены") == text for _ in range(5))
     assert text.startswith("Компания повысила цены")
     assert "Аналитики" in text and "Войти" not in text and "права защищены" not in text
 
@@ -42,6 +44,19 @@ def test_fetches_only_needed_pages_once(tmp_path):
     statuses = dict(conn.execute("SELECT item_id, status FROM bodies").fetchall())
     assert statuses == {"a": 200, "b": 403}
     assert fulltext.pending(conn) == []
+
+
+def test_page_written_by_another_process_is_not_an_error(tmp_path, monkeypatch):
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw("a", "kommersant", "Северсталь подняла цены"), raw("b", "vedomosti", "Закрытая")])
+    items = fulltext.pending(conn)
+    # другой процесс успел записать обе страницы, пока этот их скачивал: «a» без текста, «b» с текстом
+    with conn:
+        conn.execute("INSERT INTO bodies VALUES ('a', 0, '', 't'), ('b', 200, 'Свой текст', 't')")
+    monkeypatch.setattr(fulltext, "pending", lambda conn, since="": items)
+    assert fulltext.fetch_bodies(conn, fake_http({"a": PAGE}), pause=0) == {"with_text": 1, "without_text": 1}
+    texts = dict(conn.execute("SELECT item_id, text FROM bodies").fetchall())
+    assert texts["a"].startswith("Компания повысила") and texts["b"] == "Свой текст"
 
 
 def test_slice_gets_lead_from_own_page_or_group(tmp_path):

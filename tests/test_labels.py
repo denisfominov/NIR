@@ -1,5 +1,6 @@
 import pytest
 
+from backend.eval import labels
 from backend.eval.labels import add_to_label_file, cohen_kappa, pool, read_labels, read_rows, set_label
 
 
@@ -52,3 +53,20 @@ def test_quadratic_kappa_punishes_far_disagreement_more():
 def test_kappa_needs_paired_labels():
     with pytest.raises(ValueError):
         cohen_kappa([1], [1, 2])
+
+
+def test_repeat_sample_and_agreement(tmp_path):
+    folder = tmp_path / "test"
+    for company in ("a", "b"):
+        path = folder / f"{company}.csv"
+        labels.add_to_label_file(path, [f"{company}{i}" for i in range(20)])
+        for i in range(20):
+            labels.set_label(path, f"{company}{i}", i % 4)
+    assert labels.make_repeat(folder) == 4
+    assert labels.make_repeat(folder) == 0                      # повторный запуск ничего не добавляет
+    repeat = folder.with_name("test-repeat")
+    for path in repeat.glob("*.csv"):
+        for row in labels.read_rows(path):
+            labels.set_label(path, row["news_id"], int(row["news_id"][1:]) % 4)
+    found = labels.agreement(folder)
+    assert found["pairs"] == 4 and found["same"] == 1.0 and found["kappa_quadratic"] == 1.0

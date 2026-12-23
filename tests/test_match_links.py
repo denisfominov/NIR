@@ -62,7 +62,7 @@ def test_check_keeps_verified_links_and_counts_rejected():
     ]}
     kept, rejected = check(answer, profile_facts(COMPANY), ITEM)
     assert [(link.fact, link.in_title) for link in kept] == [("p1", True), ("r1", False)]
-    assert rejected == {"quote_not_found": 2, "unknown_fact": 1, "format": 1}
+    assert rejected == {"quote_not_found": 1, "quote_short": 1, "unknown_fact": 1, "format": 1}
     kept, rejected = check(answer, profile_facts(COMPANY), ITEM, check_quotes=False)
     assert len(kept) == 4 and rejected == {"unknown_fact": 1, "format": 1}
 
@@ -83,6 +83,23 @@ def test_company_link_needs_company_name_in_quote():
     assert [link.quote for link in kept] == ['пао "тестагро'] and rejected == {"name_not_in_quote": 1}
     kept, _ = check(answer, profile_facts(COMPANY), item, check_quotes=False, company=COMPANY)
     assert len(kept) == 2
+
+
+def test_quote_may_drop_punctuation_but_not_change_word_forms():
+    item = {"id": "n", "title": "Сделка группы «Тестагро»", "summary": "Денежно-кредитная политика ЦБ жесткая."}
+    answer = {"links": [{"fact": "n1", "quote": "группы Тестагро"}, {"fact": "r1", "quote": "денежно кредитная политика"},
+                        {"fact": "r1", "quote": "денежно-кредитной политики"}]}
+    kept, rejected = check(answer, profile_facts(COMPANY), item, company=COMPANY)
+    assert [link.quote for link in kept] == ["группы тестагро", "денежно кредитная политика"]
+    assert rejected == {"quote_word_form": 1} and kept[0].in_title
+
+
+def test_company_name_with_punctuation_is_found_in_quote():
+    site = COMPANY.model_copy(update={"name": "Тестагро", "aliases": ["hh.ru"]})
+    item = {"id": "n", "title": "Зарплаты растут", "summary": "По данным hh.ru, вакансий стало больше."}
+    kept, rejected = check({"links": [{"fact": "n1", "quote": "По данным hh.ru"}]}, profile_facts(site), item,
+                           company=site)
+    assert len(kept) == 1 and not rejected
 
 
 def test_link_score_counts_kind_once_and_ignores_geo_alone():

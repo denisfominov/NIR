@@ -63,12 +63,29 @@ def group_duplicates(items, threshold=THRESHOLD):
             by_url[key] = i
 
     if len(items) > 1:
+        # Склейка по полной связи: две группы объединяются, только если каждая запись одной похожа на каждую запись
+        # другой и в них нет записей из одной ленты. При склейке по одной похожей паре шаблонные заметки
+        # («Чистая прибыль X по РСБУ за 9 месяцев») сцеплялись в группы по 100 записей разных новостей, а в срез
+        # из группы идет одна запись. Пары перебираются от самых похожих.
         texts = [_normalize(f"{i['title']} {i['summary'][:200]}") for i in items]
         matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit_transform(texts)
-        similarity = np.triu(cosine_similarity(matrix) >= threshold, k=1)
-        for a, b in np.argwhere(similarity):
-            if items[a]["source_id"] != items[b]["source_id"] and _close_in_time(items[a], items[b]):
-                join(a, b)
+        similarity = cosine_similarity(matrix)
+        pairs = [(similarity[a, b], a, b) for a, b in np.argwhere(np.triu(similarity >= threshold, k=1))
+                 if items[a]["source_id"] != items[b]["source_id"] and _close_in_time(items[a], items[b])]
+        members = {}
+        for i in range(len(items)):
+            members.setdefault(find(i), []).append(i)
+        for _, a, b in sorted(pairs, key=lambda pair: (-pair[0], pair[1], pair[2])):
+            ra, rb = find(a), find(b)
+            if ra == rb:
+                continue
+            first, second = members[ra], members[rb]
+            if {items[i]["source_id"] for i in first} & {items[i]["source_id"] for i in second}:
+                continue
+            if all(similarity[x, y] >= threshold and _close_in_time(items[x], items[y])
+                   for x in first for y in second):
+                join(ra, rb)
+                members[rb] = second + members.pop(ra)
 
     clusters = {}
     for i in range(len(items)):

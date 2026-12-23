@@ -13,11 +13,12 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
+from backend import icons
 from backend.company.load import load_profiles
 from backend.config import REPO_ROOT
-from backend.eval import labels
+from backend.eval import judge, labels
 from backend.eval.slice import read_manifest, week_of
-from backend.news import fulltext, translate
+from backend.news.sources import safe_url
 from backend.news.store import connect
 
 LABELS = REPO_ROOT / "data" / "labels"
@@ -53,12 +54,15 @@ def _company_card(company) -> dict:
 
 def _week(set_name: str, published: str) -> str:
     """Неделя ленты, в которую попала новость: оценка дается для этой недели."""
-    path = SLICES / f"{set_name}.json"
+    path = SLICES / f"{set_name.split('-')[0]}.json"
     if not path.exists():
         return ""
     manifest = read_manifest(path)
     found = week_of(published, datetime.fromisoformat(manifest["start"]), datetime.fromisoformat(manifest["end"]))
     return f"{found[0]:%d.%m}–{found[1]:%d.%m}" if found else ""
+
+
+icons.add_routes(app)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -70,6 +74,8 @@ def page():
 def progress():
     result = []
     for path in sorted(LABELS.glob("*/*.csv")):
+        if path.parent.with_name(path.parent.name + "-check").exists():
+            continue  # набор размечен судьей, человек размечает только выборку проверки
         rows = labels.read_rows(path)
         result.append({"set": path.parent.name, "company": path.stem, "total": len(rows),
                        "done": sum(1 for row in rows if row["grade"] != "")})
@@ -84,12 +90,11 @@ def next_pair(set: str, company: str):
     if not todo:
         return {"company": _company_card(profile), "news": None, "left": 0, "total": len(rows)}
     news_id = todo[0]["news_id"]
-    conn = connect()
-    row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
+    row = judge.load_news(connect(), news_id)
     if row is None:
         raise HTTPException(404, f"новости {news_id} нет в локальной базе")
-    row = translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
     news = {key: row[key] for key in ("id", "source", "url", "title", "summary", "body", "published_at")}
+    news["url"] = safe_url(news["url"])
     news["original"] = row.get("title_original", "")
     news["week"] = _week(set, row["published_at"] or row["fetched_at"])
     return {"company": _company_card(profile), "news": news, "left": len(todo), "total": len(rows)}

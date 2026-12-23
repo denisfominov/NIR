@@ -32,7 +32,9 @@ def test_training_picks_a_model_by_grouped_cross_validation():
     assert training.pairs == 240 and training.positives == int(y.sum())
     if training.coefficients:
         assert max(training.coefficients, key=lambda name: abs(training.coefficients[name])) == learned.FEATURES[0]
+    assert max(training.importance, key=training.importance.get) == learned.FEATURES[0]   # шумовые признаки ниже
     assert "Средняя точность" in learned.format_training(training)
+    assert "Перестановочная важность" in learned.format_training(training)
 
 
 def test_training_needs_both_classes():

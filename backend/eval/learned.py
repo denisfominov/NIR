@@ -10,17 +10,20 @@
 Силу регуляризации C подбирает GridSearchCV по логарифмической сетке. Кросс-валидация – GroupKFold по компаниям:
 пары одной компании связаны, и при случайном делении модель видела бы ту же компанию в обучении и проверке.
 Метрика подбора – средняя точность (площадь под PR-кривой), она подходит при редком классе. Для сравнения тем же
-способом оценивается градиентный бустинг, в M5 идет модель с лучшей оценкой на кросс-валидации.
+способом оценивается градиентный бустинг, в M5 идет модель с лучшей оценкой на кросс-валидации. Вклад признаков
+выбранной модели показывает перестановочная важность на отложенных частях той же кросс-валидации: на сколько падает
+средняя точность, если значения признака перемешать. У бустинга весов нет, а важность сравнима для обеих моделей.
 
 Обучение только на dev, оценка только на test: M5 не видит разметку test, поэтому в отчете по dev его нет.
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 import numpy as np
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import GridSearchCV, GroupKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
@@ -71,6 +74,7 @@ class Training:
     pairs: int
     positives: int
     coefficients: dict[str, float]
+    importance: dict[str, float] = field(default_factory=dict)
 
 
 def candidates():
@@ -81,6 +85,31 @@ def candidates():
         "градиентный бустинг": HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=200,
                                                               class_weight="balanced", random_state=0),
     }
+
+
+def _fit(name: str, X: np.ndarray, y: np.ndarray, groups: list[str], folds: int):
+    model = candidates()[name]
+    if isinstance(model, GridSearchCV):
+        model.cv = GroupKFold(folds)
+        model.fit(X, y, groups=groups)
+    else:
+        model.fit(X, y)
+    return model
+
+
+def importance(name: str, X: np.ndarray, y: np.ndarray, groups: list[str], folds: int) -> dict[str, float]:
+    """Перестановочная важность: падение средней точности на отложенных компаниях, когда признак перемешан.
+    Модель каждый раз обучается без отложенных компаний, поэтому важность не завышена подгонкой."""
+    groups = np.asarray(groups)
+    drops, used = np.zeros(X.shape[1]), 0
+    for train_part, test_part in GroupKFold(folds).split(X, y, groups):
+        if len(set(y[train_part])) < 2 or len(set(y[test_part])) < 2:
+            continue                                   # без важных новостей средняя точность не определена
+        model = _fit(name, X[train_part], y[train_part], list(groups[train_part]), max(2, folds - 1))
+        found = permutation_importance(model, X[test_part], y[test_part], scoring="average_precision", n_repeats=5,
+                                       random_state=0)
+        drops, used = drops + found.importances_mean, used + 1
+    return dict(zip(FEATURES, (float(d) for d in drops / max(used, 1))))
 
 
 def train(X: np.ndarray, y: np.ndarray, groups: list[str]) -> Training:
@@ -102,13 +131,9 @@ def train(X: np.ndarray, y: np.ndarray, groups: list[str]) -> Training:
                                  params=params)
         cv[name] = float(scores.mean())
     chosen = max(cv, key=cv.get)
-    model = candidates()[chosen]
-    if isinstance(model, GridSearchCV):
-        model.cv = GroupKFold(folds)
-        model.fit(X, y, groups=groups)
-    else:
-        model.fit(X, y)
-    return Training(model, chosen, cv, len(y), int(y.sum()), coefficients(model))
+    model = _fit(chosen, X, y, groups, folds)
+    return Training(model, chosen, cv, len(y), int(y.sum()), coefficients(model),
+                    importance(chosen, X, y, groups, folds))
 
 
 def coefficients(model) -> dict[str, float]:
@@ -148,4 +173,10 @@ def format_training(training: Training) -> str:
         lines += ["| Признак | вес |", "|---|---|"]
         lines += [f"| {name} | {weight:+.2f} |" for name, weight in
                   sorted(training.coefficients.items(), key=lambda pair: -abs(pair[1]))]
+    if training.importance:
+        lines.append("\nПерестановочная важность на кросс-валидации по компаниям (на сколько падает средняя точность, "
+                     "если перемешать признак):\n")
+        lines += ["| Признак | падение |", "|---|---|"]
+        lines += [f"| {name} | {drop:+.3f} |" for name, drop in
+                  sorted(training.importance.items(), key=lambda pair: -pair[1])]
     return "\n".join(lines) + "\n"

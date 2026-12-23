@@ -63,13 +63,16 @@ class HttpClient:
         return response.json()["choices"][0]["message"]["content"]
 
 
+LOCK_TIMEOUT = 60  # секунд ждать, пока кэш пишет другой процесс (сборщик, страница ленты, эксперимент)
+
+
 class CachedClient:
     """Обертка с кэшем ответов. Ключ – модель и все сообщения, поэтому новая версия промпта не берет старый ответ."""
 
     def __init__(self, client, path: Path):
         self.client = client
         self.model = client.model
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, timeout=LOCK_TIMEOUT)
         self.conn.execute("CREATE TABLE IF NOT EXISTS answers (key TEXT PRIMARY KEY, model TEXT, answer TEXT, "
                           "created_at TEXT)")
         self.calls = 0
@@ -90,20 +93,24 @@ class CachedClient:
         answer = self.client.chat(messages)
         self.seconds += time.perf_counter() - started
         self.calls += 1
-        self.conn.execute("INSERT INTO answers VALUES (?, ?, ?, ?)",
-                          (key, self.model, answer, datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        self.conn.commit()
+        # тот же вопрос мог прийти из другого запроса, пока модель отвечала: первый ответ остается. `with` закрывает
+        # транзакцию и при ошибке, иначе открытая транзакция держит блокировку и другие процессы получают
+        # «database is locked»
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO answers VALUES (?, ?, ?, ?)",
+                              (key, self.model, answer, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         return answer
 
 
-def make_client(settings=None):
-    """Клиент по настройкам. С `off` методы на модели не запускаются, остальные работают как раньше."""
+def make_client(settings=None, model: str = ""):
+    """Клиент по настройкам. С `off` методы на модели не запускаются, остальные работают как раньше. `model`
+    заменяет модель из настроек (так создается судья для разметки)."""
     settings = settings or get_settings()
     if settings.llm_backend == "off":
         return OffClient()
     if settings.llm_backend != "openai":
         raise ValueError(f"неизвестный LLM_BACKEND={settings.llm_backend!r}, ожидается off или openai")
-    client = HttpClient(settings.llm_base_url, settings.llm_model, settings.llm_api_key)
+    client = HttpClient(settings.llm_base_url, model or settings.llm_model, settings.llm_api_key)
     return CachedClient(client, settings.llm_cache_path)
 
 

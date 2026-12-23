@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import trafilatura
+from trafilatura.deduplication import LRU_TEST
 
 from backend.news.sources import ENGLISH
 from backend.news.store import connect
@@ -46,6 +47,10 @@ def pending(conn, since: str = "") -> list[dict]:
 
 def extract(html: str, title: str = "") -> str:
     """Текст статьи без меню и рекламы. Заголовок и ссылки в начале текста убираются: они уже есть в записи."""
+    # повторы trafilatura ищет по общему кэшу всего процесса: после двух страниц с тем же абзацем третья теряет его.
+    # Тогда текст статьи зависит от того, какие страницы скачивались раньше. Кэш сбрасывается, повторы ищутся только
+    # внутри страницы
+    LRU_TEST.clear()
     text = trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True) or ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while lines and (lines[0].startswith("http") or _same_heading(lines[0], title)):
@@ -76,7 +81,10 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
     for n, item in enumerate(pending(conn, since), 1):
         status, text = download(http, item)
         with conn:
-            conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?)",
+            # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается пустым
+            conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
+                         "status = excluded.status, text = excluded.text, fetched_at = excluded.fetched_at "
+                         "WHERE bodies.text = '' AND excluded.text != ''",
                          (item["id"], status, text, datetime.now(timezone.utc).isoformat(timespec="seconds")))
         found += bool(text)
         failed += not text

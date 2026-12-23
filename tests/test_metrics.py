@@ -1,9 +1,10 @@
 import math
 
+import numpy as np
 import pytest
 
-from backend.eval.metrics import (bootstrap_interval, dcg, ndcg_at_k, paired_permutation_test, precision_at_k,
-                                  recall_at_k)
+from backend.eval.metrics import (bootstrap_interval, dcg, detectable_difference, holm, ndcg_at_k, paired_bootstrap_difference,
+                                  paired_permutation_test, precision_at_k, recall_at_k)
 
 
 def test_dcg_discounts_by_position():
@@ -92,3 +93,25 @@ def test_permutation_test_repeats_with_seed_and_checks_input():
         paired_permutation_test([0.1], [0.1, 0.2])
     with pytest.raises(ValueError):
         paired_permutation_test([], [])
+
+
+def test_paired_bootstrap_difference_is_centered_on_mean_difference():
+    first, second = [0.6, 0.7, 0.8, 0.5], [0.4, 0.6, 0.6, 0.5]
+    mean, low, high = paired_bootstrap_difference(first, second, samples=2000)
+    assert mean == pytest.approx(0.125)
+    assert 0.0 <= low < mean < high <= 0.2
+    assert paired_bootstrap_difference(first, first, samples=200) == (0.0, 0.0, 0.0)
+
+
+def test_holm_adjusts_sorted_p_values_and_keeps_order():
+    adjusted = holm({"a": 0.01, "b": 0.04, "c": 0.03})
+    assert adjusted == {"a": pytest.approx(0.03), "c": pytest.approx(0.06), "b": pytest.approx(0.06)}
+    assert holm({"a": 0.6, "b": 0.9}) == {"a": 1.0, "b": 1.0}
+
+
+def test_detectable_difference_shrinks_with_more_companies():
+    rng = np.random.default_rng(0)
+    first, second = rng.normal(0.5, 0.2, 100), rng.normal(0.5, 0.2, 100)
+    few, many = (detectable_difference(first[:n], second[:n]) for n in (24, 96))
+    assert many == pytest.approx(few / 2, rel=0.25)       # растет как 1 / sqrt(n)
+    assert math.isnan(detectable_difference([0.5], [0.4]))

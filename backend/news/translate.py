@@ -14,7 +14,7 @@ Qwen иногда посреди ответа переходит на китай
 
 import argparse
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from backend.config import get_settings
@@ -24,6 +24,8 @@ from backend.news.store import connect
 
 PROMPT = (Path(__file__).parent.parent / "llm" / "prompts" / "translate_v1.md").read_text(encoding="utf-8")
 MAX_CHARS = 600
+FALLBACK = "qwen2.5:7b-instruct"
+RECENT_LIMIT = 20      # новостей за один сбор: около 4 минут, меньше интервала сборщика
 
 
 def messages(item) -> list[dict]:
@@ -36,7 +38,8 @@ def untranslated(conn, since: str = "") -> list[dict]:
     marks = ", ".join("?" * len(ENGLISH))
     rows = conn.execute(
         f"SELECT i.* FROM news_items i LEFT JOIN translations t ON t.item_id = i.id WHERE t.item_id IS NULL "
-        f"AND i.source_id IN ({marks}) AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY i.id",
+        f"AND i.source_id IN ({marks}) AND COALESCE(i.published_at, i.fetched_at) >= ? "
+        "ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.id",
         (*sorted(ENGLISH), since)).fetchall()
     return [dict(row) for row in rows]
 
@@ -58,10 +61,10 @@ def attempt(client, item) -> tuple[str, str] | None:
     return title, summary
 
 
-def translate(conn, client, since: str = "", fallback=None, log=print) -> dict[str, int]:
-    """Переводит новые зарубежные новости, при неудаче – запасной моделью."""
+def translate(conn, client, since: str = "", fallback=None, log=print, limit: int | None = None) -> dict[str, int]:
+    """Переводит новые зарубежные новости начиная со свежих, при неудаче – запасной моделью."""
     done = failed = errors_in_row = 0
-    for item in untranslated(conn, since):
+    for item in untranslated(conn, since)[:limit]:
         model, result = client.model, attempt(client, item)
         if result is None and fallback is not None:
             model, result = fallback.model, attempt(fallback, item)
@@ -79,6 +82,22 @@ def translate(conn, client, since: str = "", fallback=None, log=print) -> dict[s
         if done % 50 == 0:
             log(f"переведено {done}")
     return {"translated": done, "failed": failed}
+
+
+def make_clients(fallback: str = FALLBACK):
+    settings = get_settings()
+    return make_client(settings), make_client(settings, fallback) if fallback else None
+
+
+def translate_recent(conn, hours: int = 24, limit: int = RECENT_LIMIT) -> dict[str, int] | str:
+    """Перевод новостей за последние сутки для ленты: его вызывает сборщик после каждого сбора. Без модели сбор
+    продолжается, новости остаются на английском до следующего запуска."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    try:
+        client, fallback = make_clients()
+        return translate(conn, client, since, fallback, log=lambda _: None, limit=limit)
+    except LLMUnavailable as error:
+        return str(error)
 
 
 def apply(conn, items: list[dict]) -> list[dict]:
@@ -102,11 +121,9 @@ def apply(conn, items: list[dict]) -> list[dict]:
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Перевод новостей зарубежных лент на русский")
     parser.add_argument("--since", default="", help="дата, с которой переводить, например 2026-12-15")
-    parser.add_argument("--fallback", default="qwen2.5:7b-instruct", help="запасная модель, пустая строка – без нее")
+    parser.add_argument("--fallback", default=FALLBACK, help="запасная модель, пустая строка – без нее")
     args = parser.parse_args(argv)
-    settings = get_settings()
-    client = make_client(settings)
-    fallback = make_client(settings.model_copy(update={"llm_model": args.fallback})) if args.fallback else None
+    client, fallback = make_clients(args.fallback)
     try:
         print(translate(connect(), client, args.since, fallback))
     except LLMUnavailable as error:
