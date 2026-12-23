@@ -7,6 +7,8 @@
 
     uv run python -m backend.news.fulltext --since 2026-12-15
 
+Сборщик (`python -m backend.news.store`) после каждого сбора сам скачивает страницы новостей за последние сутки.
+
 Страницы не скачиваются:
 - у зарубежных лент: текст пришлось бы переводить моделью целиком, переводятся только заголовок и анонс;
 - у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403.
@@ -16,7 +18,7 @@
 
 import argparse
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import trafilatura
@@ -35,7 +37,8 @@ def pending(conn, since: str = "") -> list[dict]:
     skip = sorted(ENGLISH | NO_PAGE)
     rows = conn.execute(
         f"SELECT i.id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
-        f"WHERE b.item_id IS NULL AND i.body = '' AND i.url != '' AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
+        f"WHERE b.item_id IS NULL AND i.body = '' AND i.url != '' "
+        f"AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
         f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
         (*skip, since)).fetchall()
     return [dict(row) for row in rows]
@@ -107,11 +110,22 @@ def apply(conn, items: list[dict]) -> list[dict]:
     return result
 
 
+def client() -> httpx.Client:
+    return httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+
+
+def fetch_recent(conn, hours: int = 24) -> dict:
+    """Страницы новостей за последние сутки: так сборщик по расписанию сразу дает ленте полный текст."""
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with client() as http:
+        return fetch_bodies(conn, http, since, log=lambda *_: None)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Полный текст новостей со страниц изданий")
     parser.add_argument("--since", default="", help="дата, с которой скачивать, например 2026-12-15")
     args = parser.parse_args(argv)
-    with httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT}) as http:
+    with client() as http:
         print(fetch_bodies(connect(), http, args.since))
 
 

@@ -43,3 +43,14 @@ def test_background_stops(tmp_path):
     stop.set()
     thread.join(timeout=2)
     assert not thread.is_alive()
+
+
+def test_pages_are_fetched_after_each_collection(tmp_path):
+    def collect(conn):
+        add_run(conn, datetime.now(timezone.utc).isoformat())
+        return {"new_items": 1}
+
+    lines = []
+    schedule.run_forever(minutes=0, max_runs=1, db_path=tmp_path / "news.db", collect=collect, log=lines.append,
+                         fetch_pages=lambda conn: {"with_text": 1})
+    assert "'pages': {'with_text': 1}" in lines[0]

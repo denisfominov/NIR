@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.company.schema import CompanyProfile
-from backend.eval.baselines import BM25, by_bm25, by_freshness, by_name, content_lemmas, profile_query
+from backend.eval.baselines import BM25, by_bm25, by_freshness, by_name, by_query, content_lemmas, profile_query
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 
@@ -49,6 +49,12 @@ def test_freshness_ignores_profile_and_future(company):
 
 def test_name_baseline_uses_aliases(company):
     assert by_name(company, ITEMS, NOW) == ["alias", "name"]
+
+
+def test_query_baseline_takes_names_and_profile_phrases_newest_first(company):
+    items = ITEMS + [news("future_name", "Тестсталь в будущем", hours_ago=-1)]
+    assert by_query(company, items, NOW) == ["alias", "steel", "name"]
+    assert by_query(company, items, NOW, k=1) == ["alias"]
 
 
 def test_bm25_counted_by_hand():

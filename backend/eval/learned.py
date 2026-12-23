@@ -1,0 +1,151 @@
+"""M5 – веса признаков, подобранные по разметке, вместо заданных вручную.
+
+В M3 веса признаков (название 3, фраза профиля 2, тема 1,5 …) заданы экспертно. M5 проверяет, можно ли подобрать их
+по данным. Каждая пара «компания – новость» описывается признаками: какие признаки профиля M3 нашлись и были ли они
+в заголовке, возраст новости, балл BM25, близость векторов M2, число лент, где вышла новость. Модель предсказывает
+вероятность того, что новость важна (оценка 2–3), лента упорядочена по этой вероятности.
+
+Модель – логистическая регрессия с L2-регуляризацией, признаки стандартизуются в конвейере (Pipeline), чтобы среднее
+и масштаб считались только по обучающей части. Важных новостей мало, поэтому классы взвешены (`class_weight`).
+Силу регуляризации C подбирает GridSearchCV по логарифмической сетке. Кросс-валидация – GroupKFold по компаниям:
+пары одной компании связаны, и при случайном делении модель видела бы ту же компанию в обучении и проверке.
+Метрика подбора – средняя точность (площадь под PR-кривой), она подходит при редком классе. Для сравнения тем же
+способом оценивается градиентный бустинг, в M5 идет модель с лучшей оценкой на кросс-валидации.
+
+Обучение только на dev, оценка только на test: M5 не видит разметку test, поэтому в отчете по dev его нет.
+"""
+
+import math
+from dataclasses import dataclass
+from datetime import datetime
+
+import numpy as np
+from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GridSearchCV, GroupKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+from backend.company.schema import CompanyProfile
+from backend.eval.baselines import BM25, content_lemmas, profile_query
+from backend.eval.dense import NEWS_CHARS, _unit, profile_text
+from backend.match.score import KINDS, matcher_for
+from backend.match.tags import news_text
+from backend.eval.metrics import RELEVANT_FROM as RELEVANT
+
+FEATURES = [*KINDS, *(f"{kind} в заголовке" for kind in KINDS), "возраст, ч (log)", "BM25", "близость M2",
+            "число лент (log)"]
+C_GRID = np.logspace(-3, 2, 11)
+FOLDS = 5
+
+
+def features(company: CompanyProfile, items, now: datetime, embedder=None) -> np.ndarray:
+    """Матрица признаков новостей окна для одной компании."""
+    matcher = matcher_for(company)
+    texts = [news_text(item) for item in items]
+    index = BM25([content_lemmas(text) for text in texts])
+    query = profile_query(company)
+    bm25 = np.array([index.score(query, i) for i in range(len(items))])
+    bm25 = bm25 / bm25.max() if len(items) and bm25.max() > 0 else bm25
+    dense = np.zeros(len(items))
+    if embedder is not None and items:
+        center = _unit(embedder.embed([profile_text(company)])[0])
+        vectors = embedder.embed([text[:NEWS_CHARS] for text in texts])
+        dense = np.array([float(_unit(vector) @ center) for vector in vectors])
+    rows = []
+    for i, item in enumerate(items):
+        evidence = matcher.evidence(item)
+        found = {e.kind for e in evidence}
+        in_title = {e.kind for e in evidence if e.in_title}
+        age = max((now - datetime.fromisoformat(item["published_at"])).total_seconds() / 3600, 0.0)
+        rows.append([*(kind in found for kind in KINDS), *(kind in in_title for kind in KINDS), math.log1p(age),
+                     bm25[i], dense[i], math.log(item.get("group_size") or 1)])
+    return np.asarray(rows, dtype=float).reshape(len(items), len(FEATURES))
+
+
+@dataclass
+class Training:
+    model: object
+    chosen: str
+    cv: dict[str, float]
+    pairs: int
+    positives: int
+    coefficients: dict[str, float]
+
+
+def candidates():
+    logistic = make_pipeline(StandardScaler(), LogisticRegression(class_weight="balanced", max_iter=2000))
+    return {
+        "логистическая регрессия": GridSearchCV(logistic, {"logisticregression__C": C_GRID},
+                                                cv=GroupKFold(FOLDS), scoring="average_precision"),
+        "градиентный бустинг": HistGradientBoostingClassifier(max_depth=3, learning_rate=0.05, max_iter=200,
+                                                              class_weight="balanced", random_state=0),
+    }
+
+
+def train(X: np.ndarray, y: np.ndarray, groups: list[str]) -> Training:
+    """Выбор модели по кросс-валидации с группами-компаниями и обучение выбранной на всем dev."""
+    if len(set(y)) < 2:
+        raise ValueError("в разметке dev нужны и важные, и неважные новости")
+    if len(set(groups)) < 3:
+        raise ValueError("для кросс-валидации по компаниям нужно хотя бы 3 компании")
+    folds = min(FOLDS, len(set(groups)))
+    cv = {}
+    for name, model in candidates().items():
+        params = {}
+        if isinstance(model, GridSearchCV):
+            # внутренний подбор C тоже делит по компаниям (вложенная кросс-валидация), компаний в нем на одну
+            # часть меньше
+            model.cv = GroupKFold(max(2, folds - 1))
+            params = {"groups": groups}
+        scores = cross_val_score(model, X, y, groups=groups, cv=GroupKFold(folds), scoring="average_precision",
+                                 params=params)
+        cv[name] = float(scores.mean())
+    chosen = max(cv, key=cv.get)
+    model = candidates()[chosen]
+    if isinstance(model, GridSearchCV):
+        model.cv = GroupKFold(folds)
+        model.fit(X, y, groups=groups)
+    else:
+        model.fit(X, y)
+    return Training(model, chosen, cv, len(y), int(y.sum()), coefficients(model))
+
+
+def coefficients(model) -> dict[str, float]:
+    """Веса логистической регрессии на стандартизованных признаках: знак и сила вклада каждого признака.
+    У бустинга таких весов нет, тогда словарь пустой."""
+    if not isinstance(model, GridSearchCV):
+        return {}
+    weights = model.best_estimator_[-1].coef_[0]
+    return dict(zip(FEATURES, (float(w) for w in weights)))
+
+
+class LearnedRanker:
+    """M5 с тем же входом и выходом, что у остальных методов."""
+
+    def __init__(self, model, embedder=None):
+        self.model = model
+        self.embedder = embedder
+
+    def __call__(self, company: CompanyProfile, items, now: datetime, k: int = 10) -> list[str]:
+        items = [item for item in items if item["published_at"] <= now.isoformat()]
+        if not items:
+            return []
+        scores = self.model.predict_proba(features(company, items, now, self.embedder))[:, 1]
+        order = sorted(range(len(items)), key=lambda i: items[i]["published_at"], reverse=True)
+        order = sorted(order, key=lambda i: -scores[i])
+        return [items[i]["id"] for i in order[:k]]
+
+
+def format_training(training: Training) -> str:
+    lines = [f"Обучено на {training.pairs} размеченных парах dev, важных (оценка {RELEVANT}–3): {training.positives}. "
+             f"Средняя точность на кросс-валидации по компаниям:"]
+    lines += [f"- {name}: {score:.3f}" for name, score in training.cv.items()]
+    lines.append(f"\nВ M5 выбрана модель «{training.chosen}».")
+    if training.coefficients:
+        lines.append(f"C = {training.model.best_params_['logisticregression__C']:.3g}. Веса стандартизованных "
+                     "признаков (чем больше по модулю, тем сильнее признак влияет на порядок):\n")
+        lines += ["| Признак | вес |", "|---|---|"]
+        lines += [f"| {name} | {weight:+.2f} |" for name, weight in
+                  sorted(training.coefficients.items(), key=lambda pair: -abs(pair[1]))]
+    return "\n".join(lines) + "\n"

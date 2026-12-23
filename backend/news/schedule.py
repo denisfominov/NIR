@@ -26,7 +26,8 @@ def seconds_until_due(conn, minutes, now=None):
     return max(0.0, (last + timedelta(minutes=minutes) - now).total_seconds())
 
 
-def run_forever(minutes=INTERVAL_MINUTES, stop=None, max_runs=None, db_path=None, collect=store.collect, log=print):
+def run_forever(minutes=INTERVAL_MINUTES, stop=None, max_runs=None, db_path=None, collect=store.collect, log=print,
+                fetch_pages=None):
     stop = stop or threading.Event()
     conn = store.connect(db_path)
     runs = 0
@@ -38,6 +39,8 @@ def run_forever(minutes=INTERVAL_MINUTES, stop=None, max_runs=None, db_path=None
                 break
         try:
             result = collect(conn)
+            if fetch_pages:
+                result["pages"] = fetch_pages(conn)
             log(f"{datetime.now(timezone.utc):%H:%M:%S} collected: {result}")
         except Exception:
             log(f"{datetime.now(timezone.utc):%H:%M:%S} collection failed:\n{traceback.format_exc()}")
@@ -64,6 +67,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     print(f"Collecting news every {args.minutes:g} min into {get_settings().news_db_path}; Ctrl+C to stop")
     try:
-        run_forever(minutes=args.minutes)
+        from .fulltext import fetch_recent
+
+        run_forever(minutes=args.minutes, fetch_pages=fetch_recent)
     except KeyboardInterrupt:
         print("stopped")

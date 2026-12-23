@@ -15,6 +15,7 @@
 import hashlib
 import json
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class CachedClient:
                           "created_at TEXT)")
         self.calls = 0
         self.hits = 0
+        self.seconds = 0.0  # время запросов, которых не было в кэше
 
     def key(self, messages: list[dict]) -> str:
         payload = json.dumps({"model": self.model, "messages": messages}, ensure_ascii=False, sort_keys=True)
@@ -84,7 +86,9 @@ class CachedClient:
         if row:
             self.hits += 1
             return row[0]
+        started = time.perf_counter()
         answer = self.client.chat(messages)
+        self.seconds += time.perf_counter() - started
         self.calls += 1
         self.conn.execute("INSERT INTO answers VALUES (?, ?, ?, ?)",
                           (key, self.model, answer, datetime.now(timezone.utc).isoformat(timespec="seconds")))

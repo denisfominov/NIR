@@ -130,9 +130,12 @@ def collect(conn, fetch=fetch_all):
 
 
 if __name__ == "__main__":
+    from .fulltext import fetch_recent
+
     conn = connect()
     print(f"Database: {get_settings().news_db_path}")
     print(collect(conn))
+    print(f"article pages: {fetch_recent(conn)}")
     count = lambda sql: conn.execute(sql).fetchone()[0]
     print(f"items: {count('SELECT COUNT(*) FROM news_items')}, groups: {count('SELECT COUNT(*) FROM news_groups')}, "
           f"merged groups: {count('SELECT COUNT(*) FROM news_groups WHERE size > 1')}, "

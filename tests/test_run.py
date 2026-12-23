@@ -87,6 +87,14 @@ def test_report_with_model_adds_m4_and_link_stats(setup):
     m4 = next(line for line in text.splitlines() if line.startswith("| M4 связи LLM"))
     assert float(m4.split("|")[2]) > 0 and "| M4 без проверки цитат" in text
     assert "Модель: fake" in text and "цитаты нет в тексте – " in text
+    # время записано при построении пула: на ленту одна неделя, M4 спросил модель о каждом кандидате
+    assert "## Время" in text and "| M4 связи LLM | " in text.split("## Время")[1]
+    assert "| запрос мониторинга |" in text
+
+
+def test_metrics_are_averaged_per_company_before_the_interval():
+    feeds = [("a", "w1"), ("a", "w2"), ("b", "w1")]
+    assert run.per_company([1.0, 0.0, 1.0], feeds) == [0.5, 1.0]
 
 
 def test_evaluate_skips_feeds_without_relevant_news():
@@ -120,3 +128,15 @@ def test_headline_only_variant_does_not_see_article_text():
     assert full == ["a"]
     assert run.headline_only(run.by_profile())(COMPANY, items, at(17)) == []
     assert "M3 без текста статьи" in run.ablation()
+
+
+def test_m5_is_trained_on_dev_only_for_test(setup):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    run.pool_set("dev", db=db)
+    for news_id, grade in (("n1", 2), ("n2", 3), ("n3", 0)):
+        set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
+    X, y, groups = run.training_data(db)
+    assert X.shape[0] == 3 and list(y) == [1, 1, 0] and groups == ["fert"] * 3
+    assert run.train_m5("dev", db) is None          # на dev M5 не оценивается: он на нем обучен
+    assert run.train_m5("test", db) is None         # одной компании мало для кросс-валидации по компаниям

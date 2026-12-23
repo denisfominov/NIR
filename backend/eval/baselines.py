@@ -2,6 +2,9 @@
 
 - M0 `by_freshness` – самые свежие новости, профиль не используется. Нижняя граница.
 - `by_name` – новости, где компания названа, самые свежие сверху. Так работают оповещения по упоминаниям.
+- `by_query` – запрос мониторинга: новости, где есть название компании или фраза из ее продуктов, сырья, рынков,
+  покупателей и поставщиков, самые свежие сверху. Так аналитик настраивает запрос в системе мониторинга СМИ:
+  список ключевых слов через ИЛИ, выдача по дате.
 - M1 `by_bm25` – классический поиск: запрос из слов профиля, документ – текст новости, ранжирование BM25
   (Robertson, Zaragoza, 2009) по леммам без служебных слов.
 
@@ -45,7 +48,22 @@ def by_freshness(company: CompanyProfile, items, now: datetime, k: int = 10) -> 
 
 def by_name(company: CompanyProfile, items, now: datetime, k: int = 10) -> list[str]:
     names = matcher_for(company).names
-    return [item["id"] for item in _newest_first(items) if names.find(news_text(item))][:k]
+    return [item["id"] for item in _newest_first(items)
+            if _published(item) <= now.isoformat() and names.find(news_text(item))][:k]
+
+
+def by_query(company: CompanyProfile, items, now: datetime, k: int = 10) -> list[str]:
+    matcher = matcher_for(company)
+    found = []
+    for item in _newest_first(items):
+        if _published(item) > now.isoformat():
+            continue
+        text = news_text(item)
+        if matcher.names.find(text) or matcher.terms.find(text):
+            found.append(item["id"])
+            if len(found) == k:
+                break
+    return found
 
 
 def profile_query(company: CompanyProfile) -> list[str]:
