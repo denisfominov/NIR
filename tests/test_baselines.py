@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.company.schema import CompanyProfile
-from backend.eval.baselines import BM25, by_bm25, by_freshness, by_name, by_query, content_lemmas, profile_query
+from backend.eval.baselines import DirectChoice, by_freshness, by_name, by_query
+from backend.match.bm25 import BM25, by_bm25, content_lemmas, profile_query
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 
@@ -55,6 +56,21 @@ def test_query_baseline_takes_names_and_profile_phrases_newest_first(company):
     items = ITEMS + [news("future_name", "Тестсталь в будущем", hours_ago=-1)]
     assert by_query(company, items, NOW) == ["alias", "steel", "name"]
     assert by_query(company, items, NOW, k=1) == ["alias"]
+
+
+def test_direct_choice_takes_known_numbers_in_the_order_of_the_model(company):
+    class Client:
+        model = "fake"
+
+        def chat(self, messages):
+            self.text = messages[-1]["content"]
+            return '{"news": [3, "1", 3, 99, 0, "вторая"]}'
+
+    client = Client()
+    # кандидаты по id: alias, name, steel. Повтор, чужие номера и слова отбрасываются
+    assert DirectChoice(client)(company, ITEMS, NOW) == ["steel", "alias"]
+    assert "1. Акции ТС-Металл подорожали" in client.text and "горячекатаный прокат" in client.text
+    assert "Новость из будущего" not in client.text
 
 
 def test_bm25_counted_by_hand():

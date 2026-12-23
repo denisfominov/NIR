@@ -1,5 +1,6 @@
+from backend.news.collect import collect_feeds
 from backend.news.merge import merge
-from backend.news.store import collect, connect
+from backend.news.store import connect
 from tests.test_news_store import feed, raw
 
 
@@ -7,10 +8,10 @@ def test_cloud_news_fill_the_gap_once(tmp_path):
     local = connect(tmp_path / "local.db")
     cloud = connect(tmp_path / "cloud.db")
     both = raw("a", "tass", "Central bank kept the key rate at 14 percent", hours_ago=5)
-    collect(local, fetch=feed(both))
+    collect_feeds(local, fetch=feed(both))
     # пока ноутбук спал, облачный сборщик увидел ту же новость в другой ленте и новость, которой локально нет
-    collect(cloud, fetch=feed(both, raw("b", "interfax", "Bank of Russia kept the key rate at 14 percent", 6),
-                              raw("c", "interfax", "Oil prices rose", hours_ago=4)))
+    collect_feeds(cloud, fetch=feed(both, raw("b", "interfax", "Bank of Russia kept the key rate at 14 percent", 6),
+                                    raw("c", "interfax", "Oil prices rose", hours_ago=4)))
     with cloud:
         cloud.execute("INSERT INTO bodies VALUES ('c', 200, 'Brent rose 2%', 't'), ('b', 403, '', 't')")
     cloud.close()

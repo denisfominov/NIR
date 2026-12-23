@@ -3,8 +3,16 @@ import math
 import numpy as np
 import pytest
 
-from backend.eval.metrics import (bootstrap_interval, dcg, detectable_difference, holm, ndcg_at_k, paired_bootstrap_difference,
-                                  paired_permutation_test, precision_at_k, recall_at_k)
+from backend.eval.metrics import (
+    bootstrap_interval,
+    dcg,
+    detectable_difference,
+    holm,
+    ndcg_at_k,
+    paired_bootstrap_difference,
+    paired_permutation_test,
+    precision_at_k,
+)
 
 
 def test_dcg_discounts_by_position():
@@ -44,12 +52,6 @@ def test_precision_counts_grades_two_and_three():
     assert precision_at_k(["a", "b", "c", "d"], judgments, k=4) == 0.5
     # короткая лента не дополняется: две релевантные из десяти мест
     assert precision_at_k(["a", "c"], judgments, k=10) == 0.2
-
-
-def test_recall_over_relevant_news_of_company():
-    judgments = {"a": 3, "b": 2, "c": 1, "d": 2}
-    assert recall_at_k(["a", "c", "x"], judgments, k=50) == pytest.approx(1 / 3)
-    assert recall_at_k(["a"], {"a": 1}) == 0.0
 
 
 def test_bootstrap_interval_contains_mean_and_repeats_with_seed():

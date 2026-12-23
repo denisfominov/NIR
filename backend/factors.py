@@ -1,27 +1,9 @@
+"""Факторы новости и компании: отрасль и подотрасль по ОКВЭД, темы, страны и регионы словаря (`vocabulary.json`)."""
+
 from functools import lru_cache
 
 from backend import vocabulary
 
-KEY_RATE = "key_rate"
-FX = "fx"
-FOREIGN_TRADE = "foreign_trade"
-SANCTIONS = "sanctions"
-LABOR = "labor_market"
-CONSUMER = "consumer_demand"
-INFLATION = "inflation"
-REAL_ESTATE = "real_estate"
-PUBLIC_PROCUREMENT = "public_procurement"
-LOGISTICS = "logistics"
-ENERGY_TARIFFS = "energy_tariffs"
-EXPORT = "export"
-OIL_GAS = "commodities:oil_gas"
-METALS = "commodities:metals"
-AGRI = "commodities:agri"
-GOLD = "commodities:gold"
-IT_REGULATION = "it_regulation"
-TOURISM = "tourism"
-HEALTHCARE = "healthcare_regulation"
-TAXES = "taxes"
 REGULATION = "regulation"
 
 MACRO = {key: entry["description"] for key, entry in vocabulary.load()["topics"].items()}
@@ -29,6 +11,10 @@ MACRO = {key: entry["description"] for key, entry in vocabulary.load()["topics"]
 
 def industry(key):
     return f"industry:{key}"
+
+
+def branch(key):
+    return f"branch:{key}"
 
 
 def region(name):
@@ -40,22 +26,38 @@ def country(name):
 
 
 @lru_cache(maxsize=None)
-def industry_of(okved_code):
-    if not okved_code:
-        return None
-    matches = [(len(prefix), key) for key, entry in vocabulary.load()["industries"].items()
-               for prefix in entry["okved"] if okved_code.startswith(prefix)]
+def _by_okved(section, okved_code):
+    """Запись раздела словаря с самым длинным подходящим началом кода."""
+    matches = [(len(prefix), key) for key, entry in vocabulary.load()[section].items()
+               for prefix in entry["okved"] if (okved_code or "").startswith(prefix)]
     return max(matches)[1] if matches else None
+
+
+def industry_of(okved_code):
+    return _by_okved("industries", okved_code)
+
+
+def branch_of(okved_code):
+    """Подотрасль: у частей широкой отрасли свои слова, чтобы новость о поездах не шла авиакомпании."""
+    return _by_okved("branches", okved_code)
+
+
+def field_of(okved_code, narrow=True):
+    """Фактор «дело компании»: подотрасль, а если в словаре ее нет – отрасль."""
+    if narrow and branch_of(okved_code):
+        return branch(branch_of(okved_code))
+    return industry(industry_of(okved_code)) if industry_of(okved_code) else None
 
 
 def industry_label(key):
     return vocabulary.load()["industries"][key]["name"] if key else None
 
 
+def field_label(factor):
+    """Название по ключу `industry:<ключ>` или `branch:<ключ>`."""
+    kind, key = factor.split(":", 1)
+    return vocabulary.load()[{"industry": "industries", "branch": "branches"}[kind]][key]["name"]
+
+
 def industry_factors(key):
     return vocabulary.load()["industries"][key]["factors"] if key else []
-
-
-def industries():
-    return [{"industry": key, "name": entry["name"], "okved": entry["okved"], "factors": entry["factors"]}
-            for key, entry in vocabulary.load()["industries"].items()]

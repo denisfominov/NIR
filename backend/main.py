@@ -25,15 +25,15 @@ from pydantic import BaseModel, Field
 from backend import digest, factors, feedback, icons, vocabulary
 from backend.company.load import load_profiles
 from backend.config import REPO_ROOT, get_settings
-from backend.eval import dense, learned, run
-from backend.eval.slice import load_slice
 from backend.llm.client import LLMUnavailable, OffClient, make_client
-from backend.match import impact
+from backend.match import dense, impact, learned
 from backend.match.links import GROUPS, LinkRanker, profile_facts
 from backend.match.score import rank
 from backend.news import fulltext, translate
 from backend.news.sources import SOURCES, TITLES, safe_url
 from backend.news.store import connect
+from backend.news.window import load_window
+from backend.service import training
 
 PAGE = Path(__file__).with_name("feed_page.html")
 RESULTS = REPO_ROOT / "results"
@@ -69,7 +69,7 @@ def _reason(evidence) -> str:
     if evidence.kind == "topic":
         return "тема: " + _lower(vocabulary.load()["topics"][evidence.key]["name"])
     if evidence.kind == "industry":
-        return "отрасль: " + _lower(factors.industry_label(evidence.key.removeprefix("industry:")))
+        return "отрасль: " + _lower(factors.field_label(evidence.key))
     kind, place = evidence.key.split(":", 1)
     return "география: " + (place if kind == "region" else place.title())    # «Мурманская область», «Южная Корея»
 
@@ -189,7 +189,7 @@ def feed(company_id: str, method: str = "profile", hours: int = Query(72, ge=1, 
     company = _company(company_id)
     now = (at if at.tzinfo else at.replace(tzinfo=timezone.utc)) if at else datetime.now(timezone.utc)
     with closing(connect()) as conn:
-        items = load_slice(conn, now - timedelta(hours=hours), now)
+        items = load_window(conn, now - timedelta(hours=hours), now)
     by_id = {item["id"]: item for item in items}
     if method == "profile":
         news = [_news(by_id[m.news_id], m.score, _evidence(m), [e.kind for e in m.evidence])
@@ -342,7 +342,7 @@ def training_status():
 
 @app.post("/api/train", status_code=202)
 def train_on_votes():
-    """Дообучает M5 сервиса на разметке dev и отметках пользователя (то же, что `run train --feedback`). Около
+    """Дообучает M5 сервиса на разметке dev и отметках пользователя, как `python -m backend.service.training`. Около
     полуминуты: признаки считаются по окну каждой отметки. После обучения режим «обученная» берет новую модель."""
     with closing(feedback.connect()) as votes:
         marks = feedback.all_votes(votes)
@@ -361,12 +361,12 @@ def train_on_votes():
 
 def _train() -> None:
     try:
-        training = run.train_service(embedder=dense.make_embedder())   # векторы – тоже кэш SQLite, создается в потоке
+        found = training.train(embedder=dense.make_embedder())   # векторы – тоже кэш SQLite, создается в потоке
     except Exception as error:                        # noqa: BLE001 – ошибка показывается на странице
         TRAINING.update(state="error", error=str(error))
         return
-    TRAINING.update(state="done", model=training.chosen, pairs=training.pairs,
-                    precision=round(training.cv[training.chosen], 3),
+    TRAINING.update(state="done", model=found.chosen, pairs=found.pairs,
+                    precision=round(found.cv[found.chosen], 3),
                     finished=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 

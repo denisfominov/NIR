@@ -1,3 +1,5 @@
+"""Очистка текста лент: разметка HTML, служебные символы, лишние пробелы, повтор заголовка в анонсе."""
+
 import html
 import re
 
@@ -34,30 +36,5 @@ def clean_item(item):
 
 
 def clean_all(items):
-    cleaned, report = [], {"in": len(items), "changed": 0, "dropped_no_title": 0, "no_text": 0}
-    for item in items:
-        c = clean_item(item)
-        if not c["title"]:
-            report["dropped_no_title"] += 1
-            continue
-        if any(c[k] != item[k] for k in ("title", "summary", "body")):
-            report["changed"] += 1
-        report["no_text"] += not c["has_text"]
-        cleaned.append(c)
-    report["out"] = len(cleaned)
-    return cleaned, report
-
-
-if __name__ == "__main__":
-    from .fetch import fetch_all
-
-    raw, _ = fetch_all()
-    items, report = clean_all(raw)
-    print(report)
-    before = {i["id"]: i for i in raw}
-    shown = 0
-    for item in items:
-        old = before[item["id"]]
-        if shown < 3 and TAG.search(old["summary"] or ""):
-            print(f"\n{item['source']}\n  before: {old['summary'][:250]}\n  after:  {item['summary'][:250]}")
-            shown += 1
+    """Новости с очищенным текстом. Без заголовка новость бесполезна и отбрасывается."""
+    return [item for item in map(clean_item, items) if item["title"]]

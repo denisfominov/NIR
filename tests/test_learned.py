@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from backend.eval import learned
+from backend.match import learned
 from tests.test_run import COMPANY, at, raw
 
 
@@ -12,7 +12,8 @@ def test_features_describe_profile_evidence_age_and_sources():
     assert X.shape == (2, len(learned.FEATURES))
     row = dict(zip(learned.FEATURES, X[0]))
     assert row["name"] == 1 and row["name в заголовке"] == 1 and row["term"] == 0
-    assert row["возраст, ч (log)"] == pytest.approx(np.log1p(24)) and row["число лент (log)"] == pytest.approx(np.log(3))
+    assert row["возраст, ч (log)"] == pytest.approx(np.log1p(24))
+    assert row["число лент (log)"] == pytest.approx(np.log(3))
     assert X[1, :10].sum() == 0
 
 

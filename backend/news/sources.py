@@ -1,5 +1,6 @@
 SOURCES = [
-    {"id": "cbr", "name": "Bank of Russia", "url": "https://www.cbr.ru/rss/eventrss", "country": "RU", "official": True},
+    {"id": "cbr", "name": "Bank of Russia", "url": "https://www.cbr.ru/rss/eventrss", "country": "RU",
+     "official": True},
     {"id": "interfax", "name": "Interfax", "url": "https://www.interfax.ru/rss.asp", "country": "RU"},
     {"id": "tass", "name": "TASS", "url": "https://tass.ru/rss/v2.xml", "country": "RU"},
     {"id": "prime", "name": "PRIME", "url": "https://1prime.ru/export/rss2/index.xml", "country": "RU"},

@@ -1,0 +1,45 @@
+from datetime import datetime, timedelta, timezone
+
+from backend.news import collect, fulltext
+from backend.news.store import connect
+from tests.test_news_store import feed, raw
+
+NOW = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
+
+
+def runs(conn):
+    return [tuple(row) for row in conn.execute("SELECT fetched, sources_ok, errors FROM collect_runs ORDER BY id")]
+
+
+def test_next_collection_is_counted_from_the_last_one(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    assert collect.seconds_until_due(conn, 30, NOW) == 0
+    for finished, wait in ((NOW - timedelta(minutes=10), 20 * 60), (NOW - timedelta(minutes=45), 0)):
+        conn.execute("INSERT INTO collect_runs (started_at, finished_at, fetched, new_items, sources_ok, "
+                     "sources_failed, errors) VALUES ('', ?, 0, 0, 1, 0, '{}')", (finished.isoformat(),))
+        assert collect.seconds_until_due(conn, 30, NOW) == wait
+
+
+def test_failed_collection_is_logged_and_loop_goes_on(tmp_path):
+    conn, lines = connect(tmp_path / "news.db"), []
+
+    def once(conn):
+        if not runs(conn):
+            raise RuntimeError("нет сети")
+        return collect.collect_feeds(conn, fetch=feed(raw("a", "tass", "Цены на сталь выросли")))
+
+    collect.collect_forever(conn, minutes=0, collect=once, log=lines.append, runs=2)
+    assert "сбор не удался" in lines[0] and "нет сети" in lines[0] and "'new_items': 1" in lines[1]
+    assert runs(conn) == [(0, 0, '{"run": "failed"}'), (1, 1, "{}")]
+
+
+def test_collection_adds_pages_and_skips_translation_without_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_BACKEND", "off")
+    collect.translate.get_settings.cache_clear()
+    monkeypatch.setattr(collect, "collect_feeds", lambda conn: {"new_items": 1})
+    monkeypatch.setattr(fulltext, "fetch_recent", lambda conn: {"with_text": 1})
+    try:
+        assert collect.collect(connect(tmp_path / "news.db")) == {
+            "new_items": 1, "pages": {"with_text": 1}, "translated": "языковая модель выключена"}
+    finally:
+        collect.translate.get_settings.cache_clear()

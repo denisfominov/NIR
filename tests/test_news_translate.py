@@ -3,10 +3,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from backend.eval.slice import load_slice
 from backend.llm.client import LLMUnavailable
 from backend.news import translate
 from backend.news.store import connect, save_items
+from backend.news.window import load_window
 
 
 def raw(id, source, title, summary=""):
@@ -50,8 +50,8 @@ def test_slice_reads_translation_and_keeps_original(tmp_path):
     save_items(conn, [raw("a", "bbc", "Copper prices rise", "Copper rose 3%."), raw("b", "tass", "Медь дорожает")])
     translate.translate(conn, Model(), log=lambda _: None)
     conn.commit()
-    items = {item["id"]: item for item in load_slice(conn, datetime(2026, 12, 18, tzinfo=timezone.utc),
-                                                      datetime(2026, 12, 19, tzinfo=timezone.utc))}
+    items = {item["id"]: item for item in load_window(conn, datetime(2026, 12, 18, tzinfo=timezone.utc),
+                                                       datetime(2026, 12, 19, tzinfo=timezone.utc))}
     assert items["a"]["title"] == "Цены на медь выросли" and items["a"]["title_original"] == "Copper prices rise"
     assert items["b"]["title"] == "Медь дорожает" and "title_original" not in items["b"]
 

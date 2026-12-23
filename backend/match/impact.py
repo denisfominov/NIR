@@ -2,13 +2,15 @@
 
 Это функция сервиса, а не метод ранжирования: порядок ленты от нее не зависит, и nDCG ее не измеряет. Модель
 вызывается только по запросу пользователя для одной новости. Вывод должен опираться на цитату из новости, она
-проверяется так же, как в M4 (`links.contains`). Если цитаты в тексте нет, пояснение не показывается.
+проверяется так же, как в M4 (`backend/match/quotes.py`). Если цитаты в тексте нет, пояснение не показывается.
 """
+
 from pathlib import Path
 
 from backend.company.schema import CompanyProfile
 from backend.llm.client import parse_json
-from backend.match.links import contains, news_text, normalize, profile_facts
+from backend.match.links import news_text, profile_facts
+from backend.match.quotes import contains, normalize
 
 PROMPT_VERSION = "impact_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"

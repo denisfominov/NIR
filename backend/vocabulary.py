@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 
 VOCABULARY_FILE = Path(__file__).resolve().parent / "vocabulary.json"
-SECTIONS = ("industries", "topics", "countries", "regions")
+SECTIONS = ("industries", "branches", "topics", "countries", "regions", "signs")
 
 
 @lru_cache(maxsize=1)

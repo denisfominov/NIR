@@ -6,7 +6,7 @@
 Название компании бывает обычным словом: «Победа», «Магнит», «Полюс», «Лента», «ПИК». Такое имя (`ambiguous`)
 засчитывается, только если в тексте оно похоже на имя собственное: написано с большой буквы и стоит в кавычках или
 не в начале предложения, а имя из одних заглавных букв написано заглавными. Иначе «победа хоккеистов» находила бы
-авиакомпанию «Победа».
+авиакомпанию «Победа». Адрес сайта именем не считается: «Лента.ру» – не сеть «Лента».
 """
 
 import re
@@ -18,16 +18,17 @@ import pymorphy3
 WORD = re.compile(r"[a-zа-яё0-9]+(?:-[a-zа-яё0-9]+)*", re.I)
 PROPER_TAGS = {"Name", "Surn", "Patr", "Geox", "Orgn", "Trad", "Abbr"}
 QUOTES = "«\"„“'"
+DOMAIN = re.compile(r"\.(?:ру|рф|ru|com)\b", re.I)
 
 
 @lru_cache(maxsize=1)
-def _morph():
+def morph():
     return pymorphy3.MorphAnalyzer()
 
 
 @lru_cache(maxsize=200_000)
 def lemma(word: str) -> str:
-    return _morph().parse(word)[0].normal_form.replace("ё", "е")
+    return morph().parse(word)[0].normal_form.replace("ё", "е")
 
 
 def words(text: str) -> list[str]:
@@ -39,7 +40,7 @@ def ambiguous(name: str) -> bool:
     found = words(name)
     if len(found) != 1:
         return False
-    parsed = _morph().parse(found[0])[0]
+    parsed = morph().parse(found[0])[0]
     return parsed.is_known and not PROPER_TAGS & set(re.split(r"[ ,]", str(parsed.tag)))
 
 
@@ -54,8 +55,10 @@ def looks_proper(text: str, start: int, end: int) -> bool:
     return bool(before) and (before[-1] in QUOTES or before[-1] not in ".!?:\n")
 
 
-def lemmas(text: str) -> list[str]:
-    return [lemma(word) for word in words(text)]
+@lru_cache(maxsize=20_000)
+def lemmas(text: str) -> tuple[str, ...]:
+    """Начальные формы слов текста. Результат запоминается: одну новость проверяют на признаки многих компаний."""
+    return tuple(lemma(word) for word in words(text))
 
 
 class PhraseMatcher:
@@ -71,7 +74,7 @@ class PhraseMatcher:
         self._index: dict[str, list[tuple[tuple[str, ...], str, bool, bool]]] = {}
         for key, items in phrases.items():
             for phrase in items:
-                lemmatized = tuple(lemmas(phrase))
+                lemmatized = lemmas(phrase)
                 if lemmatized:
                     entry = (lemmatized, key, phrase in strict, phrase.isupper() and len(phrase) > 1)
                     self._index.setdefault(lemmatized[0], []).append(entry)
@@ -80,16 +83,20 @@ class PhraseMatcher:
         return sum(len(entries) for entries in self._index.values())
 
     def find(self, text: str) -> dict[str, list[str]]:
+        tokens = lemmas(text)
+        starts = [start for start, token in enumerate(tokens) if token in self._index]
+        if not starts:
+            return {}
         spans = [match.span() for match in WORD.finditer(text)]
         surface = [text[a:b].lower() for a, b in spans]
-        tokens = [lemma(word) for word in surface]
         found: dict[str, list[str]] = {}
-        for start, token in enumerate(tokens):
-            for phrase, key, strict, upper in self._index.get(token, ()):
-                if tuple(tokens[start:start + len(phrase)]) != phrase:
+        for start in starts:
+            for phrase, key, strict, upper in self._index[tokens[start]]:
+                if tokens[start:start + len(phrase)] != phrase:
                     continue
                 a, b = spans[start]
-                if strict and not (text[a:b].isupper() if upper else looks_proper(text, a, b)):
+                if strict and (DOMAIN.match(text, b) or
+                               not (text[a:b].isupper() if upper else looks_proper(text, a, b))):
                     continue
                 fragment = " ".join(surface[start:start + len(phrase)])
                 hits = found.setdefault(key, [])

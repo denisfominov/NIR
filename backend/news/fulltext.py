@@ -7,7 +7,7 @@
 
     uv run python -m backend.news.fulltext --since 2026-12-15
 
-Сборщик (`python -m backend.news.store`) после каждого сбора сам скачивает страницы новостей за последние сутки.
+Сборщик (`backend/news/collect.py`) после каждого сбора сам скачивает страницы новостей за последние сутки.
 
 Страницы не скачиваются:
 - у зарубежных лент: текст пришлось бы переводить моделью целиком, переводятся только заголовок и анонс;
@@ -25,7 +25,7 @@ import trafilatura
 from trafilatura.deduplication import LRU_TEST
 
 from backend.news.sources import ENGLISH
-from backend.news.store import connect
+from backend.news.store import connect, utc_now
 
 NO_PAGE = {"tass", "finam", "eu_council"}
 LEAD_CHARS = 1500
@@ -85,7 +85,7 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
             conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
                          "status = excluded.status, text = excluded.text, fetched_at = excluded.fetched_at "
                          "WHERE bodies.text = '' AND excluded.text != ''",
-                         (item["id"], status, text, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                         (item["id"], status, text, utc_now()))
         found += bool(text)
         failed += not text
         if n % 200 == 0:

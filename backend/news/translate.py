@@ -20,7 +20,7 @@ from pathlib import Path
 from backend.config import get_settings
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, make_client, parse_json
 from backend.news.sources import ENGLISH
-from backend.news.store import connect
+from backend.news.store import connect, utc_now
 
 PROMPT = (Path(__file__).parent.parent / "llm" / "prompts" / "translate_v1.md").read_text(encoding="utf-8")
 MAX_CHARS = 600
@@ -77,7 +77,7 @@ def translate(conn, client, since: str = "", fallback=None, log=print, limit: in
         errors_in_row = 0
         with conn:
             conn.execute("INSERT INTO translations VALUES (?, ?, ?, ?, ?)",
-                         (item["id"], model, *result, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                         (item["id"], model, *result, utc_now()))
         done += 1
         if done % 50 == 0:
             log(f"переведено {done}")
@@ -86,6 +86,8 @@ def translate(conn, client, since: str = "", fallback=None, log=print, limit: in
 
 def make_clients(fallback: str = FALLBACK):
     settings = get_settings()
+    if settings.llm_backend == "off":
+        raise LLMUnavailable("языковая модель выключена")
     return make_client(settings), make_client(settings, fallback) if fallback else None
 
 
@@ -123,11 +125,11 @@ def main(argv=None):
     parser.add_argument("--since", default="", help="дата, с которой переводить, например 2026-12-15")
     parser.add_argument("--fallback", default=FALLBACK, help="запасная модель, пустая строка – без нее")
     args = parser.parse_args(argv)
-    client, fallback = make_clients(args.fallback)
     try:
+        client, fallback = make_clients(args.fallback)
         print(translate(connect(), client, args.since, fallback))
     except LLMUnavailable as error:
-        raise SystemExit(str(error))
+        raise SystemExit(str(error)) from None
 
 
 if __name__ == "__main__":

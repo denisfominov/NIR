@@ -1,0 +1,319 @@
+"""Таблицы эксперимента по файлам репозитория: манифест среза, разметка и сохраненная выдача методов.
+
+Здесь нет обращений к базе новостей и к моделям. `backend/eval/run.py` прогоняет методы и сохраняет первые 10 новостей
+каждой ленты в `results/<набор>-runs.json` (только id: тексты принадлежат изданиям), а этот модуль считает по ним
+метрики. Поэтому таблицы из `results/` можно проверить на чистой копии репозитория:
+
+    uv run python -m backend.eval.run report --set test --from-runs
+"""
+
+import json
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+from backend.config import REPO_ROOT
+from backend.eval import labels, metrics
+from backend.eval.slice import read_manifest, weeks
+
+SLICES = REPO_ROOT / "data" / "slices"
+LABELS = REPO_ROOT / "data" / "labels"
+RESULTS = REPO_ROOT / "results"
+
+REFERENCE = "M3 профиль"
+LLM_METHOD = "M4 связи LLM"
+
+
+def read_runs(name: str) -> dict:
+    runs = json.loads((RESULTS / f"{name}-runs.json").read_text(encoding="utf-8"))
+    for part in ("methods", "ablation"):
+        runs[part] = {tuple(feed.split("/")): {method: ids.split() for method, ids in by_method.items()}
+                      for feed, by_method in runs[part].items()}
+    runs["named"] = {cid: ids.split() for cid, ids in runs["named"].items()}
+    return runs
+
+
+def read_labeled(name: str) -> tuple[dict, dict, int]:
+    """Манифест среза, разметка по лентам и число размеченных пар – все из файлов репозитория."""
+    manifest = read_manifest(SLICES / f"{name}.json")
+    by_company = {path.stem: labels.read_labels(path) for path in sorted((LABELS / name).glob("*.csv"))}
+    start, end = datetime.fromisoformat(manifest["start"]), datetime.fromisoformat(manifest["end"])
+    return manifest, week_labels(manifest["items"], start, end, by_company), sum(map(len, by_company.values()))
+
+
+def week_labels(items, start, end, judged: dict[str, dict[str, int]]) -> dict[tuple[str, str], dict[str, int]]:
+    """Разметка компании, разложенная по неделям: в идеальную ленту недели идут только новости этой недели."""
+    week = {}
+    for week_start, week_end in weeks(start, end):
+        for item in items:
+            if week_start.isoformat() <= item["published_at"] < week_end.isoformat():
+                week[item["id"]] = f"{week_end:%Y-%m-%d}"
+    split = {}
+    for cid, grades in judged.items():
+        for news_id, grade in grades.items():
+            if news_id in week:
+                split.setdefault((cid, week[news_id]), {})[news_id] = grade
+    return split
+
+
+def important(grades: dict[str, int]) -> int:
+    return sum(grade >= metrics.RELEVANT_FROM for grade in grades.values())
+
+
+def evaluate(ranked: dict, judged: dict) -> dict[str, dict]:
+    """Метрики по методам на лентах, где есть хотя бы одна размеченная новость с оценкой выше 0."""
+    feeds = sorted(key for key in ranked if any(judged.get(key, {}).values()))
+    grades = [judged[key] for key in feeds]
+    table = {}
+    for method in next(iter(ranked.values())):
+        tops = [ranked[key][method][:10] for key in feeds]
+        rated = [{news_id: known[news_id] for news_id in top if news_id in known} for top, known in zip(tops, grades)]
+        table[method] = {
+            "feeds": feeds,
+            "nDCG@10": [metrics.ndcg_at_k(top, known, 10) for top, known in zip(tops, grades)],
+            "nDCG@5": [metrics.ndcg_at_k(top, known, 5) for top, known in zip(tops, grades)],
+            "P@10": [metrics.precision_at_k(top, known, 10) for top, known in zip(tops, grades)],
+            "покрытие": [len(found) / max(len(top), 1) for top, found in zip(tops, rated)],
+            "важные": (sum(map(important, rated)), sum(map(important, grades))),
+        }
+    return table
+
+
+def per_company(values: list[float], feeds: list[tuple]) -> list[float]:
+    """Средняя метрика каждой компании по ее неделям. Недели одной компании не независимы, поэтому интервал и тест
+    считаются по компаниям, а не по лентам."""
+    grouped: dict[str, list[float]] = {}
+    for value, (cid, _) in zip(values, feeds):
+        grouped.setdefault(cid, []).append(value)
+    return [sum(found) / len(found) for _, found in sorted(grouped.items())]
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / len(values) if values else 0.0
+
+
+def _p(value: float) -> str:
+    """10 000 перестановок не отличают p = 0,0001 от нуля, поэтому маленькие значения не округляются до 0.000."""
+    return "< 0.001" if value < 0.001 else f"{value:.3f}"
+
+
+def compare(table: dict[str, dict], reference: str) -> dict[str, tuple[float, float, float, float]]:
+    """Разность nDCG@10 каждого метода с `reference`: среднее, границы 95% интервала по парному бутстрепу и p-value
+    парного перестановочного теста с поправкой Холма на число сравнений."""
+    base = per_company(table[reference]["nDCG@10"], table[reference]["feeds"])
+    others = {method: per_company(row["nDCG@10"], row["feeds"]) for method, row in table.items()
+              if method != reference and row["nDCG@10"]}
+    p_values = metrics.holm({method: metrics.paired_permutation_test(values, base)
+                             for method, values in others.items()})
+    return {method: (*metrics.paired_bootstrap_difference(values, base), p_values[method])
+            for method, values in others.items()}
+
+
+def format_table(table: dict[str, dict], reference: str = REFERENCE) -> str:
+    """Средние по компаниям, бутстреп-интервал и сравнение с `reference`. «Важных в десятке» – сколько новостей с
+    оценкой 2–3 увидит аналитик, если прочитает первые 10 новостей каждой ленты, из всех таких новостей разметки."""
+    versus = compare(table, reference)
+    lines = [f"| Метод | nDCG@10 | 95% интервал | nDCG@5 | P@10 | важных в десятке | покрытие | разность с {reference} "
+             "(95% интервал) | p, Холм |", "|---|---|---|---|---|---|---|---|---|"]
+    for method, row in table.items():
+        ndcg = per_company(row["nDCG@10"], row["feeds"])
+        low, high = metrics.bootstrap_interval(ndcg) if ndcg else (0.0, 0.0)
+        top5, precision, coverage = (_mean(per_company(row[metric], row["feeds"]))
+                                     for metric in ("nDCG@5", "P@10", "покрытие"))
+        found, total = row["важные"]
+        difference = "– | –"
+        if method in versus:
+            diff, d_low, d_high, p = versus[method]
+            difference = f"{diff:+.3f} ({d_low:+.3f}…{d_high:+.3f}) | {_p(p)}"
+        lines.append(f"| {method} | {_mean(ndcg):.3f} | {low:.3f}–{high:.3f} | {top5:.3f} | {precision:.3f} "
+                     f"| {found} из {total} | {coverage:.2f} | {difference} |")
+    return "\n".join(lines)
+
+
+def format_versus(table: dict[str, dict], method: str = LLM_METHOD) -> str:
+    """Разность `method` со всеми остальными: таблица выше сравнивает методы только с M3."""
+    if method not in table:
+        return ""
+    parts = [f"{other} {-diff:+.3f} ({-high:+.3f}…{-low:+.3f}, p {'' if p < 0.001 else '= '}{_p(p)})"
+             for other, (diff, low, high, p) in compare(table, method).items()]
+    return (f"Разность nDCG@10 {method} с остальными методами (95% интервал, p с поправкой Холма): "
+            f"{'; '.join(parts)}.\n\n")
+
+
+def format_ablation(runs: dict, judged: dict) -> str:
+    """Варианты каждого метода сравниваются с самим методом: варианты M3 с M3, варианты M4 с M4."""
+    tables = []
+    for reference in (REFERENCE, LLM_METHOD):
+        variants = {feed: {reference: by_method[reference],
+                           **{name: ids for name, ids in runs["ablation"][feed].items() if name[:3] == reference[:3]}}
+                    for feed, by_method in runs["methods"].items() if reference in by_method}
+        if variants:
+            tables.append(format_table(evaluate(variants, judged), reference))
+    return "\n\n".join(tables)
+
+
+def detectable(name: str, table: dict[str, dict], reference: str = REFERENCE) -> str:
+    """Наименьшая различимая разность с методом сравнения. Считается только по dev, до test, и сохраняется: на test
+    отчет приводит число, посчитанное по dev. Мощность, посчитанная по тем же результатам test, лишь пересказала бы
+    p-value."""
+    path = RESULTS / "detectable.json"
+    if name == "dev":
+        reference_ndcg = per_company(table[reference]["nDCG@10"], table[reference]["feeds"])
+        found = {method: metrics.detectable_difference(per_company(row["nDCG@10"], row["feeds"]), reference_ndcg)
+                 for method, row in table.items() if method != reference and row["nDCG@10"]}
+        found = {method: value for method, value in found.items() if value == value}     # без nan
+        path.write_text(json.dumps({"companies": len(reference_ndcg), "values": found}, ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+    elif path.exists():
+        found = json.loads(path.read_text(encoding="utf-8"))["values"]
+    else:
+        return ""
+    if not found:
+        return ""
+    return (f"Наименьшая разность nDCG@10 с {reference}, которую парное сравнение по компаниям заметит с мощностью "
+            f"80% (α = 0,05), по разбросу разностей на dev{' до test' if name != 'dev' else ''}: " +
+            ", ".join(f"{method} {value:.3f}" for method, value in found.items()) + ".\n\n")
+
+
+def format_importance(judged: dict, named_news: dict[str, list[str]]) -> str:
+    """Сколько важных новостей в разметке и в скольких из них компания не названа: такие новости оповещения по
+    упоминаниям пропустят."""
+    feeds = [grades for grades in judged.values() if any(grades.values())]
+    found = [(cid, news_id) for (cid, _), grades in judged.items() for news_id, grade in grades.items()
+             if grade >= metrics.RELEVANT_FROM]
+    if not found:
+        return "Важных новостей (оценка 2–3) в разметке нет."
+    unnamed = sum(news_id not in named_news.get(cid, ()) for cid, news_id in found)
+    ideal = sum(min(important(grades), 10) for grades in feeds) / 10 / len(feeds)
+    return (f"Важных новостей (оценка 2–3): {len(found)}, лент хотя бы с одной такой новостью: "
+            f"{sum(important(grades) > 0 for grades in feeds)} из {len(feeds)}, P@10 идеальной ленты: {ideal:.3f}. "
+            f"Компания не названа в {unnamed} из {len(found)} важных новостей ({unnamed / len(found):.0%}).")
+
+
+def format_groups(table: dict[str, dict], named: dict[str, int]) -> str:
+    """nDCG@10 отдельно для половины компаний, которых называют в новостях чаще, и половины, которых реже. Деление
+    по рангу, а не по порогу: у многих компаний почти нет упоминаний, и порог по медиане мог бы оставить одну группу
+    пустой. Оповещения по упоминаниям должны проигрывать там, где компанию называют редко."""
+    if len(named) < 2:
+        return ""
+    order = sorted(named, key=lambda cid: (named[cid], cid))
+    rarely, often = set(order[:len(order) // 2]), set(order[len(order) // 2:])
+    span = lambda group: f"{min(named[c] for c in group)}–{max(named[c] for c in group)}"  # noqa: E731
+    lines = [f"| Метод | называют часто (компаний: {len(often)}, новостей с названием: {span(often)}) | "
+             f"называют редко (компаний: {len(rarely)}, новостей с названием: {span(rarely)}) |", "|---|---|---|"]
+    for method, row in table.items():
+        companies = sorted({cid for cid, _ in row["feeds"]})
+        by_company = dict(zip(companies, per_company(row["nDCG@10"], row["feeds"])))
+        parts = []
+        for group in (often, rarely):
+            values = [value for cid, value in by_company.items() if cid in group]
+            parts.append(f"{_mean(values):.3f}" if values else "–")
+        lines.append(f"| {method} | {parts[0]} | {parts[1]} |")
+    return "\n".join(lines)
+
+
+def format_gaps(manifest: dict) -> str:
+    """Перерывы в сборе из манифеста среза."""
+    gaps = manifest.get("gaps", [])
+    if not gaps:
+        return "Перерывов в сборе дольше 45 минут нет."
+    hours = sum((datetime.fromisoformat(b) - datetime.fromisoformat(a)).total_seconds() for a, b in gaps) / 3600
+    spans = ", ".join(f"{datetime.fromisoformat(a):%d.%m %H:%M} – {datetime.fromisoformat(b):%d.%m %H:%M}"
+                      for a, b in gaps)
+    lost = sorted(manifest.get("hours_lost", {}).items(), key=lambda pair: -pair[1])
+    by_feed = ", ".join(f"{feed} {value:g}" for feed, value in lost if value)
+    return (f"Перерывы в сборе дольше 45 минут ({hours:.0f} ч, UTC): {spans}."
+            + (f" Часов без сбора по лентам: {by_feed}." if by_feed else ""))
+
+
+def format_cost(name: str) -> str:
+    """Таблица скорости по записи `pool`. Если пул еще не строился, таблицы нет."""
+    path = RESULTS / f"{name}-cost.json"
+    if not path.exists():
+        return ""
+    cost = json.loads(path.read_text(encoding="utf-8"))
+    model = cost.pop("_model", None)
+    lines = ["| Метод | секунд на ленту | запросов к модели на ленту |", "|---|---|---|"]
+    for method, row in cost.items():
+        requests = f"{row['requests_per_feed']:.1f}" if "requests_per_feed" in row else "–"
+        lines.append(f"| {method} | {row['seconds_per_feed']:.3f} | {requests} |")
+    note = ""
+    if model:
+        full = max(row.get("requests_per_feed", 0) for row in cost.values()) * model["seconds_per_request"]
+        note = (f"\n\nМодель {model['model']}: {model['requests']} запросов, еще {model['from_cache']} взяты из кэша, "
+                f"{model['seconds_per_request']:.1f} с на запрос. Без кэша M4 заняла бы {full:.0f} с на ленту.")
+    return "## Время\n\nИзмерено при построении пула, на этом компьютере.\n\n" + "\n".join(lines) + note + "\n\n"
+
+
+KIND_NAMES = {"name": "компания", "term": "продукт или сырье", "topic": "тема", "industry": "отрасль",
+              "geo": "география"}
+SOURCES = {"both": "M3 и BM25", "m3": "только M3", "bm25": "только BM25"}
+REASONS = {"quote_not_found": "цитаты нет в тексте", "quote_word_form": "те же слова в другой форме",
+           "quote_short": "цитата короче трех знаков", "name_not_in_quote": "для факта «компания» в цитате нет имени",
+           "unknown_fact": "нет такого факта", "format": "неверный формат"}
+
+
+def format_links(m4: dict) -> str:
+    """Модель, версия промпта и разбор связей M4: причины отказов, виды принятых связей, откуда кандидаты."""
+    if not m4:
+        return "Методы на языковой модели не запускались (LLM_BACKEND=off).\n"
+    stats = Counter(m4["stats"])
+    rejected = sum(count for key, count in stats.items() if key.startswith("rejected_"))
+    lines = [f"## Проверка цитат M4\n\nМодель: {m4['model']}, промпт {m4['prompt']}. Кандидатов {stats['news']}, "
+             f"ошибок сервера модели (новость пропущена): {stats['model_errors']}. Модель предложила "
+             f"{stats['proposed']} связей, проверку не прошли {rejected} "
+             f"({rejected / (stats['proposed'] or 1):.0%}).\n",
+             "| Причина отказа | Связей |", "|---|---|"]
+    lines += [f"| {text} | {stats['rejected_' + reason]} |" for reason, text in REASONS.items()]
+    lines += ["", "Принятые связи по виду факта: " + ", ".join(f"{text} {stats['kept_' + kind]}"
+                                                            for kind, text in KIND_NAMES.items()) + ".", "",
+              "| Откуда кандидат | Кандидатов | С принятой связью |", "|---|---|---|"]
+    lines += [f"| {text} | {stats['candidates_' + source]} | {stats['linked_' + source]} |"
+              for source, text in SOURCES.items()]
+    return "\n".join(lines) + "\n"
+
+
+def write(name: str) -> Path:
+    """Отчет `results/<набор>.md` по сохраненной выдаче методов, разметке и манифесту."""
+    runs, (manifest, judged, pairs) = read_runs(name), read_labeled(name)
+    table = evaluate(runs["methods"], judged)
+    feeds = len(next(iter(table.values()))["feeds"])
+    empty = sum(1 for grades in judged.values() if grades and not any(grades.values()))
+    week_ends = ", ".join(f"{week[8:]}.{week[5:7]}" for week in sorted({week for _, week in runs["methods"]}))
+    text = (f"# Результаты: {name}\n\nНовостей: {manifest['count']}, размеченных пар: {pairs}. Ленты строятся на конец "
+            f"каждой недели ({week_ends}). Лент «компания × неделя» в оценке: {feeds}, исключено лент без "
+            f"релевантных новостей: {empty}. {format_importance(judged, runs['named'])} {format_gaps(manifest)}\n\n"
+            f"{format_table(table)}\n\n{format_versus(table)}{detectable(name, table)}"
+            f"## Абляция\n\n{format_ablation(runs, judged)}\n\n"
+            f"## Компании, которых называют часто и редко\n\n"
+            f"{format_groups(table, {cid: len(ids) for cid, ids in runs['named'].items()})}\n\n"
+            f"{format_cost(name)}{format_links(runs['m4'])}")
+    if runs["m5"]:
+        text += f"\n## M5: обучение на dev\n\n{runs['m5']}"
+    path = RESULTS / f"{name}.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def errors(name: str, examples: int = 3) -> Path:
+    """Разбор ошибок для отчета: у каждого метода – сколько новостей с оценкой 0 в первой пятерке и сколько новостей
+    с оценкой 3 он не поставил в десятку, с примерами заголовков. Считается по выдаче, которую сохранил `report`."""
+    manifest, judged, _ = read_labeled(name)
+    titles = {item["id"]: item["title"] for item in manifest["items"]}
+    ranked = read_runs(name)["methods"]
+    lines = [f"# Разбор ошибок: {name}\n"]
+    for method in next(iter(ranked.values())):
+        noise, missed = [], []
+        for (cid, week), feed in sorted(ranked.items()):
+            grades = judged.get((cid, week), {})
+            top = feed[method]
+            noise += [(cid, news_id) for news_id in top[:5] if grades.get(news_id) == 0]
+            missed += [(cid, news_id) for news_id, grade in grades.items() if grade == 3 and news_id not in top[:10]]
+        lines.append(f"## {method}\n\nНеважных (0) в первой пятерке: {len(noise)}, критичных (3) вне десятки: "
+                     f"{len(missed)}.\n")
+        lines += [f"- шум, {cid}: {titles.get(news_id, news_id)}" for cid, news_id in noise[:examples]]
+        lines += [f"- пропуск, {cid}: {titles.get(news_id, news_id)}" for cid, news_id in missed[:examples]]
+        lines.append("")
+    path = RESULTS / f"{name}-errors.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path

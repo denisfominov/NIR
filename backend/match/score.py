@@ -5,13 +5,17 @@
 - `name` – компания названа (название или другое имя из `aliases`);
 - `term` – фраза из продуктов, сырья, рынков, покупателей или поставщиков компании;
 - `topic` – тема, к которой компания чувствительна по профилю;
-- `industry` – отрасль компании по ОКВЭД;
+- `industry` – подотрасль компании по ОКВЭД (авиация, розница, сталь), а если ее нет в словаре – отрасль;
 - `geo` – регион работы или страна сбыта.
 
-Регион или страна сами по себе новость не отбирают, только вместе с признаком другого вида. Признак одного вида
-считается один раз, даже если совпало несколько фраз: десять упоминаний стали не делают новость в десять раз важнее.
-Совпадение в заголовке весит больше, чем в тексте. Итог умножается на свежесть: балл уменьшается вдвое каждые
-`half_life_hours`. Вес 0 выключает признак, так устроена абляция.
+Регион, страна и тема «регулирование» сами по себе новость не отбирают, только вместе с признаком другого вида:
+Москва и Госдума есть в новостях о чем угодно. Признак одного вида считается один раз, даже если совпало несколько
+фраз: десять упоминаний стали не делают новость в десять раз важнее. Совпадение в заголовке весит больше, чем в
+тексте. Итог умножается на свежесть: балл уменьшается вдвое каждые `half_life_hours`. Вес 0 выключает признак, так
+устроена абляция.
+
+Совпадение слов не гарантирует, что новость о делах компании, поэтому есть сомнения (`CompanyMatcher.doubts`): событие
+в чужой стране и происшествие, война или спорт в заголовке. Каждое умножает балл на `doubt`.
 """
 
 from dataclasses import dataclass, field, replace
@@ -20,10 +24,12 @@ from functools import lru_cache
 
 from backend import factors
 from backend.company.schema import CompanyProfile
-from backend.match.tags import news_factors, news_text
+from backend.match.tags import ASIDE, HOME, news_factors, news_text, published
 from backend.match.text import PhraseMatcher, ambiguous
 
 KINDS = ("name", "term", "topic", "industry", "geo")
+CONTEXT_TOPICS = {factors.REGULATION}  # темы, которые отбирают новость только вместе с другим признаком
+FOREIGN, INCIDENT = "событие в другой стране", "происшествие, война или спорт"
 
 
 @dataclass(frozen=True)
@@ -35,13 +41,16 @@ class Weights:
     geo: float = 0.5
     title_bonus: float = 1.5
     half_life_hours: float | None = 48.0
+    doubt: float = 0.5
 
     def without(self, kind: str) -> "Weights":
-        """Те же веса без одного признака; `freshness` выключает учет возраста новости."""
+        """Те же веса без одного признака; `freshness` выключает учет возраста новости, `doubt` – сомнения."""
         if kind == "freshness":
             return replace(self, half_life_hours=None)
         if kind == "title":
             return replace(self, title_bonus=1.0)
+        if kind == "doubt":
+            return replace(self, doubt=1.0)
         return replace(self, **{kind: 0.0})
 
 
@@ -52,18 +61,25 @@ class Evidence:
     fragments: list[str]
     in_title: bool
 
+    @property
+    def context(self) -> bool:
+        """Признак, который отбирает новость только вместе с другим: регион, страна, общая тема."""
+        return self.kind == "geo" or self.key in CONTEXT_TOPICS
+
 
 @dataclass
 class Match:
     news_id: str
     score: float
     evidence: list[Evidence] = field(default_factory=list)
+    doubts: list[str] = field(default_factory=list)
 
 
 class CompanyMatcher:
-    """Признаки одной компании, подготовленные для быстрой проверки многих новостей."""
+    """Признаки одной компании, подготовленные для быстрой проверки многих новостей. `narrow=False` – абляция:
+    вместо подотрасли берется вся отрасль."""
 
-    def __init__(self, company: CompanyProfile):
+    def __init__(self, company: CompanyProfile, narrow: bool = True):
         self.company = company
         names = [company.name, *company.aliases]
         self.names = PhraseMatcher({"name": names}, strict=[name for name in names if ambiguous(name)])
@@ -71,11 +87,9 @@ class CompanyMatcher:
                                     company.suppliers) for fact in group]
         self.terms = PhraseMatcher({f"term:{fact.value}": fact.terms for fact in facts if fact.terms})
         self.factor_kinds: dict[str, str] = {topic.key: "topic" for topic in company.topics}
-        for code in [company.okved, *company.okved_extra]:
-            industry = factors.industry_of(code)
-            if industry:
-                self.factor_kinds.setdefault(factors.industry(industry), "industry")
-        for region in {company.region, *company.operating_regions}:
+        fields = [factors.field_of(code, narrow) for code in [company.okved, *company.okved_extra]]
+        self.factor_kinds.update({key: "industry" for key in fields if key})
+        for region in {company.region, *company.operating_regions} - {""}:
             self.factor_kinds[factors.region(region)] = "geo"
         for country in company.countries:
             self.factor_kinds[factors.country(country)] = "geo"
@@ -93,18 +107,35 @@ class CompanyMatcher:
                 found.append(Evidence(kind, key, hits, key in title_factors))
         return found
 
+    def doubts(self, item, named: bool) -> list[str]:
+        """Почему новость с признаками профиля может быть не о делах компании. Если компания названа, сомнений нет.
+        Новость о мировых ценах на сырье компании не считается чужой, какие бы страны в ней ни упоминались."""
+        if named:
+            return []
+        found, title = news_factors(item), news_factors({"title": item.get("title", "")})
+        countries = {key for key in found if key.startswith("country:")}
+        at_home = HOME in found or any(key.startswith("region:") for key in found)
+        prices = any(key.startswith("commodities:") and key in self.factor_kinds for key in title)
+        doubts = []
+        if countries and not at_home and not countries & self.factor_kinds.keys() \
+                and not (prices and not countries & title.keys()):
+            doubts.append(FOREIGN)
+        if ASIDE in title:
+            doubts.append(INCIDENT)
+        return doubts
 
-def freshness(published: str | None, now: datetime, half_life_hours: float | None) -> float:
-    if half_life_hours is None or not published:
+
+def freshness(moment: str, now: datetime, half_life_hours: float | None) -> float:
+    if half_life_hours is None or not moment:
         return 1.0
-    age_hours = max((now - datetime.fromisoformat(published)).total_seconds() / 3600, 0.0)
+    age_hours = max((now - datetime.fromisoformat(moment)).total_seconds() / 3600, 0.0)
     return 0.5 ** (age_hours / half_life_hours)
 
 
 def score(matcher: CompanyMatcher, item, now: datetime, weights: Weights = Weights()) -> Match:
     evidence = matcher.evidence(item)
-    if all(e.kind == "geo" for e in evidence):
-        # регион или страна без связи с делом компании – это не повод показывать новость
+    if all(e.context for e in evidence):
+        # регион, страна или закон без связи с делом компании – это не повод показывать новость
         return Match(item["id"], 0.0, evidence)
     total = 0.0
     for kind in KINDS:
@@ -112,26 +143,27 @@ def score(matcher: CompanyMatcher, item, now: datetime, weights: Weights = Weigh
         if of_kind:
             bonus = weights.title_bonus if any(e.in_title for e in of_kind) else 1.0
             total += getattr(weights, kind) * bonus
-    published = item.get("published_at") or item.get("fetched_at")
-    total *= freshness(published, now, weights.half_life_hours)
-    return Match(item["id"], total, evidence)
+    doubts = matcher.doubts(item, any(e.kind == "name" for e in evidence))
+    total *= freshness(published(item), now, weights.half_life_hours) * weights.doubt ** len(doubts)
+    return Match(item["id"], total, evidence, doubts)
 
 
-def rank(company: CompanyProfile, items, now: datetime, k: int = 10, weights: Weights = Weights()) -> list[Match]:
+def rank(company: CompanyProfile, items, now: datetime, k: int = 10, weights: Weights = Weights(),
+         narrow: bool = True) -> list[Match]:
     """Первые k новостей с положительным баллом. При равном балле выше более свежая новость, затем по id."""
-    matcher = matcher_for(company)
+    matcher = matcher_for(company, narrow)
     matches = [m for m in (score(matcher, item, now, weights) for item in items) if m.score > 0]
-    published = {item["id"]: item.get("published_at") or item.get("fetched_at") or "" for item in items}
+    moments = {item["id"]: published(item) for item in items}
     matches.sort(key=lambda m: m.news_id)
-    matches.sort(key=lambda m: published[m.news_id], reverse=True)
+    matches.sort(key=lambda m: moments[m.news_id], reverse=True)
     matches.sort(key=lambda m: m.score, reverse=True)
     return matches[:k]
 
 
 @lru_cache(maxsize=256)
-def _matcher(company_json: str) -> CompanyMatcher:
-    return CompanyMatcher(CompanyProfile.model_validate_json(company_json))
+def _matcher(company_json: str, narrow: bool) -> CompanyMatcher:
+    return CompanyMatcher(CompanyProfile.model_validate_json(company_json), narrow)
 
 
-def matcher_for(company: CompanyProfile) -> CompanyMatcher:
-    return _matcher(company.model_dump_json())
+def matcher_for(company: CompanyProfile, narrow: bool = True) -> CompanyMatcher:
+    return _matcher(company.model_dump_json(), narrow)

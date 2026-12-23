@@ -2,8 +2,8 @@
 
 В M3 веса признаков (название 3, фраза профиля 2, тема 1,5 …) заданы экспертно. M5 проверяет, можно ли подобрать их
 по данным. Каждая пара «компания – новость» описывается признаками: какие признаки профиля M3 нашлись и были ли они
-в заголовке, возраст новости, балл BM25, близость векторов M2, число лент, где вышла новость. Модель предсказывает
-вероятность того, что новость важна (оценка 2–3), лента упорядочена по этой вероятности.
+в заголовке, сомнения M3, возраст новости, балл BM25, близость векторов M2, число лент, где вышла новость. Модель
+предсказывает вероятность того, что новость важна (оценка 2–3), лента упорядочена по этой вероятности.
 
 Модель – логистическая регрессия с L2-регуляризацией, признаки стандартизуются в конвейере (Pipeline), чтобы среднее
 и масштаб считались только по обучающей части. Важных новостей мало, поэтому классы взвешены (`class_weight`).
@@ -30,14 +30,13 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from backend.company.schema import CompanyProfile
-from backend.eval.baselines import BM25, content_lemmas, profile_query
-from backend.eval.dense import NEWS_CHARS, _unit, profile_text
-from backend.match.score import KINDS, matcher_for
+from backend.match.bm25 import index_of, profile_query
+from backend.match.dense import NEWS_CHARS, profile_text, unit
+from backend.match.score import FOREIGN, INCIDENT, KINDS, matcher_for
 from backend.match.tags import news_text
-from backend.eval.metrics import RELEVANT_FROM as RELEVANT
 
-FEATURES = [*KINDS, *(f"{kind} в заголовке" for kind in KINDS), "возраст, ч (log)", "BM25", "близость M2",
-            "число лент (log)"]
+FEATURES = [*KINDS, *(f"{kind} в заголовке" for kind in KINDS), FOREIGN, INCIDENT, "возраст, ч (log)", "BM25",
+            "близость M2", "число лент (log)"]
 C_GRID = np.logspace(-3, 2, 11)
 FOLDS = 5
 
@@ -46,23 +45,24 @@ def features(company: CompanyProfile, items, now: datetime, embedder=None) -> np
     """Матрица признаков новостей окна для одной компании."""
     matcher = matcher_for(company)
     texts = [news_text(item) for item in items]
-    index = BM25([content_lemmas(text) for text in texts])
+    index = index_of(tuple(texts))
     query = profile_query(company)
     bm25 = np.array([index.score(query, i) for i in range(len(items))])
     bm25 = bm25 / bm25.max() if len(items) and bm25.max() > 0 else bm25
     dense = np.zeros(len(items))
     if embedder is not None and items:
-        center = _unit(embedder.embed([profile_text(company)])[0])
+        center = unit(embedder.embed([profile_text(company)])[0])
         vectors = embedder.embed([text[:NEWS_CHARS] for text in texts])
-        dense = np.array([float(_unit(vector) @ center) for vector in vectors])
+        dense = np.array([float(unit(vector) @ center) for vector in vectors])
     rows = []
     for i, item in enumerate(items):
         evidence = matcher.evidence(item)
         found = {e.kind for e in evidence}
         in_title = {e.kind for e in evidence if e.in_title}
+        doubts = matcher.doubts(item, "name" in found)
         age = max((now - datetime.fromisoformat(item["published_at"])).total_seconds() / 3600, 0.0)
-        rows.append([*(kind in found for kind in KINDS), *(kind in in_title for kind in KINDS), math.log1p(age),
-                     bm25[i], dense[i], math.log(item.get("group_size") or 1)])
+        rows.append([*(kind in found for kind in KINDS), *(kind in in_title for kind in KINDS), FOREIGN in doubts,
+                     INCIDENT in doubts, math.log1p(age), bm25[i], dense[i], math.log(item.get("group_size") or 1)])
     return np.asarray(rows, dtype=float).reshape(len(items), len(FEATURES))
 
 
@@ -163,7 +163,7 @@ class LearnedRanker:
 
 
 def format_training(training: Training) -> str:
-    lines = [f"Обучено на {training.pairs} размеченных парах dev, важных (оценка {RELEVANT}–3): {training.positives}. "
+    lines = [f"Обучено на {training.pairs} размеченных парах dev, важных (оценка 2–3): {training.positives}. "
              f"Средняя точность на кросс-валидации по компаниям:"]
     lines += [f"- {name}: {score:.3f}" for name, score in training.cv.items()]
     lines.append(f"\nВ M5 выбрана модель «{training.chosen}».")

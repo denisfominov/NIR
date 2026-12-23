@@ -2,17 +2,18 @@
 
 Модель получает пронумерованные факты профиля и текст новости и возвращает список связей «факт – цитата». Связь
 принимается, только если факт с таким номером есть в профиле и цитата дословно и целыми словами есть в тексте
-новости. Регистр, «ё» и знаки между словами не различаются, форма слова различается. Для факта «компания» цитата еще должна содержать ее
-название или другое имя из профиля. Остальные связи отбрасываются и считаются в статистике: доля отброшенных
-показывает, как часто модель выдумывает. Балл считается как в M3 (`backend/match/score.py`): вид связи –
-вес, вид считается один раз, цитата из заголовка дает бонус, география без других связей дает 0, итог умножается на
-свежесть.
+новости. Регистр, «ё» и знаки между словами не различаются, форма слова различается. Для факта «компания» цитата
+еще должна содержать ее название или другое имя из профиля. Остальные связи отбрасываются и считаются в статистике:
+доля отброшенных показывает, как часто модель выдумывает.
+
+Балл считается как в M3 (`backend/match/score.py`): вид связи – вес, вид считается один раз, цитата из заголовка
+дает бонус, география и общая тема без других связей дают 0, каждое сомнение уменьшает балл вдвое, итог умножается на
+свежесть. Отличие от M3 только в том, кто находит связи.
 
 Модель дорогая, поэтому M4 – второй этап. Кандидаты – объединение первых `depth` новостей M3 и BM25, модель
 оценивает только их. Новость, которую не нашел ни один из этих методов, M4 тоже не покажет.
 """
 
-import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -21,14 +22,18 @@ from pathlib import Path
 from backend import factors, vocabulary
 from backend.company.schema import CompanyProfile
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, parse_json
-from backend.eval.baselines import by_bm25
-from backend.match.score import Weights, freshness, matcher_for, rank
+from backend.match.bm25 import by_bm25
+from backend.match.quotes import contains, normalize, words_of
+from backend.match.score import CONTEXT_TOPICS, Weights, freshness, matcher_for, rank
+from backend.match.tags import published
 from backend.match.text import lemmas
 
 PROMPT_VERSION = "links_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
 MAX_NEWS_CHARS = 2500
 MIN_QUOTE_CHARS = 3
+# сколько первых новостей M3 и BM25 читает модель. Сервис берет меньше, иначе первую ленту пришлось бы ждать минут шесть
+DEPTH, SERVICE_DEPTH = 30, 10
 
 # раздел профиля -> вид признака из M3, чтобы веса и абляция были общими
 GROUPS = {"products": ("p", "продукт"), "inputs": ("r", "сырье и затраты"), "markets": ("m", "рынок"),
@@ -40,6 +45,7 @@ class FactRef:
     id: str
     kind: str
     text: str
+    context: bool = False       # связь с ним одним новость не отбирает
 
 
 @dataclass
@@ -49,6 +55,7 @@ class Link:
     quote: str
     why: str
     in_title: bool = False
+    context: bool = False
 
 
 @dataclass
@@ -57,6 +64,7 @@ class Judgement:
     score: float
     links: list[Link] = field(default_factory=list)
     rejected: Counter = field(default_factory=Counter)
+    doubts: list[str] = field(default_factory=list)
 
 
 def profile_facts(company: CompanyProfile) -> list[FactRef]:
@@ -70,11 +78,12 @@ def profile_facts(company: CompanyProfile) -> list[FactRef]:
             facts.append(FactRef(f"{prefix}{number}", "term", f"{label}: {fact.value}"))
     topics = vocabulary.load()["topics"]
     for number, topic in enumerate(company.topics, 1):
-        facts.append(FactRef(f"t{number}", "topic", f"тема: {topics[topic.key]['name']} – {topic.reason}"))
+        facts.append(FactRef(f"t{number}", "topic", f"тема: {topics[topic.key]['name']} – {topic.reason}",
+                             context=topic.key in CONTEXT_TOPICS))
     countries = [country.title() for country in company.countries]
-    places = [company.region, *company.operating_regions, *countries]
+    places = [place for place in (company.region, *company.operating_regions, *countries) if place]
     for number, place in enumerate(dict.fromkeys(places), 1):
-        facts.append(FactRef(f"g{number}", "geo", f"география: {place}"))
+        facts.append(FactRef(f"g{number}", "geo", f"география: {place}", context=True))
     return facts
 
 
@@ -93,36 +102,16 @@ def messages(company: CompanyProfile, item) -> list[dict]:
     return [{"role": "system", "content": PROMPT.read_text(encoding="utf-8")}, {"role": "user", "content": user}]
 
 
-_QUOTES = str.maketrans({"«": '"', "»": '"', "„": '"', "“": '"', "”": '"', "'": '"', "ё": "е", "Ё": "е",
-                         " ": " ", "–": "-", "—": "-"})
-
-
-def normalize(text: str) -> str:
-    text = text.translate(_QUOTES).lower()
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def _words(text: str) -> str:
-    return " ".join(re.findall(r"\w+", text))
-
-
 def _same_lemmas(text: str, quote: str) -> bool:
     words = " ".join(lemmas(quote))
     return bool(words) and f" {words} " in f" {' '.join(lemmas(text))} "
 
 
-def contains(text: str, quote: str) -> bool:
-    """Цитата есть в тексте целыми словами: «ПИК» не находится внутри «спикер». Слова сравниваются дословно, знаки
-    между ними – нет: модель пропускает кавычки и дефисы («группе черкизово», «денежно кредитной»)."""
-    words = _words(quote)
-    return bool(words) and f" {words} " in f" {_words(text)} "
-
-
 def _names_in(company: CompanyProfile, text: str, quote: str) -> bool:
     """В цитате есть имя компании, найденное в самой новости: «победа» из «победы хоккеистов» не подходит. Имя и
     цитата сравниваются по словам: сопоставитель возвращает «hh.ru» как «hh ru»."""
-    words = f" {_words(quote)} "
-    return any(f" {_words(normalize(fragment))} " in words
+    words = f" {words_of(quote)} "
+    return any(f" {words_of(normalize(fragment))} " in words
                for fragments in matcher_for(company).names.find(text).values() for fragment in fragments)
 
 
@@ -150,12 +139,14 @@ def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
         elif check_quotes and fact.kind == "name" and company is not None and not _names_in(company, text, quote):
             rejected["name_not_in_quote"] += 1
         else:
-            kept.append(Link(fact.id, fact.kind, quote, str(raw.get("why", "")), contains(title_norm, quote)))
+            kept.append(Link(fact.id, fact.kind, quote, str(raw.get("why", "")), contains(title_norm, quote),
+                             fact.context))
     return kept, rejected
 
 
-def link_score(links: list[Link], weights: Weights = Weights()) -> float:
-    if all(link.kind == "geo" for link in links):
+def link_score(links: list, weights: Weights = Weights()) -> float:
+    """Сумма весов по видам связей. Так же складываются признаки M3 (`Evidence`) в `backend/eval/sensitivity.py`."""
+    if all(link.context for link in links):
         return 0.0
     total = 0.0
     for kind in {link.kind for link in links}:
@@ -168,7 +159,7 @@ def link_score(links: list[Link], weights: Weights = Weights()) -> float:
 class LinkRanker:
     """M4 для одной модели. `check_quotes=False` – абляция: связи принимаются без проверки цитат."""
 
-    def __init__(self, client, weights: Weights = Weights(), check_quotes: bool = True, depth: int = 30):
+    def __init__(self, client, weights: Weights = Weights(), check_quotes: bool = True, depth: int = DEPTH):
         self.client = client
         self.weights = weights
         self.check_quotes = check_quotes
@@ -197,9 +188,10 @@ class LinkRanker:
         self.stats["kept"] += len(links)
         self.stats.update({f"rejected_{reason}": count for reason, count in rejected.items()})
         self.stats.update(f"kept_{link.kind}" for link in links)
-        published = item.get("published_at") or item.get("fetched_at")
-        score = link_score(links, self.weights) * freshness(published, now, self.weights.half_life_hours)
-        return Judgement(item["id"], score, links, rejected)
+        doubts = matcher_for(company).doubts(item, any(link.kind == "name" for link in links))
+        score = (link_score(links, self.weights) * self.weights.doubt ** len(doubts)
+                 * freshness(published(item), now, self.weights.half_life_hours))
+        return Judgement(item["id"], score, links, rejected, doubts)
 
     def candidates(self, company: CompanyProfile, items, now: datetime) -> list:
         profile = [match.news_id for match in rank(company, items, now, k=self.depth)]
@@ -214,10 +206,10 @@ class LinkRanker:
         for j in judged:
             self.stats[f"candidates_{self.source[j.news_id]}"] += 1
             self.stats[f"linked_{self.source[j.news_id]}"] += bool(j.links)
-        published = {item["id"]: item.get("published_at") or item.get("fetched_at") or "" for item in items}
+        moments = {item["id"]: published(item) for item in items}
         judged = [j for j in judged if j.score > 0]
         judged.sort(key=lambda j: j.news_id)
-        judged.sort(key=lambda j: published[j.news_id], reverse=True)
+        judged.sort(key=lambda j: moments[j.news_id], reverse=True)
         judged.sort(key=lambda j: j.score, reverse=True)
         return judged[:k]
 

@@ -1,3 +1,9 @@
+"""Скачивание RSS-лент из списка `backend/news/sources.py`. Id новости – хэш ссылки, поэтому запись, пришедшая в двух
+сборах или в двух базах, не дублируется.
+
+    uv run python -m backend.news.fetch                 # проверить, какие ленты отвечают
+"""
+
 import hashlib
 from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
@@ -6,7 +12,7 @@ from datetime import datetime, timezone
 import feedparser
 import httpx
 
-from .sources import SOURCES
+from backend.news.sources import SOURCES
 
 TIMEOUT_SECONDS = 8
 RETRIES = 1
@@ -80,9 +86,5 @@ def fetch_all(sources=None, get=download):
 
 
 if __name__ == "__main__":
-    items, statuses = fetch_all()
-    for s in statuses:
-        print(f"  {s['source']:<12} {'ok' if s['ok'] else 'FAIL':<5} {s['items']:>3}  {s['error'] or ''}")
-    print(f"\n{len(items)} items from {sum(s['ok'] for s in statuses)} of {len(statuses)} sources\n")
-    for item in sorted(items, key=lambda i: i["published_at"] or "", reverse=True)[:5]:
-        print(f"{item['published_at']}  {item['source']}\n  {item['title']}\n  {item['summary'][:200]}\n")
+    for status in fetch_all()[1]:
+        print(f"{status['source']:<12} {status['items']:>3}  {status['error'] or ''}")

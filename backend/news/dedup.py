@@ -1,13 +1,21 @@
+"""Склейка повторов: записи об одном событии из разных лент становятся одной новостью.
+
+Повтор – та же ссылка без меток `utm_` или похожий заголовок с началом анонса: косинусная близость TF-IDF по буквенным
+n-граммам не ниже `THRESHOLD`, время публикации отличается не больше чем на `WINDOW`. Главная запись группы – с самым
+длинным текстом.
+"""
+
 import re
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+from sklearn.utils.extmath import safe_sparse_dot
 
 THRESHOLD = 0.40
 WINDOW = timedelta(hours=72)
+BLOCK = 500                # строк матрицы близости за раз: целиком на неделю новостей она заняла бы больше гигабайта
 NON_WORD = re.compile(r"[^\w ]+")
 
 
@@ -42,6 +50,21 @@ def _main(members):
     return max(members, key=lambda i: (i["has_text"], len(i["summary"]) + len(i["body"]), -_earliest(i)))
 
 
+def _similar_pairs(items, threshold):
+    """{(a, b): близость} для пар новостей a < b, похожих по тексту и вышедших не дальше `WINDOW` друг от друга."""
+    texts = [_normalize(f"{i['title']} {i['summary'][:200]}") for i in items]
+    # строки TF-IDF уже единичной длины, поэтому косинус – это скалярное произведение
+    matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit_transform(texts)
+    columns, pairs = matrix.T.tocsr(), {}
+    for start in range(0, len(items), BLOCK):
+        similarity = safe_sparse_dot(matrix[start:start + BLOCK], columns, dense_output=True)
+        for row, b in np.argwhere(similarity >= threshold):
+            a = start + int(row)
+            if a < b and _close_in_time(items[a], items[b]):
+                pairs[a, int(b)] = similarity[row, b]
+    return pairs
+
+
 def group_duplicates(items, threshold=THRESHOLD):
     parent = list(range(len(items)))
 
@@ -67,23 +90,18 @@ def group_duplicates(items, threshold=THRESHOLD):
         # другой и в них нет записей из одной ленты. При склейке по одной похожей паре шаблонные заметки
         # («Чистая прибыль X по РСБУ за 9 месяцев») сцеплялись в группы по 100 записей разных новостей, а в срез
         # из группы идет одна запись. Пары перебираются от самых похожих.
-        texts = [_normalize(f"{i['title']} {i['summary'][:200]}") for i in items]
-        matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit_transform(texts)
-        similarity = cosine_similarity(matrix)
-        pairs = [(similarity[a, b], a, b) for a, b in np.argwhere(np.triu(similarity >= threshold, k=1))
-                 if items[a]["source_id"] != items[b]["source_id"] and _close_in_time(items[a], items[b])]
+        similar = _similar_pairs(items, threshold)
         members = {}
         for i in range(len(items)):
             members.setdefault(find(i), []).append(i)
-        for _, a, b in sorted(pairs, key=lambda pair: (-pair[0], pair[1], pair[2])):
+        for a, b in sorted(similar, key=lambda pair: (-similar[pair], pair)):
             ra, rb = find(a), find(b)
             if ra == rb:
                 continue
             first, second = members[ra], members[rb]
             if {items[i]["source_id"] for i in first} & {items[i]["source_id"] for i in second}:
                 continue
-            if all(similarity[x, y] >= threshold and _close_in_time(items[x], items[y])
-                   for x in first for y in second):
+            if all((min(x, y), max(x, y)) in similar for x in first for y in second):
                 join(ra, rb)
                 members[rb] = second + members.pop(ra)
 
@@ -105,19 +123,3 @@ def group_duplicates(items, threshold=THRESHOLD):
         })
     groups.sort(key=lambda g: (-len(g["sources"]), g["first_seen"] or ""))
     return groups
-
-
-if __name__ == "__main__":
-    from .clean import clean_all
-    from .fetch import fetch_all
-
-    items, _ = clean_all(fetch_all()[0])
-    groups = group_duplicates(items)
-    merged = [g for g in groups if len(g["items"]) > 1]
-    print(f"{len(items)} items -> {len(groups)} news, {len(merged)} of them merged from several items\n")
-    by_id = {i["id"]: i for i in items}
-    for g in merged[:12]:
-        print(f"{len(g['items'])} items, sources: {', '.join(g['sources'])}")
-        for item_id in g["items"]:
-            print(f"   {'*' if item_id == g['main']['id'] else ' '} [{by_id[item_id]['source_id']}] {by_id[item_id]['title'][:90]}")
-        print()

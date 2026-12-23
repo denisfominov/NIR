@@ -1,11 +1,14 @@
+"""База новостей в SQLite: записи лент, группы повторов, переводы, тексты статей и журнал сборов.
+
+Повторы склеиваются заново по новостям последних `REGROUP_DAYS` дней: запись из другой ленты может прийти позже.
+"""
+
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
-from ..config import get_settings
-from .clean import clean_all
-from .dedup import group_duplicates
-from .fetch import fetch_all
+from backend.config import get_settings
+from backend.news.dedup import group_duplicates
 
 REGROUP_DAYS = 7
 
@@ -64,19 +67,19 @@ ITEM_FIELDS = ["id", "source_id", "source", "country", "official", "url", "title
                "published_at", "fetched_at"]
 
 
-def _now():
+def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def connect(path=None):
-    conn = sqlite3.connect(path or get_settings().news_db_path)
+    conn = sqlite3.connect(path or get_settings().news_db_path, timeout=60)   # сборщик и страницы пишут и читают вместе
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     return conn
 
 
 def save_items(conn, items):
-    saved_at = _now()
+    saved_at = utc_now()
     before = conn.total_changes
     conn.executemany(
         f"INSERT OR IGNORE INTO news_items ({', '.join(ITEM_FIELDS)}, saved_at) "
@@ -84,6 +87,13 @@ def save_items(conn, items):
         [[int(i[f]) if f in ("official", "has_text") else i[f] for f in ITEM_FIELDS] + [saved_at] for i in items],
     )
     return conn.total_changes - before
+
+
+def members(conn, news_id):
+    """Все записи той же новости: сама запись и повторы из других лент. Пустой список, если такой записи нет."""
+    rows = conn.execute("SELECT id FROM news_items WHERE id = ? OR group_id = (SELECT group_id FROM news_items "
+                        "WHERE id = ?)", (news_id, news_id))
+    return [row["id"] for row in rows]
 
 
 def recent_items(conn, days=REGROUP_DAYS):
@@ -114,35 +124,3 @@ def regroup(conn, days=REGROUP_DAYS):
     conn.executemany("UPDATE news_items SET group_id = ? WHERE id = ?",
                      [(g["id"], item_id) for g in groups for item_id in g["items"]])
     return len(groups)
-
-
-def collect(conn, fetch=fetch_all):
-    started_at = _now()
-    raw, statuses = fetch()
-    items, _ = clean_all(raw)
-    with conn:
-        new_items = save_items(conn, items)
-        regroup(conn)
-        failed = [s for s in statuses if not s["ok"]]
-        conn.execute(
-            "INSERT INTO collect_runs (started_at, finished_at, fetched, new_items, sources_ok, sources_failed, errors) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (started_at, _now(), len(items), new_items, len(statuses) - len(failed), len(failed),
-             json.dumps({s["source"]: s["error"] for s in failed}, ensure_ascii=False)))
-    return {"fetched": len(items), "new_items": new_items, "sources_ok": len(statuses) - len(failed),
-            "sources_failed": len(failed)}
-
-
-if __name__ == "__main__":
-    from .fulltext import fetch_recent
-    from .translate import translate_recent
-
-    conn = connect()
-    print(f"Database: {get_settings().news_db_path}")
-    print(collect(conn))
-    print(f"article pages: {fetch_recent(conn)}")
-    print(f"translated: {translate_recent(conn)}")
-    count = lambda sql: conn.execute(sql).fetchone()[0]
-    print(f"items: {count('SELECT COUNT(*) FROM news_items')}, groups: {count('SELECT COUNT(*) FROM news_groups')}, "
-          f"merged groups: {count('SELECT COUNT(*) FROM news_groups WHERE size > 1')}, "
-          f"runs: {count('SELECT COUNT(*) FROM collect_runs')}")

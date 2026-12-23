@@ -42,7 +42,7 @@ jobs:
           part=$(( HOURS < 2 ? HOURS : 2 ))
           stop=$(( $(date +%s) + part * 3600 ))
           while true; do
-            uv run python -m backend.news.store || true
+            uv run python -m backend.news.collect || true
             [ "$(date +%s)" -ge "$stop" ] && break
             sleep 900
           done

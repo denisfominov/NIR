@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 
 from backend.config import get_settings
-from backend.news.store import collect, connect
+from backend.news.collect import collect_feeds
+from backend.news.store import connect
 
 
 def raw(id, source, title, hours_ago=1):
@@ -27,13 +28,13 @@ def test_collect_saves_once_and_merges_late_duplicate(tmp_path):
     other = raw("c", "tass", "Central bank kept the key rate at 14 percent")
     old = raw("o", "cbr", "Old announcement", hours_ago=24 * 30)
 
-    assert collect(conn, fetch=feed(first, other, old, failed=["kursiv"])) == {
+    assert collect_feeds(conn, fetch=feed(first, other, old, failed=["kursiv"])) == {
         "fetched": 3, "new_items": 3, "sources_ok": 2, "sources_failed": 1}
-    assert collect(conn, fetch=feed(first, other, old))["new_items"] == 0
+    assert collect_feeds(conn, fetch=feed(first, other, old))["new_items"] == 0
     assert groups(conn) == {"a": ("a", 1), "c": ("c", 1), "o": ("o", 1)}
 
     late = {**raw("b", "rbc", "Magnitude 7.0 earthquake hit Tibet"), "summary": "Details"}
-    collect(conn, fetch=feed(late))
+    collect_feeds(conn, fetch=feed(late))
     assert groups(conn) == {"a": ("b", 2), "c": ("c", 1), "o": ("o", 1)}
     assert conn.execute("SELECT group_id FROM news_items WHERE id = 'b'").fetchone()[0] == "a"
     assert conn.execute("SELECT COUNT(*) FROM collect_runs").fetchone()[0] == 3

@@ -89,7 +89,7 @@ class CachedEmbedder:
         return [self.memory[key] for key in keys]
 
 
-def _unit(vector: np.ndarray) -> np.ndarray:
+def unit(vector: np.ndarray) -> np.ndarray:
     norm = np.linalg.norm(vector)
     return vector / norm if norm else vector
 
@@ -104,9 +104,9 @@ class DenseRanker:
         items = [item for item in items if item["published_at"] <= now.isoformat()]
         if not items:
             return []
-        query = _unit(self.embedder.embed([profile_text(company)])[0])
+        query = unit(self.embedder.embed([profile_text(company)])[0])
         vectors = self.embedder.embed([news_text(item)[:NEWS_CHARS] for item in items])
-        scores = np.array([float(_unit(vector) @ query) for vector in vectors])
+        scores = np.array([float(unit(vector) @ query) for vector in vectors])
         # при равной близости выше более свежая новость: сначала по времени, затем устойчиво по близости
         order = sorted(range(len(items)), key=lambda i: items[i]["published_at"], reverse=True)
         order = sorted(order, key=lambda i: -scores[i])

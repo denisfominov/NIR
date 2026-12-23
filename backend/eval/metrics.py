@@ -8,14 +8,14 @@ nDCG по Järvelin, Kekäläinen (2002): выигрыш равен оценке
 """
 
 import math
-from statistics import NormalDist
 from collections.abc import Callable, Mapping, Sequence
+from statistics import NormalDist
 
 import numpy as np
 
 Judgments = Mapping[str, int]
 
-RELEVANT_FROM = 2  # для P@k и Recall@k релевантна новость с оценкой 2 или 3
+RELEVANT_FROM = 2  # для P@k релевантна новость с оценкой 2 или 3
 
 
 def dcg(gains: Sequence[float]) -> float:
@@ -34,14 +34,6 @@ def precision_at_k(ranking: Sequence[str], judgments: Judgments, k: int = 10) ->
     """Доля новостей с оценкой не ниже RELEVANT_FROM среди первых k. Короткая лента не дополняется."""
     hits = sum(1 for item in ranking[:k] if judgments.get(item, 0) >= RELEVANT_FROM)
     return hits / k
-
-
-def recall_at_k(ranking: Sequence[str], judgments: Judgments, k: int = 50) -> float:
-    """Доля релевантных новостей компании, попавших в первые k. Нужна для оценки отбора кандидатов."""
-    relevant = {item for item, grade in judgments.items() if grade >= RELEVANT_FROM}
-    if not relevant:
-        return 0.0
-    return len(relevant.intersection(ranking[:k])) / len(relevant)
 
 
 def bootstrap_interval(values: Sequence[float], level: float = 0.95, samples: int = 10_000,

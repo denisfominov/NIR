@@ -23,11 +23,20 @@ def test_factor_descriptions_come_from_vocabulary():
 
 
 @pytest.mark.parametrize("code, industry", [
-    ("46.71", "oil_gas"), ("46.51", "trade"), ("71.12", "construction_realty"), ("71.20", "business_services"),
+    ("46.71", "oil_gas"), ("46.90", "trade"), ("46.62", "manufacturing"), ("71.12", "construction_realty"),
+    ("71.20", "business_services"),
     ("14.12", "light_industry"), ("06.10", "oil_gas"), (None, None), ("99.00", None),
 ])
 def test_industry_by_longest_okved_prefix(code, industry):
     assert factors.industry_of(code) == industry
+
+
+@pytest.mark.parametrize("code, branch", [
+    ("46.62", "machinery"), ("47.11", "retail"), ("51.10", "aviation"), ("50.20", "shipping"), ("24.10.3", "steel"),
+    ("24.45", "nonferrous"), ("61.20", "telecom"), ("06.10", None), (None, None),
+])
+def test_branch_by_okved(code, branch):
+    assert factors.branch_of(code) == branch
 
 
 def test_industry_factors_are_topics():

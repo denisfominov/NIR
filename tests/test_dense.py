@@ -5,8 +5,8 @@ import numpy as np
 import pytest
 
 from backend.config import Settings
-from backend.eval.dense import CachedEmbedder, DenseRanker, HttpEmbedder, make_embedder, profile_text
 from backend.llm.client import LLMUnavailable
+from backend.match.dense import CachedEmbedder, DenseRanker, HttpEmbedder, make_embedder, profile_text
 from tests.test_baselines import ITEMS, NOW, company  # noqa: F401
 
 # словарь игрушечной модели: вектор текста – сколько раз в нем встречаются эти основы слов

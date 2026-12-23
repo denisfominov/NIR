@@ -1,11 +1,17 @@
+import json
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
+from backend import feedback
 from backend.company.schema import CompanyProfile
-from backend.eval import learned, run
+from backend.eval import m5, report, run, sensitivity
 from backend.eval.labels import add_to_label_file, read_rows, set_label
+from backend.eval.slice import load_set
+from backend.match import learned
 from backend.news.store import connect, regroup, save_items
+from backend.service import training
 
 
 def at(day, hour=12):
@@ -38,14 +44,14 @@ def setup(tmp_path, monkeypatch):
     ])
     regroup(conn)
     conn.commit()
-    monkeypatch.setattr(run, "SLICES", tmp_path / "slices")
-    monkeypatch.setattr(run, "LABELS", tmp_path / "labels")
-    monkeypatch.setattr(run, "RESULTS", tmp_path / "results")
-    monkeypatch.setattr(run, "load_profiles", lambda: {"fert": COMPANY})
+    for folder in ("slices", "labels", "results"):
+        monkeypatch.setattr(report, folder.upper(), tmp_path / folder)
+    for module in (run, m5):
+        monkeypatch.setattr(module, "load_profiles", lambda: {"fert": COMPANY})
     return db, tmp_path
 
 
-def test_slice_pool_label_and_report(setup):
+def test_slice_pool_label_and_report(setup, capsys):
     db, root = setup
     assert run.make_slices(at(15, 0), at(19, 0), at(22, 0), db) == {"dev": 3, "test": 1}
 
@@ -54,41 +60,56 @@ def test_slice_pool_label_and_report(setup):
     assert added == {"fert": 3} and sorted(r["news_id"] for r in rows) == ["n1", "n2", "n3"]
     assert run.pool_set("dev", depth=10, db=db) == {"fert": 0}
 
+    # размеченная часть заморожена, неразмеченная нарезается заново
+    assert run.make_slices(at(15, 0), at(16, 0), at(22, 0), db)["dev"] == 3
+
     path = root / "labels" / "dev" / "fert.csv"
     set_label(path, "n1", 2)
     set_label(path, "n2", 3)
     set_label(path, "n3", 0)
-    text = run.report("dev", db).read_text(encoding="utf-8")
+    run.save_runs("dev", db)
+    text = report.write("dev").read_text(encoding="utf-8")
     assert "размеченных пар: 3" in text
     m3 = next(line for line in text.splitlines() if line.startswith("| M3 профиль"))
     m0 = next(line for line in text.splitlines() if line.startswith("| M0 свежесть"))
     # профиль ставит удобрения и компанию выше прогноза погоды, свежесть – наоборот
     assert float(m3.split("|")[2]) > float(m0.split("|")[2])
-    assert "## Абляция" in text and "| M3 без name" in text and "LLM_BACKEND=off" in text
+    assert "## Абляция" in text and "| M3 без названия компании" in text and "LLM_BACKEND=off" in text
     assert "разность с M3 профиль (95% интервал) | p, Холм" in text and "называют часто" in text
-    errors = run.errors("dev", db).read_text(encoding="utf-8")
+    errors = report.errors("dev").read_text(encoding="utf-8")
     assert "## M0 свежесть" in errors and "шум, fert: Прогноз погоды на выходные" in errors
+    # обе новости с оценками 2 и 3 M3 поставил в десятку, в одной из них компания не названа
+    assert "| 2 из 2 |" in m3 and "Компания не названа в 1 из 2 важных новостей (50%)" in text
+
+    # отчет пересчитывается по файлам репозитория, база новостей для этого не нужна
+    db.unlink()
+    run.main(["report", "--set", "dev", "--from-runs"])
+    assert capsys.readouterr().out.endswith(text + "\n")
+
+
+class Model:
+    model = "fake"
+
+    def chat(self, messages):
+        text = messages[1]["content"]
+        if "Новости:" in text:              # прямой выбор: весь список одним запросом
+            return '{"news": [1]}'
+        if "фосфорные удобрения" in text.split("Новость:", 1)[1]:
+            return '{"links": [{"fact": "p1", "quote": "фосфорные удобрения"}, {"fact": "p1", "quote": "нет"}]}'
+        return '{"links": []}'
 
 
 def test_report_with_model_adds_m4_and_link_stats(setup):
     db, root = setup
     run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
 
-    class Model:
-        model = "fake"
-
-        def chat(self, messages):
-            text = messages[1]["content"]
-            if "фосфорные удобрения" in text.split("Новость:", 1)[1]:
-                return '{"links": [{"fact": "p1", "quote": "фосфорные удобрения"}, {"fact": "p1", "quote": "нет"}]}'
-            return '{"links": []}'
-
     assert run.pool_set("dev", db=db, client=Model()) == {"fert": 3}
     for news_id, grade in (("n1", 2), ("n2", 3), ("n3", 0)):
         set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
-    text = run.report("dev", db, client=Model()).read_text(encoding="utf-8")
+    run.save_runs("dev", db, client=Model())
+    text = report.write("dev").read_text(encoding="utf-8")
     m4 = next(line for line in text.splitlines() if line.startswith("| M4 связи LLM"))
-    assert float(m4.split("|")[2]) > 0 and "| M4 без проверки цитат" in text
+    assert float(m4.split("|")[2]) > 0 and "| M4 без проверки цитат" in text and "| прямой выбор LLM |" in text
     assert "Модель: fake" in text and "| цитаты нет в тексте | 1 |" in text
     assert "продукт или сырье 1" in text and "| M3 и BM25 | 2 | 1 |" in text
     # время записано при построении пула: на ленту одна неделя, M4 спросил модель о каждом кандидате
@@ -97,25 +118,41 @@ def test_report_with_model_adds_m4_and_link_stats(setup):
     assert "Перерывы в сборе дольше 45 минут" in text
 
 
+def test_pool_takes_first_news_of_methods_and_of_ablation(setup, monkeypatch):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    monkeypatch.setattr(run, "METHODS", {"метод": lambda company, items, now, k: ["n1", "n2"][:k]})
+    monkeypatch.setattr(run, "ablation", lambda client: {"вариант": lambda company, items, now, k: ["n3"]})
+    assert run.pool_set("dev", depth=1, db=db) == {"fert": 2}
+    assert {row["news_id"] for row in read_rows(root / "labels" / "dev" / "fert.csv")} == {"n1", "n3"}
+
+
+def test_cost_is_kept_from_the_run_that_asked_the_model(setup):
+    first, repeated = (SimpleNamespace(model="m", calls=calls, hits=5 - calls, seconds=8.0 * calls) for calls in (5, 0))
+    path = run.write_cost("dev", {"M4": None}, {"M4": 40.0}, 1, first)
+    run.write_cost("dev", {"M4": None}, {"M4": 0.1}, 1, repeated)         # ответы из кэша, время ничего не значит
+    assert json.loads(path.read_text(encoding="utf-8"))["M4"]["seconds_per_feed"] == 40.0
+
+
 def test_metrics_are_averaged_per_company_before_the_interval():
     feeds = [("a", "w1"), ("a", "w2"), ("b", "w1")]
-    assert run.per_company([1.0, 0.0, 1.0], feeds) == [0.5, 1.0]
+    assert report.per_company([1.0, 0.0, 1.0], feeds) == [0.5, 1.0]
 
 
 def test_evaluate_skips_feeds_without_relevant_news():
     ranked = {"a": {"m": ["x", "y"]}, "b": {"m": ["z"]}, "c": {"m": ["w"]}}
-    table = run.evaluate(ranked, {"a": {"x": 3}, "c": {"w": 0}})
+    table = report.evaluate(ranked, {"a": {"x": 3}, "c": {"w": 0}})
     assert table["m"]["feeds"] == ["a"] and table["m"]["nDCG@10"] == [1.0]
 
 
 def test_two_weeks_give_two_feeds_with_their_own_news(setup):
     db, root = setup
     run.make_slices(at(9, 0), at(23, 0), at(24, 0), db)
-    items, start, end = run.load_set("dev", db)
+    items, start, end = load_set(root / "slices" / "dev.json", db)
     ranked = run.rankings(items, start, end, {"M3 профиль": run.METHODS["M3 профиль"]})
     assert ranked["fert", "2026-12-16"]["M3 профиль"] == ["n1"]
     assert ranked["fert", "2026-12-23"]["M3 профиль"] == ["n4", "n2"]
-    judged = run.week_labels(items, start, end, {"fert": {"n1": 2, "n4": 3}})
+    judged = report.week_labels(items, start, end, {"fert": {"n1": 2, "n4": 3}})
     assert judged == {("fert", "2026-12-16"): {"n1": 2}, ("fert", "2026-12-23"): {"n4": 3}}
 
 
@@ -135,27 +172,28 @@ def test_headline_only_variant_does_not_see_article_text():
     assert "M3 без текста статьи" in run.ablation()
 
 
-def test_m5_is_trained_on_dev_only_for_test(setup):
+def test_m5_is_trained_on_dev_only_for_test(setup, monkeypatch):
     db, root = setup
     run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
     run.pool_set("dev", db=db)
     for news_id, grade in (("n1", 2), ("n2", 3), ("n3", 0)):
         set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
-    X, y, groups = run.training_data(db)
+    X, y, groups = m5.training_data(db)
     assert X.shape[0] == 3 and list(y) == [1, 1, 0] and groups == ["fert"] * 3
     # признаки при обучении те же, что при ранжировании: посчитаны по всему окну
-    items, start, end = run.load_set("dev", db)
+    items, start, end = load_set(root / "slices" / "dev.json", db)
     assert (X == learned.features(COMPANY, items, end)[[0, 1, 2]]).all()
-    assert run.train_m5("dev", db) is None          # на dev M5 не оценивается: он на нем обучен
-    assert run.train_m5("test", db) is None         # одной компании мало для кросс-валидации по компаниям
+    assert m5.trained(db) is None                   # одной компании мало для кросс-валидации по компаниям
+    monkeypatch.setattr(m5, "trained", lambda *args: pytest.fail("M5 обучен на dev и там не оценивается"))
+    run.pool_set("dev", db=db)
 
 
 def test_groups_split_companies_by_how_often_they_are_named():
     table = {"M": {"feeds": [("a", "w"), ("b", "w"), ("c", "w")], "nDCG@10": [0.9, 0.5, 0.1]}}
-    text = run.format_groups(table, {"a": 10, "b": 4, "c": 1})
+    text = report.format_groups(table, {"a": 10, "b": 4, "c": 1})
     assert "часто (компаний: 2, новостей с названием: 4–10)" in text and "| M | 0.700 | 0.100 |" in text
     # у половины компаний нет упоминаний: обе группы все равно не пустые
-    zeros = run.format_groups(table, {"a": 0, "b": 0, "c": 5})
+    zeros = report.format_groups(table, {"a": 0, "b": 0, "c": 5})
     assert "редко (компаний: 1, новостей с названием: 0–0)" in zeros
 
 
@@ -167,11 +205,11 @@ def test_m5_is_saved_and_reused_for_test(setup, monkeypatch, capsys):
     for news_id, grade in (("n1", 2), ("n2", 3), ("n3", 0)):
         set_label(path, news_id, grade)
     trained = []
-    monkeypatch.setattr(run.learned, "train", lambda X, y, groups: trained.append(len(y)) or "model")
-    assert run.train_m5("test", db) == "model" and run.train_m5("test", db) == "model"
+    monkeypatch.setattr(learned, "train", lambda X, y, groups: trained.append(len(y)) or "model")
+    assert m5.trained(db) == "model" and m5.trained(db) == "model"
     assert trained == [3]                                   # второй раз модель взята из results/m5.pkl
     set_label(path, "n3", 1)
-    assert run.train_m5("test", db) == "model" and "разметка dev изменилась" in capsys.readouterr().out
+    assert m5.trained(db) == "model" and "разметка dev изменилась" in capsys.readouterr().out
 
 
 def test_m5_training_adds_news_outside_the_pool_as_unimportant(setup):
@@ -181,30 +219,64 @@ def test_m5_training_adds_news_outside_the_pool_as_unimportant(setup):
     add_to_label_file(path, ["n1", "n2"])
     set_label(path, "n1", 2)
     set_label(path, "n2", 3)
-    X, y, groups = run.training_data(db)
+    X, y, groups = m5.training_data(db)
     assert list(y) == [1, 1, 0] and len(groups) == 3        # n3 вне пула добавлена с ответом «неважна»
 
 
 def test_detectable_difference_is_computed_on_dev_and_reused_on_test(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "RESULTS", tmp_path)
+    monkeypatch.setattr(report, "RESULTS", tmp_path)
     feeds = [(company, "w") for company in "abcd"]
-    table = {run.REFERENCE: {"nDCG@10": [0.5, 0.6, 0.4, 0.7], "feeds": feeds},
+    table = {report.REFERENCE: {"nDCG@10": [0.5, 0.6, 0.4, 0.7], "feeds": feeds},
              "M0 свежесть": {"nDCG@10": [0.3, 0.5, 0.4, 0.4], "feeds": feeds}}
-    dev = run.detectable("dev", table)
+    dev = report.detectable("dev", table)
     assert "с мощностью 80%" in dev and "M0 свежесть" in dev
     # на test число не пересчитывается по результатам test, а берется сохраненное по dev
-    test = run.detectable("test", {run.REFERENCE: {"nDCG@10": [0.0] * 4, "feeds": feeds}})
+    test = report.detectable("test", {report.REFERENCE: {"nDCG@10": [0.0] * 4, "feeds": feeds}})
     assert "на dev до test" in test and test.split(": ")[-1] == dev.split(": ")[-1]
 
 
 def test_feedback_becomes_training_pairs(setup, monkeypatch):
     db, root = setup
-    from backend import feedback
     votes_db, open_votes = root / "feedback.db", feedback.connect
     monkeypatch.setattr(feedback, "connect", lambda path=None: open_votes(votes_db))
+    monkeypatch.setattr(training, "load_profiles", lambda: {"fert": COMPANY})
     with feedback.connect() as conn:
         feedback.save(conn, "fert", "n2", 1, at(17), 72)        # отметка в ленте на 17.12, окно 14–17.12
         feedback.save(conn, "fert", "n4", -1, at(17), 72)       # n4 вышла позже окна: не попадает в обучение
         feedback.save(conn, "none", "n1", 1, at(17), 72)        # неизвестная компания пропускается
-    X, y, groups = run.feedback_data(db)
+    X, y, groups = training.feedback_data(db)
     assert X.shape == (1, len(learned.FEATURES)) and list(y) == [1] and groups == ["fert"]
+
+
+def test_sensitivity_reuses_evidence_and_keeps_the_base_order(setup, monkeypatch):
+    db, root = setup
+    monkeypatch.setattr(sensitivity, "random_weights", lambda: [sensitivity.Weights(name=0.1), sensitivity.Weights()])
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    run.pool_set("dev", db=db)
+    for news_id, grade in (("n1", 1), ("n2", 3), ("n3", 0)):
+        set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
+    items, start, end = load_set(root / "slices" / "dev.json", db)
+    reweighted = sensitivity.Reweighted(sensitivity.by_rules)
+    assert reweighted()(COMPANY, items, end) == run.by_profile()(COMPANY, items, end)
+    # без веса имени новость о компании опускается ниже новости о ее продукте
+    assert reweighted(sensitivity.Weights(name=0.1))(COMPANY, items, end) == ["n2", "n1"]
+    (root / "results").mkdir(exist_ok=True)
+    text = sensitivity.analyse("dev", db).read_text(encoding="utf-8")
+    assert "| базовые веса |" in text and "случайных наборов: 2" in text and "Глубина M4" not in text
+
+
+def test_sensitivity_of_model_reuses_its_links(setup, monkeypatch):
+    db, root = setup
+    monkeypatch.setattr(sensitivity, "random_weights", lambda: [sensitivity.Weights(name=0.1), sensitivity.Weights()])
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    client = Model()
+    run.pool_set("dev", db=db, client=client)
+    for news_id, grade in (("n1", 1), ("n2", 3), ("n3", 0)):
+        set_label(root / "labels" / "dev" / "fert.csv", news_id, grade)
+    run.save_runs("dev", db, client=client)
+    text = sensitivity.analyse("dev", db, client).read_text(encoding="utf-8")
+    base = next(line for line in text.splitlines() if line.startswith("| базовые веса |")).split("|")[2:-1]
+    table = report.evaluate(report.read_runs("dev")["methods"], report.read_labeled("dev")[1])
+    assert [float(base[0]), float(base[2])] == [round(table[method]["nDCG@10"][0], 3)
+                                                for method in (report.REFERENCE, report.LLM_METHOD)]
+    assert "## Глубина M4" in text and "| 30 | 2.0 |" in text        # M3 и BM25 нашли n1 и n2

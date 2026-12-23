@@ -6,6 +6,7 @@ import pytest
 from backend.company.schema import CompanyProfile
 from backend.llm.client import LLMUnavailable
 from backend.match.links import LinkRanker, check, link_score, messages, normalize, profile_facts
+from backend.match.score import Weights
 
 NOW = datetime(2026, 12, 16, tzinfo=timezone.utc)
 
@@ -87,7 +88,8 @@ def test_company_link_needs_company_name_in_quote():
 
 def test_quote_may_drop_punctuation_but_not_change_word_forms():
     item = {"id": "n", "title": "Сделка группы «Тестагро»", "summary": "Денежно-кредитная политика ЦБ жесткая."}
-    answer = {"links": [{"fact": "n1", "quote": "группы Тестагро"}, {"fact": "r1", "quote": "денежно кредитная политика"},
+    answer = {"links": [{"fact": "n1", "quote": "группы Тестагро"},
+                        {"fact": "r1", "quote": "денежно кредитная политика"},
                         {"fact": "r1", "quote": "денежно-кредитной политики"}]}
     kept, rejected = check(answer, profile_facts(COMPANY), item, company=COMPANY)
     assert [link.quote for link in kept] == ["группы тестагро", "денежно кредитная политика"]
@@ -109,6 +111,27 @@ def test_link_score_counts_kind_once_and_ignores_geo_alone():
                                {"fact": "r1", "quote": "Аммиак подешевел"},
                                {"fact": "g2", "quote": "Индия закупит"}]}, profile_facts(COMPANY), ITEM)
     assert link_score(kept) == 2.0 * 1.5 + 0.5
+
+
+def test_model_links_are_scored_by_the_rules_of_m3():
+    """Общая тема без других связей не отбирает новость, событие в чужой стране стоит вдвое дешевле. Если компания
+    названа, сомнений нет."""
+    regulation = COMPANY.topics[0].model_copy(update={"key": "regulation"})
+    company = COMPANY.model_copy(update={"topics": [*COMPANY.topics, regulation]})
+    links = {"links": [{"fact": "t2", "quote": "Закон"}]}
+    law = {"id": "law", "title": "Закон о рекламе принят", "summary": "", "published_at": ITEM["published_at"]}
+    assert LinkRanker(FakeModel({law["title"]: links})).judge(company, law, NOW).score == 0.0
+
+    def ball(title, *facts, **options):
+        item = {"id": "n", "title": title, "summary": "", "published_at": ITEM["published_at"]}
+        answer = {"links": [{"fact": fact, "quote": quote} for fact, quote in facts]}
+        return LinkRanker(FakeModel({title: answer}), **options).judge(COMPANY, item, NOW).score
+
+    product, name = ("p1", "фосфорные удобрения"), ("n1", "Тестагро")
+    at_home, abroad = "В России дорожают фосфорные удобрения", "В Бразилии дорожают фосфорные удобрения"
+    assert ball(at_home, product) == 3.0 and ball(abroad, product) == 1.5
+    assert ball(abroad, product, weights=Weights().without("doubt")) == 3.0
+    assert ball("Тестагро везет фосфорные удобрения в Бразилию", product, name) == 7.5
 
 
 def test_ranker_asks_only_candidates_and_drops_unlinked_news():

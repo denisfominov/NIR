@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend.company.schema import CompanyProfile
-from backend.match.score import Weights, freshness, matcher_for, rank, score
+from backend.match.score import FOREIGN, INCIDENT, Weights, freshness, matcher_for, rank, score
 
 NOW = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 
@@ -18,8 +18,10 @@ def company():
         "okved": "20.15",
         "region": "Мурманская область",
         "countries": ["ИНДИЯ"],
-        "products": [{"value": "фосфорные удобрения", "source": "s", "terms": ["фосфорные удобрения", "NPK"]}],
-        "topics": [{"key": "fx", "reason": "экспортер", "source": "s"}],
+        "products": [{"value": "фосфорные удобрения", "source": "s", "terms": ["апатит", "NPK"]}],
+        "topics": [{"key": "fx", "reason": "экспортер", "source": "s"},
+                   {"key": "commodities:agri", "reason": "спрос аграриев", "source": "s"},
+                   {"key": "regulation", "reason": "квоты на экспорт", "source": "s"}],
         "sources": [{"id": "s", "title": "Отчет", "url": "https://example.org", "accessed": "2026-12-14"}],
     })
 
@@ -44,7 +46,7 @@ def test_each_kind_of_evidence(company):
 def test_weights_add_up_and_title_counts_more(company):
     matcher = matcher_for(company)
     weights = Weights(half_life_hours=None)
-    in_title = score(matcher, news("a", "ТУ-Агро снизила цены на фосфорные удобрения"), NOW, weights)
+    in_title = score(matcher, news("a", "ТУ-Агро снизила цены на апатит"), NOW, weights)
     assert in_title.score == pytest.approx((3.0 + 2.0) * 1.5)
     in_body = score(matcher, news("b", "Новости рынка", body="ТУ-Агро снизила цены"), NOW, weights)
     assert in_body.score == pytest.approx(3.0)
@@ -52,7 +54,7 @@ def test_weights_add_up_and_title_counts_more(company):
 
 def test_kind_counted_once(company):
     matcher = matcher_for(company)
-    item = news("a", "Цены на NPK", body="фосфорные удобрения и снова NPK")
+    item = news("a", "Цены на NPK", body="апатит и снова NPK")
     once = score(matcher, item, NOW, Weights(half_life_hours=None))
     assert once.score == pytest.approx(2.0 * 1.5)
 
@@ -60,7 +62,7 @@ def test_kind_counted_once(company):
 def test_geography_alone_does_not_select_news(company):
     matcher = matcher_for(company)
     assert score(matcher, news("a", "В Индии прошли выборы"), NOW).score == 0
-    together = score(matcher, news("b", "Индия закупит фосфорные удобрения"), NOW, Weights(half_life_hours=None))
+    together = score(matcher, news("b", "Индия закупит апатит"), NOW, Weights(half_life_hours=None))
     assert together.score == pytest.approx((2.0 + 0.5) * 1.5)
 
 
@@ -75,10 +77,38 @@ def test_freshness_halves_score_every_half_life():
 
 def test_ablation_switches_off_one_kind(company):
     matcher = matcher_for(company)
-    item = news("a", "ТУ-Агро снизила цены на фосфорные удобрения")
+    item = news("a", "ТУ-Агро снизила цены на апатит")
     without_name = score(matcher, item, NOW, Weights().without("name").without("freshness"))
     assert without_name.score == pytest.approx(2.0 * 1.5)
     assert Weights().without("title").title_bonus == 1.0
+    assert Weights().without("doubt").doubt == 1.0
+
+
+def test_regulation_alone_does_not_select_news(company):
+    matcher = matcher_for(company)
+    assert score(matcher, news("a", "Госдума приняла закон о рекламе"), NOW).score == 0
+    assert score(matcher, news("b", "Госдума обсудит экспорт NPK"), NOW).score > 0
+
+
+def test_event_abroad_counts_half_unless_it_concerns_the_company(company):
+    matcher, weights = matcher_for(company), Weights(half_life_hours=None)
+
+    def doubts(title, body=""):
+        return score(matcher, news("a", title, body), NOW, weights).doubts
+    assert doubts("В Бразилии подешевел апатит") == [FOREIGN]
+    assert doubts("В Бразилии подешевел российский апатит") == []       # речь о России
+    assert doubts("В Индии подешевел апатит") == []                     # страна сбыта из профиля
+    assert doubts("ТУ-Агро продаст апатит в Бразилию") == []            # компания названа
+    assert doubts("Пшеница подорожала", "Биржа в Чикаго, США") == []    # мировая цена на товар из профиля
+    assert doubts("Пшеница в США подорожала") == [FOREIGN]
+    abroad = score(matcher, news("a", "В Бразилии подешевел апатит"), NOW, weights)
+    assert abroad.score == pytest.approx(2.0 * 1.5 * weights.doubt)
+
+
+def test_incident_in_title_counts_half(company):
+    matcher = matcher_for(company)
+    assert score(matcher, news("a", "Грузовик с апатитом опрокинулся"), NOW).doubts == [INCIDENT]
+    assert score(matcher, news("b", "Апатит подорожал", body="Погибший был водителем"), NOW).doubts == []
 
 
 def test_rank_orders_by_score_then_freshness(company):

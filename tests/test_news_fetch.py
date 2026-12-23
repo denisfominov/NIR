@@ -5,7 +5,8 @@ from backend.news.fetch import fetch_all, fetch_source
 from backend.news.sources import SOURCES
 
 RSS = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>T</title>
-<item><title>Rate kept at 14%</title><link>https://example.com/a</link><description>&lt;p&gt;Board decision&lt;/p&gt;</description>
+<item><title>Rate kept at 14%</title><link>https://example.com/a</link>
+<description>&lt;p&gt;Board decision&lt;/p&gt;</description>
 <pubDate>Fri, 11 Sep 2026 13:30:00 +0300</pubDate></item>
 <item><title>No date</title><link>https://example.com/b</link></item>
 <item><title>Over limit</title><link>https://example.com/c</link></item>
@@ -18,7 +19,8 @@ def test_parse_items():
     items, status = fetch_source(SOURCE, get=lambda url: RSS)
     assert status == {"source": "x", "ok": True, "items": 2, "error": None}
     a, b = items
-    assert (a["title"], a["url"], a["country"], a["source"]) == ("Rate kept at 14%", "https://example.com/a", "KZ", "Example")
+    assert (a["title"], a["url"]) == ("Rate kept at 14%", "https://example.com/a")
+    assert (a["country"], a["source"]) == ("KZ", "Example")
     assert a["published_at"] == "2026-09-11T10:30:00+00:00"
     assert a["summary"] == "<p>Board decision</p>"
     assert b["published_at"] is None and b["fetched_at"]

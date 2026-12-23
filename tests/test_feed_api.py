@@ -1,7 +1,7 @@
 import threading
 import time
-from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -217,7 +217,7 @@ def test_train_on_votes_in_background(client, monkeypatch, tmp_path):
     assert client.post("/api/train").status_code == 400 and not service.exists()   # отметок нет: модель сервиса снята
     client.post("/api/feedback", json={"company_id": "fert", "news_id": "a", "vote": 1})
     trained = SimpleNamespace(chosen="логистическая регрессия", pairs=10, cv={"логистическая регрессия": 0.5})
-    monkeypatch.setattr(main.run, "train_service", lambda embedder=None: trained)
+    monkeypatch.setattr(main.training, "train", lambda embedder=None: trained)
     monkeypatch.setattr(main.dense, "make_embedder", lambda: None)
     main.TRAINING.update(state="idle")
     assert client.post("/api/train").status_code == 202
