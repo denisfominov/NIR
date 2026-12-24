@@ -3,51 +3,102 @@
     uv run python -m backend.service.training
 
 Модель сохраняется в `results/m5-service.pkl`, ее берет только лента сервиса, в эксперименте она не участвует.
+Кнопка «Обучить на отметках» на странице делает то же самое в фоновом потоке.
+
+Каждая отметка дает две строки обучающей выборки: «полезно» – обе важные, «неважно» – обе неважные, «средне» – одна
+важная и одна неважная. Так «средне» тянет вероятность к половине, а отметка пользователя весит вдвое больше оценки
+судьи.
 """
 
 import pickle
-from datetime import datetime, timedelta
+import threading
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
-from backend import feedback
-from backend.company.load import load_profiles
+from backend.company import store
 from backend.eval import m5, report
 from backend.match import dense, learned
-from backend.news.store import connect
+from backend.news.store import connect, members
 from backend.news.window import load_window
+from backend.service import feedback
+
+ROWS = {"useful": (True, True), "medium": (True, False), "useless": (False, False)}
+STATE = {"state": "idle"}             # обучение одно на сервис
+LOCK = threading.Lock()
+
+
+def model_path() -> Path:
+    return report.RESULTS / "m5-service.pkl"
+
+
+def current_model() -> Path | None:
+    """Модель M5 для ленты: дообученная на отметках, а если ее нет – модель эксперимента."""
+    return next((path for path in (model_path(), report.RESULTS / "m5.pkl") if path.exists()), None)
+
+
+def untaught(marks) -> int:
+    """Сколько отметок поставлено или изменено после последнего обучения."""
+    path = model_path()
+    trained = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat() if path.exists() else ""
+    return sum(mark["created_at"] > trained for mark in marks)
 
 
 def feedback_data(db: Path | None = None, embedder=None) -> tuple[np.ndarray, np.ndarray, list[str]]:
-    """Отметки пользователя из ленты: «полезно» – важная новость, «не по делу» – нет. Признаки считаются по окну
-    ленты, в которой стояла отметка."""
-    conn, companies = connect(db), load_profiles()
-    X, y, groups = [], [], []
-    for row in feedback.all_votes(feedback.connect()):
-        company, at = companies.get(row["company_id"]), datetime.fromisoformat(row["at"])
-        window = load_window(conn, at - timedelta(hours=row["hours"]), at)
-        rows = [i for i, item in enumerate(window) if item["id"] == row["news_id"]]
-        if company is None or not rows:
-            continue
-        X.append(learned.features(company, window, at, embedder)[rows])
-        y.append(row["vote"] > 0)
-        groups.append(company.id)
+    """Признаки, ответы и группы (компании) отметок. Признаки считаются по окну ленты, в которой стояла отметка, один
+    раз на все отметки этой ленты."""
+    companies, X, y, groups = store.profiles(), [], [], []
+    with closing(connect(db)) as conn, closing(feedback.connect()) as saved:
+        feeds: dict[tuple, dict[str, str]] = {}
+        for row in feedback.marks(saved):
+            grades = feeds.setdefault((row["company_id"], row["at"], row["hours"]), {})
+            grades.update(dict.fromkeys(members(conn, row["news_id"]), row["grade"]))
+        for (cid, moment, hours), grades in feeds.items():
+            at = datetime.fromisoformat(moment)
+            window = load_window(conn, at - timedelta(hours=hours), at)
+            rows = [i for i, item in enumerate(window) if item["id"] in grades]
+            if cid not in companies or not rows:
+                continue
+            X.append(np.repeat(learned.features(companies[cid], window, at, embedder)[rows], 2, axis=0))
+            y += [important for i in rows for important in ROWS[grades[window[i]["id"]]]]
+            groups += [cid] * 2 * len(rows)
     if not X:
         return np.empty((0, len(learned.FEATURES))), np.array([]), []
     return np.vstack(X), np.asarray(y, dtype=int), groups
 
 
-def train(db: Path | None = None, embedder=None) -> learned.Training:
-    """M5 для ленты сервиса: разметка dev и отметки пользователя. В эксперименте эта модель не участвует."""
+def train(db: Path | None = None, embedder=None) -> tuple[learned.Training, int]:
+    """Обученная модель и число отметок, попавших в обучение: части новостей уже может не быть в базе."""
     X, y, groups = m5.training_data(db, embedder)
-    fx, fy, fgroups = feedback_data(db, embedder)
-    training = learned.train(np.vstack([X, fx]), np.concatenate([y, fy]).astype(int), groups + fgroups)
-    print(f"отметок пользователя: {len(fy)}, из них «полезно»: {int(fy.sum()) if len(fy) else 0}")
+    marked_X, marked_y, companies = feedback_data(db, embedder)
+    training = learned.train(np.vstack([X, marked_X]), np.concatenate([y, marked_y]).astype(int), groups + companies)
     report.RESULTS.mkdir(exist_ok=True)
-    (report.RESULTS / "m5-service.pkl").write_bytes(pickle.dumps({"training": training}))
-    return training
+    model_path().write_bytes(pickle.dumps({"training": training}))
+    return training, len(marked_y) // 2
+
+
+def start(marks: int) -> dict:
+    """Запускает обучение в фоне, если оно еще не идет."""
+    with LOCK:
+        if STATE["state"] != "running":
+            STATE.clear()
+            STATE.update(state="running", marks=marks)
+            threading.Thread(target=_work, daemon=True).start()
+    return STATE
+
+
+def _work() -> None:
+    try:
+        _, used = train(embedder=dense.make_embedder())   # кэш векторов привязан к потоку
+    except Exception as error:                            # noqa: BLE001 – ошибка показывается на странице
+        STATE.update(state="error", error=str(error))
+        return
+    STATE.update(state="done", used=used, finished=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
 if __name__ == "__main__":
-    print(learned.format_training(train(embedder=dense.make_embedder())))
+    trained, count = train(embedder=dense.make_embedder())
+    print(f"отметок пользователя: {count}")
+    print(learned.format_training(trained))

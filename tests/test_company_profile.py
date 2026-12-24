@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from backend.company.load import load_profile, load_profiles
 from backend.company.schema import CompanyProfile
+from backend.config import get_settings
 
 
 def profile(**changes):
@@ -85,7 +86,6 @@ def test_file_name_must_match_id(tmp_path):
 
 
 def test_companies_dir_from_settings(monkeypatch, tmp_path):
-    from backend.config import get_settings
 
     (tmp_path / "companies").mkdir()
     write(tmp_path / "companies", profile())

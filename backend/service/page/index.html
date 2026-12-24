@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Новости для компании</title>
+<link rel="icon" type="image/png" href="/favicon.png?v=2">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="home" href="/">Новости для компании</a>
+  <nav><a href="help.html">Справка</a></nav>
+</header>
+<div class="text">
+  <h1>Новости, которые касаются вашей компании</h1>
+  <p>Сервис собирает новости 24 изданий и ведомств и отбирает из них связанные с компанией: с ее продукцией, сырьем,
+  рынками, отраслью, регулированием. У каждой новости указано, с каким сведением из профиля компании она связана
+  и какими словами об этом сказано в тексте.</p>
+  <form class="search" id="search">
+    <input id="q" type="search" maxlength="100" placeholder="Название компании или ИНН" aria-label="Название или ИНН">
+    <button class="main">Найти в реестре</button>
+  </form>
+  <p class="note" id="note">Начните вводить название. Если компании нет в списке, сервис найдет ее в реестре ФНС и
+  соберет профиль. Можно и <a href="company.html">заполнить профиль вручную</a>.</p>
+  <table class="rows" id="found" hidden></table>
+  <table class="rows" id="companies"></table>
+</div>
+<script type="module" src="index.js"></script>
+</body>
+</html>

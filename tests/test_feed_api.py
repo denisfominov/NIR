@@ -1,16 +1,24 @@
+import json
+import os
+import pickle
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-import backend.main as main
-from backend import feedback
+from backend import main
+from backend.company import store
 from backend.company.schema import CompanyProfile
+from backend.config import get_settings
+from backend.eval import report
+from backend.match.score import Evidence
 from backend.news.store import connect, regroup, save_items
+from backend.service import feed, jobs, training
 
 COMPANY = CompanyProfile.model_validate({
     "id": "fert", "name": "Тестагро", "size": "large", "okved": "20.15", "region": "Москва",
@@ -19,55 +27,103 @@ COMPANY = CompanyProfile.model_validate({
 })
 
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    db = tmp_path / "news.db"
-    conn = connect(db)
+def add_news(news):
+    """Записи (id, лента, заголовок, сколько часов назад вышла) в базе новостей теста."""
     now = datetime.now(timezone.utc)
-    items = [("a", "Тестагро открыла завод", 2), ("b", "Цены на фосфорные удобрения выросли", 5),
-             ("c", "Прогноз погоды", 1), ("d", "Тестагро отчиталась", 24 * 10)]
-    save_items(conn, [{"id": i, "source_id": "tass", "source": "TASS", "country": "RU", "official": False,
-                       "url": f"https://tass.example/{i}", "title": title, "summary": "", "body": "",
+    conn = connect()
+    save_items(conn, [{"id": i, "source_id": source.lower(), "source": source, "country": "RU", "official": False,
+                       "url": f"https://{source.lower()}.example/{i}", "title": title, "summary": "", "body": "",
                        "has_text": False, "published_at": (now - timedelta(hours=h)).isoformat(),
-                       "fetched_at": now.isoformat()} for i, title, h in items])
+                       "fetched_at": now.isoformat()} for i, source, title, h in news])
     regroup(conn)
     conn.commit()
-    monkeypatch.setattr(main, "load_profiles", lambda: {"fert": COMPANY})
-    monkeypatch.setattr(main, "connect", lambda: connect(db))
-    votes_db, open_votes = tmp_path / "feedback.db", feedback.connect
-    monkeypatch.setattr(feedback, "connect", lambda path=None: open_votes(votes_db))
-    monkeypatch.setattr(main, "_model_available", lambda: False)
-    return TestClient(main.app)
 
 
-def test_companies_and_page(client):
-    assert client.get("/api/companies").json() == [{"id": "fert", "name": "Тестагро",
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEWS_DB_PATH", str(tmp_path / "news.db"))
+    monkeypatch.setenv("LLM_BACKEND", "off")
+    get_settings.cache_clear()
+    from_files = store.load_profiles                  # исходный профиль один, правки пользователя – из файлов
+    monkeypatch.setattr(store, "load_profiles", lambda folder=None: from_files(folder) if folder else {"fert": COMPANY})
+    monkeypatch.setattr(report, "RESULTS", tmp_path)
+    monkeypatch.setattr(jobs, "WAIT", 0.0)
+    jobs.JOBS.clear()
+    add_news([("a", "TASS", "Тестагро открыла завод", 2), ("b", "TASS", "Цены на фосфорные удобрения выросли", 5),
+              ("c", "TASS", "Прогноз погоды", 1), ("d", "TASS", "Тестагро отчиталась", 24 * 10)])
+    yield TestClient(main.app)
+    get_settings.cache_clear()
+
+
+def ids(client, **params):
+    return [news["id"] for news in client.get("/api/feed/fert", params=params).json()["news"]]
+
+
+def test_companies_and_pages(client):
+    assert client.get("/api/companies").json() == [{"id": "fert", "name": "Тестагро", "inn": None,
                                                    "industry": "Химия, фармацевтика и медицина"}]
-    assert "Новости для компании" in client.get("/").text
+    for page in ("/", "/feed.html", "/company.html", "/help.html"):
+        response = client.get(page)
+        assert "Новости для компании" in response.text and response.headers["cache-control"] == "no-cache"
     assert client.get("/favicon.ico").headers["content-type"] == "image/png"
 
 
 def test_feed_explains_each_news(client):
-    feed = client.get("/api/feed/fert").json()
-    assert [n["id"] for n in feed] == ["a", "b"]          # погода не связана, старая новость вне окна
-    assert feed[0]["source"] == "ТАСС"                    # название издания по-русски, в базе – из ленты
-    assert [n["level"] for n in feed] == ["company", "business"]
-    assert feed[0]["why"][0] == {"reason": "названа компания", "quote": "тестагро", "fact": "name"}
+    news = client.get("/api/feed/fert").json()["news"]
+    assert [n["id"] for n in news] == ["a", "b"]          # погода не связана, старая новость вне окна
+    assert news[0]["source"] == "ТАСС"                    # название издания по-русски, в базе – из ленты
+    assert [n["level"] for n in news] == ["company", "business"]
+    assert news[0]["why"][0] == {"reason": "названа компания", "quote": "тестагро", "fact": "name"}
     assert {"reason": "фосфорные удобрения", "quote": "фосфорные удобрения",
-            "fact": "term:фосфорные удобрения"} in feed[1]["why"]
+            "fact": "term:фосфорные удобрения"} in news[1]["why"]
 
 
-def test_feed_errors(client, monkeypatch):
+def test_feed_tells_why_the_score_is_lower(client):
+    add_news([("e", "TASS", "В Бразилии подорожали фосфорные удобрения", 5)])
+    news = client.get("/api/feed/fert").json()["news"]
+    assert [n["id"] for n in news] == ["a", "b", "e"]
+    assert [n["doubts"] for n in news] == [[], [], ["событие в другой стране"]]
+
+
+def test_search_puts_news_linked_with_profile_first(client):
+    add_news([("e", "TASS", "Рынок ждет роста цен на бензин", 1), ("f", "TASS", "Рынок ждет роста цен на кофе", 9)])
+    # слова ищутся в любой форме, связанная с профилем новость выше более свежих, остальные по совпадению и времени
+    found = client.get("/api/feed/fert", params={"q": "цена"}).json()
+    assert [n["id"] for n in found["news"]] == ["b", "e", "f"] and found["found"] == 3
+    assert [n["level"] for n in found["news"]] == ["business", "other", "other"]
+    assert found["news"][1]["why"] == [{"reason": "слова запроса", "quote": "Рынок ждет роста цен на бензин",
+                                        "fact": "query"}]
+    assert ids(client, q="цены на удобрения") == ["b"]     # нужны все слова запроса, предлоги не в счет
+    assert ids(client, q="цена", k=1) == ["b"] and ids(client, q="на") == [] and ids(client, q="цена", hours=2) == ["e"]
+
+
+def test_search_finds_every_form_of_a_word(client):
+    add_news([("e", "TASS", "Производство стали выросло", 1), ("f", "TASS", "Самолёты готовы к полётам", 2),
+              ("g", "TASS", "Заводы стали искать замену. Сталь подорожала", 3)])
+    # словарь принимает «стали» за глагол «стать»: такая новость находится, но ниже той, где форма однозначна
+    found = client.get("/api/feed/fert", params={"q": "сталь"}).json()["news"]
+    assert [n["id"] for n in found] == ["g", "e"] and found[0]["why"][0]["quote"] == "Сталь подорожала"
+    assert ids(client, q="производство стали") == ["e"] and ids(client, q="самолет") == ["f"]
+
+
+def test_news_lists_other_outlets_and_time_it_was_saved(client):
+    add_news([("a2", "Interfax", "Тестагро открыла завод", 1.5)])
+    news = client.get("/api/feed/fert").json()["news"][0]
+    assert news["title"] == "Тестагро открыла завод" and news["saved_at"]
+    assert len(news["outlets"]) == 1 and news["outlets"][0]["url"].startswith("https://")
+    assert {news["source"], news["outlets"][0]["name"]} == {"ТАСС", "Интерфакс"}
+
+
+def test_feed_errors(client):
     assert client.get("/api/feed/none").status_code == 404
     assert client.get("/api/feed/fert", params={"method": "magic"}).status_code == 400
-    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(llm_backend="off"))
     assert client.get("/api/feed/fert", params={"method": "links"}).status_code == 503
 
 
 def test_feed_at_past_date_sees_only_older_news(client):
     at = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
-    ids = [news["id"] for news in client.get("/api/feed/fert", params={"at": at}).json()]
-    assert ids == ["b"]                                    # «a» вышла позже, «d» – раньше окна в трое суток
+    assert ids(client, at=at) == ["b"]                    # «a» вышла позже, «d» – раньше окна в трое суток
+    assert client.get("/api/feed/fert", params={"at": at}).json()["at"] == at
 
 
 def test_company_profile(client):
@@ -77,12 +133,11 @@ def test_company_profile(client):
     assert profile["geo"] == [{"text": "Москва", "key": "geo:москва"}]
 
 
-
 def test_model_facts_have_profile_keys(client):
     profile = client.get("/api/company/fert").json()
     known = {tag["key"] for group in ("products", "inputs", "markets", "customers", "suppliers", "topics", "geo")
              for tag in profile[group]}
-    assert set(main._link_keys(COMPANY).values()) == known | {"name", "industry"}
+    assert set(feed.link_keys(COMPANY).values()) == known | {"name", "industry"}
 
 
 class Answer:
@@ -106,30 +161,68 @@ def test_impact_needs_quote_from_news(client, monkeypatch):
     assert client.get("/api/impact/fert/none").status_code == 404
 
 
+def mark(client, news_id, grade, facts=()):
+    body = {"company_id": "fert", "news_id": news_id, "grade": grade, "facts": list(facts)}
+    return client.post("/api/feedback", json=body)
+
+
+def grades(client):
+    return [news["grade"] for news in client.get("/api/feed/fert").json()["news"]]
+
+
 def test_feedback_shows_in_feed(client):
-    assert client.post("/api/feedback", json={"company_id": "fert", "news_id": "b", "vote": -1}).json() == {"ok": True}
-    assert [n["vote"] for n in client.get("/api/feed/fert").json()] == [0, -1]
-    client.post("/api/feedback", json={"company_id": "fert", "news_id": "b", "vote": 0})       # снять отметку
-    assert [n["vote"] for n in client.get("/api/feed/fert").json()] == [0, 0]
-    assert client.post("/api/feedback", json={"company_id": "fert", "news_id": "b", "vote": 5}).status_code == 422
+    assert mark(client, "b", "useless", ["term:x"]).json() == {"weights": {"term:x": 0.75}}
+    assert grades(client) == ["", "useless"]
+    mark(client, "b", "")                                                                  # снять отметку
+    assert grades(client) == ["", ""]
+    assert mark(client, "b", "excellent").status_code == 422
+    assert mark(client, "x", "useful").status_code == 404
+
+
+def test_feedback_belongs_to_news_and_not_to_one_record(client):
+    add_news([("a2", "Interfax", "Тестагро открыла завод", 1.5)])
+    mark(client, "a", "useful")
+    assert grades(client)[0] == "useful"
+    mark(client, "a2", "medium")                                                           # та же новость
+    assert grades(client)[0] == "medium"
+    assert client.get("/api/health").json()["marks"] == 1
+
+
+def test_feedback_changes_weights_of_facts(client):
+    assert ids(client) == ["a", "b"]                                                       # названа компания, продукт
+    mark(client, "a", "useless", ["name"])
+    assert client.get("/api/feed/fert").json()["weights"] == {"name": 0.75}                # одна отметка – мягко
+    for i in range(5):
+        add_news([(f"n{i}", "TASS", f"Тестагро на выставке номер {i}", 30 + i)])
+        mark(client, f"n{i}", "useless", ["name"])
+    assert ids(client)[0] == "b"                                    # новости с названием компании опустились
+    assert ids(client, q="завод") == ["a"]                          # на поиск отметки не влияют
+    for i in range(5):
+        mark(client, f"n{i}", "useful", ["name"])
+    assert ids(client)[0] == "a"
+    client.delete("/api/feedback/fert")
+    assert client.get("/api/feed/fert").json()["weights"] == {} and set(grades(client)) == {""}
 
 
 def test_digest_is_word_file(client):
     body = {"company": "Тестагро", "period": "Лента за 3 дня", "entries": [
         {"title": "Тестагро открыла завод", "url": "https://tass.example/a", "source": "ТАСС",
-         "published_at": "2026-12-17T10:00:00+00:00", "level": "company",
+         "published_at": "2026-12-17T10:00:00+00:00", "reasons": ["названа компания"],
          "impact": {"kind": "opportunity", "effect": "Больше выпуск.", "action": ""}}]}
     response = client.post("/api/digest.docx", json=body)
     assert response.status_code == 200 and response.content[:2] == b"PK"   # docx – это zip-архив
+    body["entries"][0]["title"] = "Заголовок\x0b с управляющим символом"
+    assert client.post("/api/digest.docx", json=body).status_code == 200
+    body["entries"][0]["published_at"] = "вчера"
+    assert client.post("/api/digest.docx", json=body).status_code == 422
 
 
 def test_input_limits_and_unsafe_links(client):
     assert client.get("/api/feed/fert", params={"hours": 100000}).status_code == 422
-    entry = {"title": "x", "url": "javascript:alert(1)", "source": "", "published_at": "2026-12-17T10:00:00+00:00",
-             "level": "company"}
+    entry = {"title": "x", "url": "javascript:alert(1)", "source": "", "published_at": "2026-12-17T10:00:00+00:00"}
     bad = {"company": "Тестагро", "period": "", "entries": [entry]}
     assert client.post("/api/digest.docx", json=bad).status_code == 422
-    assert main.safe_url("javascript:alert(1)") == "" and main.safe_url("https://tass.ru/a") == "https://tass.ru/a"
+    assert feed.safe_url("javascript:alert(1)") == "" and feed.safe_url("https://tass.ru/a") == "https://tass.ru/a"
 
 
 class Links:
@@ -144,27 +237,50 @@ class Links:
         if threading.get_ident() != self.thread:
             raise RuntimeError("клиент создан в другом потоке")
         found = "Тестагро" in messages[1]["content"].split("Новость:")[1]
-        return '{"links": [{"fact": "n1", "quote": "Тестагро", "why": "названа"}]}' if found else '{"links": []}'
+        links = [{"fact": "n1", "quote": "Тестагро", "why": "названа"},
+                 {"fact": "p1", "quote": "Тестагро", "why": "ее удобрения"}] if found else []
+        return json.dumps({"links": links}, ensure_ascii=False)
 
 
-def wait_links(client):
-    for _ in range(100):                                  # первый ответ – 202 с прогрессом, потом готовая лента
-        response = client.get("/api/feed/fert", params={"method": "links"})
+def wait(client, **params):
+    """Лента из фонового расчета: первый ответ – 202 с прогрессом, потом готовая лента."""
+    for _ in range(100):
+        response = client.get("/api/feed/fert", params=params)
         if response.status_code != 202:
             return response
-        assert response.json()["pending"] and response.json()["total"] == 2   # кандидаты – a и b
+        assert response.json()["pending"] and response.json()["total"] in (0, 2)     # кандидаты – a и b
         time.sleep(0.05)
-    raise AssertionError("лента M4 не построилась")
+    raise AssertionError("лента не построилась")
 
 
-def test_links_feed_is_computed_in_background(client, monkeypatch):
-    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(llm_backend="openai"))
-    monkeypatch.setattr(main, "make_client", Links)
-    main.JOBS.clear()
-    response = wait_links(client)
-    assert [n["id"] for n in response.json()] == ["a"]
-    assert response.json()[0]["why"][0]["reason"] == "названа компания"
-    assert response.json()[0]["why"][0]["fact"] == "name"                      # номер факта M4 – ключ профиля
+@pytest.fixture
+def model(client, monkeypatch):
+    """Языковая модель включена, `model(клиент)` задает, кто отвечает."""
+    monkeypatch.setenv("LLM_BACKEND", "openai")
+    monkeypatch.setenv("EMBED_MODEL", "")
+    get_settings.cache_clear()
+    return lambda make: monkeypatch.setattr(feed, "make_client", make)
+
+
+def test_links_feed_is_computed_in_background(client, model):
+    model(Links)
+    response = wait(client, method="links")
+    news = response.json()["news"]
+    assert [n["id"] for n in news] == ["a"]
+    name, product = news[0]["why"]
+    assert name == {"reason": "названа компания", "quote": "тестагро", "why": "", "fact": "name"}
+    assert product["why"] == "ее удобрения" and product["fact"].startswith("term:")
+
+
+def test_abandoned_links_feed_stops_and_starts_again(client, model, monkeypatch):
+    model(Links)
+    monkeypatch.setattr(jobs, "ABANDONED", -1)            # страницу «закрыли» сразу после первого запроса
+    client.get("/api/feed/fert", params={"method": "links"})
+    job = next(iter(jobs.JOBS.values()))
+    job.thread.join(5)
+    assert job.cancelled and job.done == 1                # модель прочитала одну новость из двух
+    monkeypatch.setattr(jobs, "ABANDONED", 90)
+    assert wait(client, method="links").status_code == 200
 
 
 class Broken:
@@ -174,12 +290,12 @@ class Broken:
         raise RuntimeError("сбой")
 
 
-def test_links_feed_reports_error_from_thread(client, monkeypatch):
-    monkeypatch.setattr(main, "get_settings", lambda: SimpleNamespace(llm_backend="openai"))
-    monkeypatch.setattr(main, "make_client", Broken)
-    main.JOBS.clear()
-    response = wait_links(client)
+def test_links_feed_reports_error_from_thread(client, model):
+    model(Broken)
+    response = wait(client, method="links")
     assert response.status_code == 503 and "сбой" in response.json()["detail"]
+    model(Links)                                          # ошибка показана один раз, следующий запрос считает заново
+    assert wait(client, method="links").status_code == 200
 
 
 class Model:
@@ -189,50 +305,70 @@ class Model:
         return np.column_stack([1 - X[:, 0], X[:, 0]])
 
 
-def test_learned_feed(client, monkeypatch):
-    monkeypatch.setattr(main, "_m5_model", lambda: Model())
-    monkeypatch.setattr(main.dense, "make_embedder", lambda: None)
-    feed = client.get("/api/feed/fert", params={"method": "learned", "k": 2}).json()
-    assert feed[0]["id"] == "a" and feed[0]["level"] == "company"
-    monkeypatch.setattr(main, "_m5_model", lambda: None)
+def test_learned_feed(client, tmp_path):
     assert client.get("/api/feed/fert", params={"method": "learned"}).status_code == 503
+    (tmp_path / "m5.pkl").write_bytes(pickle.dumps({"training": SimpleNamespace(model=Model())}))
+    news = wait(client, method="learned", k=2).json()["news"]
+    assert news[0]["id"] == "a" and news[0]["level"] == "company"
 
 
-def test_health_reports_collection_and_feedback(client):
+def test_health_counts_only_runs_that_reached_a_source(client):
+    with connect() as conn:
+        conn.executemany("INSERT INTO collect_runs (started_at, finished_at, fetched, new_items, sources_ok, "
+                         "sources_failed, errors) VALUES (?, ?, 0, 0, ?, 0, '{}')",
+                         [("2026-12-20T10:00", "2026-12-20T10:01", 24), ("2026-12-20T11:00", "2026-12-20T11:01", 0)])
     health = client.get("/api/health").json()
-    assert health["status"] == "ok" and health["news_last_day"] == 3 and health["feedback"] == 0
+    assert health["news_last_day"] == 3 and health["marks"] == 0
+    assert health["untaught"] == 0 and health["model"] is False
+    assert health["last_collected"] == "2026-12-20T10:01"  # во второй раз не ответила ни одна лента
+
+
+@pytest.mark.parametrize("models, available", [(["qwen2.5:14b-instruct"], True), (["gemma2:9b"], False), ([], False)])
+def test_health_checks_that_server_has_the_model(client, monkeypatch, models, available):
+    monkeypatch.setenv("LLM_BACKEND", "openai")
+    monkeypatch.setenv("LLM_MODEL", "qwen2.5:14b-instruct")
+    get_settings.cache_clear()
+    answer = httpx.Response(200, json={"data": [{"id": name} for name in models]},
+                            request=httpx.Request("GET", "http://localhost"))
+    monkeypatch.setattr(main.httpx, "get", lambda *args, **kwargs: answer)
+    assert client.get("/api/health").json()["model"] is available
 
 
 def test_digest_keeps_entry_without_link(client):
-    entry = {"title": "Без ссылки", "url": "", "source": "ТАСС", "published_at": "2026-12-17T10:00:00+00:00",
-             "level": "company"}
+    entry = {"title": "Без ссылки", "url": "", "source": "ТАСС", "published_at": "2026-12-17T10:00:00+00:00"}
     response = client.post("/api/digest.docx", json={"company": "Тестагро", "period": "", "entries": [entry]})
     assert response.status_code == 200
 
 
-def test_train_on_votes_in_background(client, monkeypatch, tmp_path):
+def test_train_on_marks_in_background(client, monkeypatch, tmp_path):
     service = tmp_path / "m5-service.pkl"
     service.write_bytes(b"old")
-    monkeypatch.setattr(main, "RESULTS", tmp_path)
     assert client.post("/api/train").status_code == 400 and not service.exists()   # отметок нет: модель сервиса снята
-    client.post("/api/feedback", json={"company_id": "fert", "news_id": "a", "vote": 1})
-    trained = SimpleNamespace(chosen="логистическая регрессия", pairs=10, cv={"логистическая регрессия": 0.5})
-    monkeypatch.setattr(main.training, "train", lambda embedder=None: trained)
-    monkeypatch.setattr(main.dense, "make_embedder", lambda: None)
-    main.TRAINING.update(state="idle")
+    mark(client, "a", "useful")
+    monkeypatch.setattr(training, "train", lambda embedder=None: (None, 1))
+    monkeypatch.setattr(training.dense, "make_embedder", lambda: None)
+    training.STATE.update(state="idle")
     assert client.post("/api/train").status_code == 202
     for _ in range(100):
         job = client.get("/api/train").json()
         if job["state"] != "running":
             break
         time.sleep(0.02)
-    assert job["state"] == "done" and job["votes"] == 1 and job["useful"] == 1 and job["precision"] == 0.5
+    assert job["state"] == "done" and job["marks"] == 1 and job["used"] == 1
+
+
+def test_health_counts_marks_the_model_has_not_seen(client, tmp_path):
+    mark(client, "a", "useful")
+    assert client.get("/api/health").json()["untaught"] == 1
+    model, later = tmp_path / "m5-service.pkl", time.time() + 60
+    model.write_bytes(b"model")
+    os.utime(model, (later, later))                   # обучение прошло после отметки
+    health = client.get("/api/health").json()
+    assert health["marks"] == 1 and health["untaught"] == 0
 
 
 def test_reason_text_on_page():
-    from backend.match.score import Evidence
-    region, country = Evidence("geo", "region:Мурманская область", ["мурманск"], False), \
-        Evidence("geo", "country:южная корея", ["корея"], False)
-    assert main._reason(region) == "география: Мурманская область"
-    assert main._reason(country) == "география: Южная Корея"
-    assert main._e("Ключевая ставка и стоимость заёмных денег") == "Ключевая ставка и стоимость заемных денег"
+    place = lambda key: feed._reason(Evidence("geo", key, ["x"], False))  # noqa: E731
+    assert place("region:Мурманская область") == "география: Мурманская область"
+    assert place("country:ЮЖНАЯ КОРЕЯ") == "география: Южная Корея" and place("country:США") == "география: США"
+    assert feed.plain("Ключевая ставка и стоимость заёмных денег") == "Ключевая ставка и стоимость заемных денег"

@@ -1,41 +1,44 @@
-"""Дайджест ленты в Word: заголовок, издание и дата, уровень связи и, если пользователь ее запросил, оценка влияния.
+"""Дайджест ленты в Word: заголовок, издание и дата, связь с компанией и, если пользователь ее запросил, оценка влияния.
 
 Содержимое собирает страница из того, что пользователь видит в ленте (с ее фильтром и сортировкой), сервер только
 оформляет документ. Тот же текст страница копирует в буфер обмена как HTML, чтобы вставить в письмо или в Word.
 """
+import re
 from datetime import datetime
 from io import BytesIO
+from typing import Annotated
 
 from docx import Document
 from docx.opc.constants import RELATIONSHIP_TYPE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
 KINDS = {"risk": "Риск", "opportunity": "Возможность", "info": "К сведению"}
-LEVELS = {"company": "компания в новости", "business": "продукты и рынки", "industry": "отрасль и темы",
-          "other": "найдена моделью M5"}
+
+# управляющие символы изредка приходят в заголовках лент, документ Word с ними не открывается
+Text = Annotated[str, AfterValidator(lambda text: re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text))]
 
 
 class Impact(BaseModel):
-    kind: str
-    effect: str
-    action: str = ""
+    kind: Text
+    effect: Text
+    action: Text = ""
 
 
 class Entry(BaseModel):
-    title: str
-    url: str = Field(pattern=r"^(https?://.*)?$")   # пустая, если лента прислала ссылку не на http(s)
-    source: str
-    published_at: str
-    level: str
+    title: Text
+    url: Text = Field(pattern=r"^(https?://.*)?$")   # пустая, если лента прислала ссылку не на http(s)
+    source: Text
+    published_at: datetime
+    reasons: list[Text] = Field([], max_length=100)      # с чем в профиле связана новость
     impact: Impact | None = None
 
 
 class Digest(BaseModel):
-    company: str
-    period: str
+    company: Text
+    period: Text
     entries: list[Entry] = Field(max_length=100)
 
 
@@ -44,7 +47,7 @@ def _link(paragraph, text: str, url: str) -> None:
     rel = paragraph.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True)
     link, run, props = OxmlElement("w:hyperlink"), OxmlElement("w:r"), OxmlElement("w:rPr")
     link.set(qn("r:id"), rel)
-    for tag, value in (("w:color", "1D4ED8"), ("w:u", "single"), ("w:b", None)):
+    for tag, value in (("w:color", "0B5870"), ("w:u", "single"), ("w:b", None)):
         element = OxmlElement(tag)
         if value:
             element.set(qn("w:val"), value)
@@ -69,9 +72,10 @@ def to_docx(digest: Digest) -> bytes:
             _link(title, entry.title, entry.url)
         else:
             title.add_run(entry.title).bold = True
-        when = datetime.fromisoformat(entry.published_at).astimezone().strftime("%d.%m.%Y %H:%M")
-        meta = document.add_paragraph().add_run(f"{entry.source} · {when} · {LEVELS.get(entry.level, entry.level)}")
-        meta.font.size, meta.font.color.rgb = Pt(9), RGBColor(0x64, 0x74, 0x8B)
+        when = entry.published_at.astimezone().strftime("%d.%m.%Y %H:%M")
+        reasons = f". Связь: {', '.join(entry.reasons)}" if entry.reasons else ""
+        meta = document.add_paragraph().add_run(f"{entry.source}, {when}{reasons}")
+        meta.font.size, meta.font.color.rgb = Pt(9), RGBColor(0x66, 0x6C, 0x72)
         if entry.impact:
             text = document.add_paragraph()
             text.add_run(f"{KINDS.get(entry.impact.kind, entry.impact.kind)}. ").bold = True
@@ -79,8 +83,10 @@ def to_docx(digest: Digest) -> bytes:
             if entry.impact.action:
                 text.add_run(" Что сделать: ").bold = True
                 text.add_run(entry.impact.action)
-    note = document.add_paragraph().add_run("Оценки влияния написаны языковой моделью и сверены с цитатой из новости.")
-    note.font.size = Pt(9)
+    if any(entry.impact for entry in digest.entries):
+        note = document.add_paragraph().add_run("Оценки влияния написаны языковой моделью, цитаты в их основании "
+                                                "сверены с новостями.")
+        note.font.size = Pt(9)
     buffer = BytesIO()
     document.save(buffer)
     return buffer.getvalue()

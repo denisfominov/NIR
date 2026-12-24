@@ -13,7 +13,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
-from backend import icons
 from backend.company.load import load_profiles
 from backend.eval import judge, labels
 from backend.eval.report import LABELS, SLICES
@@ -21,6 +20,7 @@ from backend.eval.slice import week_label
 from backend.match.tags import published
 from backend.news.sources import safe_url
 from backend.news.store import connect
+from backend.service import icons
 
 PAGE = Path(__file__).with_name("label_page.html")
 

@@ -1,15 +1,29 @@
+import threading
+
+import pytest
 from fastapi.testclient import TestClient
 
-import backend.main as main
-from backend import feedback
-from backend.news.store import connect
+from backend import main
+from backend.config import get_settings
 
 
-def test_health_on_empty_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(main, "connect", lambda: connect(tmp_path / "news.db"))
-    votes, open_votes = tmp_path / "feedback.db", feedback.connect
-    monkeypatch.setattr(feedback, "connect", lambda path=None: open_votes(votes))
-    monkeypatch.setattr(main, "_model_available", lambda: False)
+@pytest.fixture
+def empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("NEWS_DB_PATH", str(tmp_path / "news.db"))
+    monkeypatch.setenv("LLM_BACKEND", "off")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def test_health_on_empty_database(empty):
     health = TestClient(main.app).get("/api/health").json()
     assert health["status"] == "ok" and health["last_collected"] is None and health["news_last_day"] == 0
-    assert health["model"] is False and health["feedback"] == 0
+    assert health["model"] is False and health["marks"] == 0
+
+
+def test_server_builds_one_feed_at_start(empty, monkeypatch):
+    built, build = threading.Event(), main.feed.build
+    monkeypatch.setattr(main.feed, "build", lambda *args, **kwargs: (build(*args, **kwargs), built.set()))
+    with TestClient(main.app):
+        assert built.wait(timeout=10)

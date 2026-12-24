@@ -1,0 +1,69 @@
+"""Отметки пользователя «полезно», «средне», «неважно» и чему сервис по ним учится.
+
+Отметка хранится вместе с фактами профиля, по которым новость попала в ленту, и работает двумя способами:
+
+- сразу меняет веса этих фактов для компании (`fact_weights`): если новости о ключевой ставке отмечены «неважно»,
+  следующие новости о ней встанут ниже;
+- после дообучения (`backend/service/training.py` или кнопка на странице) попадает в обучающую выборку модели M5 для
+  ленты.
+
+Вместе с отметкой сохраняются момент и период ленты: при обучении признаки новости считаются по тому же окну
+новостей, что видел пользователь (BM25 и его нормировка зависят от всего окна). Отметка относится к новости, а не к
+одной записи: повторы из других лент (`store.members`) не получают второй отметки. Файл отдельный от базы новостей:
+базу перезаписывают сборщик и слияние с облачной копией.
+
+Отметки – данные сервиса, в эксперименте они не участвуют.
+"""
+
+import json
+import sqlite3
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from backend.config import get_settings
+
+GRADES = {"useful": 1.0, "medium": 0.5, "useless": 0.0}
+PRIOR = 3          # на каждом факте как будто уже стоят три отметки «средне», поэтому одна отметка меняет вес немного
+SCHEMA = """CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT, grade TEXT, facts TEXT, at TEXT,
+            hours INTEGER, created_at TEXT, PRIMARY KEY (company_id, news_id))"""
+
+
+def connect(path=None) -> sqlite3.Connection:
+    conn = sqlite3.connect(path or get_settings().news_db_path.with_name("feedback.db"), timeout=60)
+    conn.row_factory = sqlite3.Row
+    conn.execute(SCHEMA)
+    return conn
+
+
+def save(conn, company_id: str, news_id: str, grade: str, facts: list[str], at: datetime, hours: int, same=()) -> None:
+    """Новая отметка заменяет прежнюю, в том числе поставленную на повтор новости (`same`), пустая снимает ее."""
+    with conn:
+        conn.executemany("DELETE FROM marks WHERE company_id = ? AND news_id = ?",
+                         [(company_id, other) for other in {news_id, *same}])
+        if grade:
+            conn.execute("INSERT INTO marks VALUES (?, ?, ?, ?, ?, ?, ?)",
+                         (company_id, news_id, grade, json.dumps(sorted(set(facts)), ensure_ascii=False),
+                          at.isoformat(), hours, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+
+def clear(conn, company_id: str) -> None:
+    """Снимает все отметки компании, веса фактов возвращаются к исходным."""
+    with conn:
+        conn.execute("DELETE FROM marks WHERE company_id = ?", (company_id,))
+
+
+def marks(conn, company_id: str = "") -> list[sqlite3.Row]:
+    """Отметки компании или всех компаний в порядке, в котором их ставили."""
+    return conn.execute("SELECT * FROM marks WHERE ? IN ('', company_id) ORDER BY created_at",
+                        (company_id,)).fetchall()
+
+
+def fact_weights(conn, company_id: str) -> dict[str, float]:
+    """Множители к весам фактов профиля: 1 – отметок нет или они средние, ближе к 2 – новости по факту полезны,
+    ближе к 0 – неважны. Это удвоенное сглаженное среднее отметок факта."""
+    grades = defaultdict(list)
+    for row in marks(conn, company_id):
+        for fact in json.loads(row["facts"]):
+            grades[fact].append(GRADES[row["grade"]])
+    return {fact: 2 * (PRIOR * GRADES["medium"] + sum(found)) / (PRIOR + len(found))
+            for fact, found in grades.items()}

@@ -44,17 +44,18 @@ class HttpClient:
     """OpenAI-совместимый сервер. Ответ просится в виде JSON-объекта."""
 
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 180.0, seed: int = 0,
-                 transport: httpx.BaseTransport | None = None):
+                 transport: httpx.BaseTransport | None = None, max_tokens: int = 800):
         self.model = model
         self.seed = seed
+        self.max_tokens = max_tokens
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.http = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout,
                                  transport=transport)
 
     def chat(self, messages: list[dict]) -> str:
         # max_tokens обрывает зациклившийся ответ, обычный ответ в 2–3 раза короче
-        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed, "max_tokens": 800,
-                "response_format": {"type": "json_object"}}
+        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed,
+                "max_tokens": self.max_tokens, "response_format": {"type": "json_object"}}
         try:
             response = self.http.post("/chat/completions", json=body)
             response.raise_for_status()
@@ -102,7 +103,7 @@ class CachedClient:
         return answer
 
 
-def make_client(settings=None, model: str = ""):
+def make_client(settings=None, model: str = "", max_tokens: int = 800):
     """Клиент по настройкам. С `off` методы на модели не запускаются, остальные работают как раньше. `model`
     заменяет модель из настроек (так создается судья для разметки)."""
     settings = settings or get_settings()
@@ -110,7 +111,8 @@ def make_client(settings=None, model: str = ""):
         return OffClient()
     if settings.llm_backend != "openai":
         raise ValueError(f"неизвестный LLM_BACKEND={settings.llm_backend!r}, ожидается off или openai")
-    client = HttpClient(settings.llm_base_url, model or settings.llm_model, settings.llm_api_key)
+    client = HttpClient(settings.llm_base_url, model or settings.llm_model, settings.llm_api_key,
+                        max_tokens=max_tokens)
     return CachedClient(client, settings.llm_cache_path)
 
 

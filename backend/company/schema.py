@@ -1,6 +1,7 @@
 """Профиль компании из открытых источников.
 
-Каждый факт профиля ссылается на источник из списка `sources`, чтобы любое поле можно было проверить по ссылке.
+Каждый факт профиля ссылается на источник из списка `sources`, чтобы любое поле можно было проверить по ссылке. У
+факта, который ввел пользователь сервиса, источник `user` без ссылки.
 `okved` – код основного вида деятельности бизнеса. У холдинга в реестре обычно 64.20, поэтому берется код основной
 операционной компании группы. `region` – регион регистрации, `operating_regions` – регионы, где стоят производства и
 магазины. Отрасль, регионы, страны и темы берутся только из словаря (`backend/vocabulary.json`): свободный текст не
@@ -18,6 +19,7 @@ from backend import factors, vocabulary
 OKVED = re.compile(r"^\d{2}(\.\d{1,2}){0,3}$")
 INN = re.compile(r"^(\d{10}|\d{12})$")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+FACT_GROUPS = ("products", "inputs", "markets", "customers", "suppliers")
 
 
 class Size(StrEnum):
@@ -32,7 +34,7 @@ class Source(BaseModel):
 
     id: str = Field(pattern=SLUG.pattern)
     title: str = Field(min_length=1)
-    url: str = Field(pattern=r"^https?://")
+    url: str | None = Field(default=None, pattern=r"^https?://")
     accessed: date
 
 
@@ -74,10 +76,10 @@ class CompanyProfile(BaseModel):
     aliases: list[str] = []
     inn: str | None = Field(default=None, pattern=INN.pattern)
     ticker: str | None = None
-    size: Size
+    size: Size | None = None
     okved: str
     okved_extra: list[str] = []
-    region: str
+    region: str = ""                                  # пустой, если региона нет в словаре
     operating_regions: list[str] = []
     description: str = ""
     products: list[Fact] = []
@@ -102,7 +104,7 @@ class CompanyProfile(BaseModel):
     @classmethod
     def known_regions(cls, value):
         names = value if isinstance(value, list) else [value]
-        unknown = [name for name in names if name not in vocabulary.load()["regions"]]
+        unknown = [name for name in names if name and name not in vocabulary.load()["regions"]]
         if unknown:
             raise ValueError(f"регионов нет в словаре: {', '.join(unknown)}")
         return value
@@ -120,8 +122,7 @@ class CompanyProfile(BaseModel):
         known = [source.id for source in self.sources]
         if len(set(known)) != len(known):
             raise ValueError("id источников повторяются")
-        cited = [item.source for group in (self.products, self.inputs, self.markets, self.customers, self.suppliers,
-                                           self.topics) for item in group]
+        cited = [item.source for group in (*FACT_GROUPS, "topics") for item in getattr(self, group)]
         missing = sorted(set(cited) - set(known))
         if missing:
             raise ValueError(f"ссылки на неизвестные источники: {', '.join(missing)}")

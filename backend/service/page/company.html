@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Профиль компании</title>
+<link rel="icon" type="image/png" href="/favicon.png?v=2">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <a class="home" href="/">Новости для компании</a>
+  <nav><a href="help.html" target="_blank">Справка</a></nav>
+</header>
+<form class="form" id="form">
+  <h1 id="title">Новая компания</h1>
+  <p id="note">По этим сведениям сервис ищет новости. Исправьте то, что неверно, и добавьте то, чего не хватает.</p>
+  <div class="field"><label for="name">Название</label><input id="name" required maxlength="100">
+    <span class="note">Так, как компанию называют в новостях.</span></div>
+  <div class="field"><label for="aliases">Другие названия</label><input id="aliases">
+    <span class="note">Через запятую: бренды, сокращения, английское написание.</span></div>
+  <div class="field"><label for="okved">Сфера деятельности</label><select id="okved" required></select></div>
+  <div class="field"><label for="description">Описание</label><textarea id="description" rows="3"></textarea>
+    <span class="note">Одно-два предложения. Их видит языковая модель, когда читает новости.</span></div>
+  <div class="field"><label for="site">Сайт</label><div class="search">
+      <input id="site" maxlength="200" placeholder="company.ru">
+      <button type="button" id="read">Дополнить с сайта</button></div>
+    <span class="note" id="site-note">Языковая модель прочитает главную страницу и страницу о компании и предложит
+    факты. Факты, которых нет в тексте сайта, сервис отбросит. Занимает одну-две минуты.</span></div>
+  <div id="groups"></div>
+  <div class="field"><span>Темы</span><div id="topics"></div>
+    <span class="note">О чем еще важно знать компании: ставки, курсы, пошлины, цены на сырье.</span></div>
+  <div class="field"><span>Регион</span><select id="region"></select></div>
+  <div class="field"><span>Где еще работает</span><div id="operating_regions"></div></div>
+  <div class="field"><span>Страны</span><div id="countries"></div>
+    <span class="note">Куда компания продает или откуда закупает.</span></div>
+  <div class="field" id="sources-field"><span>Источники сведений</span><div id="sources"></div></div>
+  <div class="bar"><button class="main">Сохранить и открыть ленту</button><a href="/" id="back">Отмена</a>
+    <button type="button" class="link" id="remove" hidden></button><span class="warn" id="problem"></span></div>
+</form>
+<script type="module" src="company.js"></script>
+</body>
+</html>

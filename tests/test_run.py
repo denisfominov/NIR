@@ -4,14 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend import feedback
 from backend.company.schema import CompanyProfile
 from backend.eval import m5, report, run, sensitivity
 from backend.eval.labels import add_to_label_file, read_rows, set_label
 from backend.eval.slice import load_set
 from backend.match import learned
 from backend.news.store import connect, regroup, save_items
-from backend.service import training
+from backend.service import feedback, training
 
 
 def at(day, hour=12):
@@ -235,17 +234,19 @@ def test_detectable_difference_is_computed_on_dev_and_reused_on_test(tmp_path, m
     assert "на dev до test" in test and test.split(": ")[-1] == dev.split(": ")[-1]
 
 
-def test_feedback_becomes_training_pairs(setup, monkeypatch):
+def test_marks_become_training_rows(setup, monkeypatch):
     db, root = setup
-    votes_db, open_votes = root / "feedback.db", feedback.connect
-    monkeypatch.setattr(feedback, "connect", lambda path=None: open_votes(votes_db))
-    monkeypatch.setattr(training, "load_profiles", lambda: {"fert": COMPANY})
+    marks_db, open_marks = root / "feedback.db", feedback.connect
+    monkeypatch.setattr(feedback, "connect", lambda path=None: open_marks(marks_db))
+    monkeypatch.setattr(training.store, "profiles", lambda: {"fert": COMPANY})
     with feedback.connect() as conn:
-        feedback.save(conn, "fert", "n2", 1, at(17), 72)        # отметка в ленте на 17.12, окно 14–17.12
-        feedback.save(conn, "fert", "n4", -1, at(17), 72)       # n4 вышла позже окна: не попадает в обучение
-        feedback.save(conn, "none", "n1", 1, at(17), 72)        # неизвестная компания пропускается
+        feedback.save(conn, "fert", "n2", "useful", [], at(17), 72)      # лента на 17.12, окно 14–17.12
+        feedback.save(conn, "fert", "n1", "medium", [], at(17), 72)
+        feedback.save(conn, "fert", "n4", "useless", [], at(17), 72)     # вышла позже окна: не попадает в обучение
+        feedback.save(conn, "none", "n1", "useful", [], at(17), 72)      # неизвестная компания пропускается
     X, y, groups = training.feedback_data(db)
-    assert X.shape == (1, len(learned.FEATURES)) and list(y) == [1] and groups == ["fert"]
+    assert X.shape == (4, len(learned.FEATURES)) and groups == ["fert"] * 4
+    assert sorted([sum(y[:2]), sum(y[2:])]) == [1, 2]                    # «средне» – одна строка из двух важная
 
 
 def test_sensitivity_reuses_evidence_and_keeps_the_base_order(setup, monkeypatch):
