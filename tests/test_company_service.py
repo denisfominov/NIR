@@ -28,7 +28,7 @@ def http(answer):
 def test_registry_record_has_industry_code_and_region():
     def answer(request):
         if "search" in request.url.path:
-            return httpx.Response(200, json={"content": [{**ROW, "statusCode": "INACTIVE", "inn": "1"}, ROW]})
+            return httpx.Response(200, json={"content": [{**ROW, "statusCode": "INACTIVE", "inn": "7740000076"}, ROW]})
         return httpx.Response(200, json={"okved2": {"id": "25.62", "name": "Обработка изделий"}})
     assert [one.active for one in registry.search("станкозавод", http(answer))[0]] == [True, False]
     assert registry.record("5904038293", http(answer)).activity == "Обработка изделий"
@@ -50,8 +50,10 @@ def test_registry_falls_back_to_egrul():
 
 def test_company_is_found_among_namesakes():
     row = {"k": "ul", "rn": "Москва"}
-    rows = {"a": [{**row, "i": "1", "c": 'АО "СТАНКОЗАВОД"', "e": "2020"}, {**row, "i": "2", "c": 'ООО "СТАНКОЗАВОД"'}],
-            "b": [{**row, "i": "3", "c": 'ПАО "СТАНКОЗАВОД"'}]}
+    rows = {"a": [{**row, "i": "7712040126", "c": 'АО "СТАНКОЗАВОД"', "e": "2020"},
+                  {**row, "i": "7718560636", "c": 'ООО "СТАНКОЗАВОД"'}],
+            "b": [{**row, "i": "7708004767", "c": 'ПАО "СТАНКОЗАВОД"'},
+                  {**row, "i": "0000000000", "c": 'ПАО "СТАНКОЗАВОД"'}]}
 
     def answer(request):
         if request.url.host == "bo.nalog.gov.ru":
@@ -61,6 +63,12 @@ def test_company_is_found_among_namesakes():
         return httpx.Response(200, json={"rows": rows[request.url.path[-1]]})
     assert [one.title for one in registry.search("Станкозавод", http(answer))[0]] == [
         'ПАО "СТАНКОЗАВОД"', 'ООО "СТАНКОЗАВОД"', 'ООО "СТАНКОЗАВОД-СЕРВИС"', 'АО "СТАНКОЗАВОД"']
+
+
+@pytest.mark.parametrize("asked", ["    ", "0000000000", "5904038294"])
+def test_impossible_query_is_not_sent_to_registry(client, monkeypatch, asked):  # noqa: F811
+    monkeypatch.setattr(registry, "search", lambda query: pytest.fail("запрос ушел в реестр"))
+    assert isinstance(client.get("/api/registry", params={"q": asked}).json()["detail"], str)
 
 
 def test_registry_errors_are_explained(monkeypatch):
@@ -203,6 +211,7 @@ def test_edited_profile_changes_feed_and_can_be_undone(client):  # noqa: F811
 
 def test_company_can_be_described_by_hand(client):  # noqa: F811
     saved = client.put("/api/company/new", json={"name": "Булочная", "okved": "10.71"}).json()["id"]
+    assert client.put("/api/company/new", json={"name": "  ", "okved": "10.71"}).status_code == 422
     assert saved.startswith("own-") and client.get(f"/api/company/{saved}").json()["name"] == "Булочная"
     assert store.profiles()[saved].sources[0].title == "Указано пользователем"
 

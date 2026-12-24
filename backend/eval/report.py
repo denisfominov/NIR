@@ -10,6 +10,7 @@
 import json
 from collections import Counter
 from datetime import datetime
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,7 @@ RESULTS = REPO_ROOT / "results"
 
 REFERENCE = "M3 профиль"
 LLM_METHOD = "M4 связи LLM"
+LEARNED_METHOD = "M5 обученные веса"
 
 
 def read_runs(name: str) -> dict:
@@ -35,10 +37,10 @@ def read_runs(name: str) -> dict:
     return runs
 
 
-def read_labeled(name: str) -> tuple[dict, dict, int]:
+def read_labeled(name: str, folder: Path | None = None) -> tuple[dict, dict, int]:
     """Манифест среза, разметка по лентам и число размеченных пар – все из файлов репозитория."""
     manifest = read_manifest(SLICES / f"{name}.json")
-    by_company = {path.stem: labels.read_labels(path) for path in sorted((LABELS / name).glob("*.csv"))}
+    by_company = {path.stem: labels.read_labels(path) for path in sorted((folder or LABELS / name).glob("*.csv"))}
     start, end = datetime.fromisoformat(manifest["start"]), datetime.fromisoformat(manifest["end"])
     return manifest, week_labels(manifest["items"], start, end, by_company), sum(map(len, by_company.values()))
 
@@ -143,13 +145,13 @@ def format_versus(table: dict[str, dict], method: str = LLM_METHOD) -> str:
 
 
 def format_ablation(runs: dict, judged: dict) -> str:
-    """Варианты каждого метода сравниваются с самим методом: варианты M3 с M3, варианты M4 с M4."""
+    """Варианты каждого метода сравниваются с самим методом: варианты M3 с M3, варианты M4 с M4, варианты M5 с M5."""
     tables = []
-    for reference in (REFERENCE, LLM_METHOD):
+    for reference in (REFERENCE, LLM_METHOD, LEARNED_METHOD):
         variants = {feed: {reference: by_method[reference],
                            **{name: ids for name, ids in runs["ablation"][feed].items() if name[:3] == reference[:3]}}
                     for feed, by_method in runs["methods"].items() if reference in by_method}
-        if variants:
+        if variants and len(next(iter(variants.values()))) > 1:
             tables.append(format_table(evaluate(variants, judged), reference))
     return "\n\n".join(tables)
 
@@ -256,6 +258,33 @@ def format_links(m4: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def format_second(name: str, runs: dict, judged: dict) -> str:
+    """Те же методы по оценкам второй модели-судьи: зависит ли порядок методов от того, кто размечал."""
+    second = read_labeled(name, LABELS / "second" / name)[1]
+    both = [(grade, second[feed][news_id]) for feed, grades in judged.items() for news_id, grade in grades.items()
+            if news_id in second.get(feed, {})]
+    if not both:
+        return ""
+    tables = [evaluate(runs["methods"], grades) for grades in (judged, second)]
+    ndcg = [{method: _mean(per_company(row["nDCG@10"], row["feeds"])) for method, row in table.items()}
+            for table in tables]
+    order = [(ndcg[0][a] > ndcg[0][b]) == (ndcg[1][a] > ndcg[1][b]) for a, b in combinations(ndcg[0], 2)]
+    marked = [{i for i, pair in enumerate(both) if pair[judge] >= metrics.RELEVANT_FROM} for judge in (0, 1)]
+    lines = [f"## Вторая модель-судья\n\nПар с оценками обеих моделей: {len(both)}, каппа с квадратичными весами "
+             f"{labels.cohen_kappa(*zip(*both)):.2f}, оценки совпали у {sum(a == b for a, b in both) / len(both):.0%}. "
+             f"Важных новостей (оценка 2–3) у первой модели {len(marked[0])}, у второй {len(marked[1])}, общих "
+             f"{len(marked[0] & marked[1])}. В одном порядке по nDCG@10 стоят {sum(order)} из {len(order)} пар "
+             "методов.\n",
+             f"| Метод | nDCG@10, первая модель | nDCG@10, вторая | разность с {REFERENCE} по второй (95% интервал) | "
+             "p, Холм |", "|---" * 5 + "|"]
+    versus = compare(tables[1], REFERENCE)
+    for method in ndcg[0]:
+        diff, low, high, p = versus.get(method, (0, 0, 0, 1))
+        difference = f"{diff:+.3f} ({low:+.3f}…{high:+.3f}) | {_p(p)}" if method in versus else "– | –"
+        lines.append(f"| {method} | {ndcg[0][method]:.3f} | {ndcg[1][method]:.3f} | {difference} |")
+    return "\n".join(lines) + "\n\n"
+
+
 def write(name: str) -> Path:
     """Отчет `results/<набор>.md` по сохраненной выдаче методов, разметке и манифесту."""
     runs, (manifest, judged, pairs) = read_runs(name), read_labeled(name)
@@ -270,6 +299,7 @@ def write(name: str) -> Path:
             f"## Абляция\n\n{format_ablation(runs, judged)}\n\n"
             f"## Компании, которых называют часто и редко\n\n"
             f"{format_groups(table, {cid: len(ids) for cid, ids in runs['named'].items()})}\n\n"
+            f"{format_second(name, runs, judged)}"
             f"{format_links(runs['m4'])}")
     if runs["m5"]:
         text += f"\n## M5: обучение на dev\n\n{runs['m5']}"
@@ -297,8 +327,9 @@ def agreement(name: str, draws: int = 2000) -> Path:
     """Согласие судьи с человеком на выборке проверки: каппа Коэна, ее 95% интервал (бутстреп по компаниям, как у
     метрик), таблица оценок, средние оценки по методам и заголовки пар, где оценки разошлись на 2 и больше."""
     pairs = labels.judge_and_human(LABELS / name)
-    if not pairs:
-        raise ValueError(f"в data/labels/{name}-check нет оценок человека")
+    asked = sum(len(labels.read_rows(path)) for path in (LABELS / f"{name}-check").glob("*.csv"))
+    if not pairs or len(pairs) < asked:               # согласие по части выборки нельзя принять за итог
+        raise ValueError(f"в data/labels/{name}-check оценено человеком {len(pairs)} пар из {asked}, нужны все")
     by_company = {}
     for cid, _, judged, human in pairs:
         by_company.setdefault(cid, []).append((judged, human))

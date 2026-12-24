@@ -31,7 +31,7 @@ def pool(rankings: Mapping[str, Sequence[str]], depth: int = 10, seed: str = "")
 def read_rows(path: Path) -> list[dict]:
     if not path.exists():
         return []
-    with path.open(encoding="utf-8", newline="") as file:
+    with path.open(encoding="utf-8-sig", newline="") as file:
         return [{field: row.get(field) or "" for field in FIELDS} for row in csv.DictReader(file)]
 
 

@@ -9,13 +9,16 @@
 
 Перевод идет по одной новости, ответы модели кэшируются, повторный запуск переводит только новые новости.
 Qwen иногда посреди ответа переходит на китайский. Такой перевод не сохраняется, новость переводится запасной
-моделью (по умолчанию qwen2.5:7b-instruct), а если не вышло и у нее – остается на английском.
+моделью (по умолчанию qwen2.5:7b-instruct), а если не вышло и у нее – остается на английском. Неудача записывается
+строкой с пустым заголовком: сборщик пробует такую новость снова только через `REST`.
 """
 
 import argparse
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import httpx
 
 from backend.config import get_settings
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, make_client, parse_json
@@ -26,6 +29,7 @@ PROMPT = (Path(__file__).parent.parent / "llm" / "prompts" / "translate_v1.md").
 MAX_CHARS = 600
 FALLBACK = "qwen2.5:7b-instruct"
 RECENT_LIMIT = 20      # новостей за один сбор: около 4 минут, меньше интервала сборщика
+REST = timedelta(hours=6)     # сборщик не повторяет неудачный перевод раньше: ответ модели обычно тот же
 
 
 def messages(item) -> list[dict]:
@@ -34,13 +38,15 @@ def messages(item) -> list[dict]:
             {"role": "user", "content": f"Переведи на русский.\nЗаголовок: {item['title']}\nТекст: {text}"}]
 
 
-def untranslated(conn, since: str = "") -> list[dict]:
+def untranslated(conn, since: str = "", rest: timedelta = timedelta(0)) -> list[dict]:
+    """Зарубежные новости без перевода, кроме тех, что не удалось перевести за последнее время `rest`."""
     marks = ", ".join("?" * len(ENGLISH))
     rows = conn.execute(
-        f"SELECT i.* FROM news_items i LEFT JOIN translations t ON t.item_id = i.id WHERE t.item_id IS NULL "
+        f"SELECT i.* FROM news_items i LEFT JOIN translations t ON t.item_id = i.id "
+        f"WHERE (t.item_id IS NULL OR t.title = '' AND t.created_at <= ?) "
         f"AND i.source_id IN ({marks}) AND COALESCE(i.published_at, i.fetched_at) >= ? "
         "ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.id",
-        (*sorted(ENGLISH), since)).fetchall()
+        ((datetime.now(timezone.utc) - rest).isoformat(), *sorted(ENGLISH), since)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -50,10 +56,12 @@ def is_russian(text: str) -> bool:
 
 
 def attempt(client, item) -> tuple[str, str] | None:
-    """Заголовок и текст перевода или None, если модель не ответила или ответила не по-русски."""
+    """Заголовок и текст перевода или None, если модель не справилась. Если сервера нет, прогон останавливается."""
     try:
         answer = parse_json(client.chat(messages(item)))
-    except LLMUnavailable:
+    except LLMUnavailable as error:
+        if isinstance(error.__cause__, httpx.ConnectError):
+            raise
         return None
     title, summary = str(answer.get("title") or "").strip(), str(answer.get("summary") or "").strip()
     if not is_russian(title) or (summary and not is_russian(summary)):
@@ -61,27 +69,33 @@ def attempt(client, item) -> tuple[str, str] | None:
     return title, summary
 
 
-def translate(conn, client, since: str = "", fallback=None, log=print, limit: int | None = None) -> dict[str, int]:
+def translate(conn, client, since: str = "", fallback=None, log=print, limit: int | None = None,
+              rest: timedelta = timedelta(0)) -> dict[str, int]:
     """Переводит новые зарубежные новости начиная со свежих, при неудаче – запасной моделью."""
-    done = failed = errors_in_row = 0
-    for item in untranslated(conn, since)[:limit]:
+    done = errors_in_row = 0
+    failed = []
+    for item in untranslated(conn, since, rest)[:limit]:
         model, result = client.model, attempt(client, item)
         if result is None and fallback is not None:
             model, result = fallback.model, attempt(fallback, item)
         if result is None:
-            failed += 1
+            failed.append(item["id"])
             errors_in_row += 1
             if errors_in_row >= MAX_ERRORS_IN_ROW * 3:
                 raise LLMUnavailable("перевод не удался много раз подряд, сервер модели, похоже, недоступен")
             continue
         errors_in_row = 0
         with conn:
-            conn.execute("INSERT INTO translations VALUES (?, ?, ?, ?, ?)",
+            conn.execute("INSERT OR REPLACE INTO translations VALUES (?, ?, ?, ?, ?)",
                          (item["id"], model, *result, utc_now()))
         done += 1
         if done % 50 == 0:
             log(f"переведено {done}")
-    return {"translated": done, "failed": failed}
+    with conn:
+        conn.executemany("INSERT INTO translations VALUES (?, ?, '', '', ?) ON CONFLICT(item_id) DO UPDATE SET "
+                         "created_at = excluded.created_at WHERE title = ''",
+                         [(item_id, client.model, utc_now()) for item_id in failed])
+    return {"translated": done, "failed": len(failed)}
 
 
 def make_clients(fallback: str = FALLBACK):
@@ -97,7 +111,7 @@ def translate_recent(conn, hours: int = 24, limit: int = RECENT_LIMIT) -> dict[s
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
     try:
         client, fallback = make_clients()
-        return translate(conn, client, since, fallback, log=lambda _: None, limit=limit)
+        return translate(conn, client, since, fallback, log=lambda _: None, limit=limit, rest=REST)
     except LLMUnavailable as error:
         return str(error)
 
@@ -113,7 +127,7 @@ def apply(conn, items: list[dict]) -> list[dict]:
     result = []
     for item in items:
         row = found.get(item["id"])
-        if row:
+        if row and row["title"]:
             item = {**item, "title_original": item["title"], "title": row["title"], "summary": row["summary"],
                     "body": ""}
         result.append(item)

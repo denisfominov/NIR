@@ -54,14 +54,17 @@ def service(companies: list, end) -> dict[str, list[float]]:
 def model(client, companies: list, items: list, end, requests: int) -> tuple[dict[str, list[float]], str]:
     """Время одного запроса к модели и сколько запросов нужно ленте."""
     ranker, rng = LinkRanker(client), random.Random(0)
-    pairs = [(company, item) for company in companies for item in ranker.candidates(company, items, end)]
+    found = {company.id: ranker.candidates(company, items, end) for company in companies}
+    # новости одной компании идут подряд, как в ленте: ее профиль модель разбирает один раз
+    pairs = [(company, item) for company in rng.sample(companies, max(requests // 6, 1))
+             for item in found[company.id][:6]]
     small = sum(len(LinkRanker(client, depth=SERVICE_DEPTH).candidates(company, items, end)) for company in companies)
-    rows = {"M4, связи одной новости": [timed(ranker.ask, *pair) for pair in rng.sample(pairs, requests)],
+    rows = {"M4, связи одной новости": [timed(ranker.ask, *pair) for pair in pairs[:requests]],
             "прямой выбор, вся лента": [timed(DirectChoice(client), company, items, end)
                                         for company in rng.sample(companies, max(requests // 4, 1))]}
     one = statistics.mean(rows["M4, связи одной новости"])
     notes = [f"глубина {depth} – {count / len(companies):.0f} запросов, {count / len(companies) * one / 60:.1f} мин"
-             for depth, count in ((DEPTH, len(pairs)), (SERVICE_DEPTH, small))]
+             for depth, count in ((DEPTH, sum(map(len, found.values()))), (SERVICE_DEPTH, small))]
     return rows, f"Лента M4 без кэша: {'; '.join(notes)}."
 
 

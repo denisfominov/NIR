@@ -9,6 +9,9 @@
 Перед разметкой создается `<набор>-check/`: по `CHECK_PER_COMPANY` случайных пар каждой компании без оценок, туда же
 переносятся пары, уже размеченные человеком. Человек размечает эту выборку на странице разметки, согласие с судьей
 считается каппой Коэна (`agreement --set dev`). Ответы судьи кэшируются, как и ответы M4.
+
+С ключом `--second` те же пары размечает вторая модель (`SECOND_JUDGE_MODEL`), ее оценки лежат в `second/<набор>/`. В
+основные таблицы они не входят: отчет показывает рядом, меняется ли с ними порядок методов.
 """
 
 import hashlib
@@ -82,9 +85,11 @@ def make_check(folder: Path, per_company: int = CHECK_PER_COMPANY, seed: str = "
     return total
 
 
-def judge_set(folder: Path, client, conn: sqlite3.Connection, week=lambda published: "") -> dict[str, int]:
+def judge_set(folder: Path, client, conn: sqlite3.Connection, week=lambda published: "",
+              check: bool = True) -> dict[str, int]:
     """Судья размечает все пары набора, оценки человека перед этим уходят в выборку проверки."""
-    make_check(folder)
+    if check:
+        make_check(folder)
     profiles = load_profiles()
     stats = {"pairs": 0, "graded": 0, "failed": 0, "missing": 0}
     for path in sorted(folder.glob("*.csv")):

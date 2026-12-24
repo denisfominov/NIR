@@ -182,3 +182,17 @@ def test_common_word_name_needs_a_proper_name_in_the_news():
     flight = {**sport, "title": "Авиакомпания «Победа» открыла рейсы"}
     kept, _ = check({"links": [{"fact": "n1", "quote": "«Победа»"}]}, profile_facts(airline), flight, company=airline)
     assert [link.quote for link in kept] == ['победа']
+
+
+def test_refined_check_takes_other_word_forms_and_title_facts():
+    item = {**ITEM, "title": "Фосфорные удобрения дорожают", "body": "Цены «фосфорных удобрений» и курс выросли."}
+    answer = {"links": [{"fact": "r1", "quote": "аммиака подешевели"}, {"fact": "t1", "quote": "курсы выросли"},
+                        {"fact": "t1", "quote": "курс доллара вырос"}, {"fact": "n1", "quote": "фосфорным удобрениям"},
+                        {"fact": "p1", "quote": "цены фосфорных удобрений"}]}
+    strict, rejected = check(answer, profile_facts(COMPANY), item, company=COMPANY)
+    assert [(link.fact, link.in_title) for link in strict] == [("p1", False)] and rejected["quote_word_form"] == 3
+    links, rejected = check(answer, profile_facts(COMPANY), item, company=COMPANY, refined=True)
+    # в связи остается фрагмент новости, а не слова модели; имени компании другая форма не положена
+    assert [(link.fact, link.quote, link.in_title) for link in links] == [
+        ("r1", "аммиак подешевел", False), ("t1", "курс выросли", False), ("p1", "цены фосфорных удобрений", True)]
+    assert rejected == {"quote_not_found": 1, "quote_word_form": 1}

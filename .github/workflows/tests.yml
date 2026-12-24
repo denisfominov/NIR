@@ -6,8 +6,14 @@ jobs:
   tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
       - run: uv sync --locked
       - run: uvx ruff@0.17.8 check backend tests
       - run: uv run pytest -q
+  docker:                              # образ собирается, и сервис в нем отвечает
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose up --build --detach web
+      - run: curl --retry 15 --retry-delay 2 --retry-all-errors --fail --silent --show-error http://localhost:8000/api/health

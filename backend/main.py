@@ -9,6 +9,7 @@
 Что новость значит для компании (риск или возможность), модель пишет только по запросу для одной новости.
 """
 
+import json
 import threading
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from backend.config import get_settings
 from backend.llm.client import MODEL_OFF, LLMUnavailable, make_client
 from backend.match import impact
 from backend.news import fulltext, translate
+from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
 from backend.service import companies, digest, feed, feedback, icons, jobs, training
 from backend.service.companies import company_or_404
@@ -56,6 +58,8 @@ def _moment(at: datetime | None) -> datetime:
     """Момент ленты в UTC, по умолчанию текущий."""
     if at is None:
         return datetime.now(timezone.utc)
+    if not 2000 <= at.year <= 2100:                   # у крайних дат нет соседних: вычесть из них период нельзя
+        raise HTTPException(422, "дата должна быть между 2000 и 2100 годом")
     return at.astimezone(timezone.utc) if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
@@ -86,6 +90,31 @@ def health():
         marks = feedback.marks(saved)
     return {"status": "ok", "last_collected": last, "news_last_day": fresh, "model": _model_available(),
             "marks": len(marks), "untaught": training.untaught(marks)}
+
+
+@app.get("/api/sources")
+def sources():
+    """Откуда берутся новости: сколько новых записей дала каждая лента за сутки, когда вышла последняя и ответила ли
+    лента при последнем сборе."""
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    with closing(connect()) as conn:
+        found = {row[0]: row[1:] for row in conn.execute(
+            "SELECT source_id, MAX(COALESCE(published_at, fetched_at)), SUM(COALESCE(published_at, fetched_at) >= ?) "
+            "FROM news_items GROUP BY source_id", (day,))}
+        run = conn.execute("SELECT errors FROM collect_runs WHERE sources_ok > 0 ORDER BY id DESC LIMIT 1").fetchone()
+    failed = json.loads(run["errors"]) if run else {}
+    rows = [{"name": TITLES[source["id"]], "last": found.get(source["id"], ("", 0))[0],
+             "day": found.get(source["id"], ("", 0))[1], "error": failed.get(source["id"], "")} for source in SOURCES]
+    return sorted(rows, key=lambda row: -row["day"])
+
+
+@app.get("/api/feed/{company_id}/new")
+def new_in_feed(company_id: str, since: datetime):
+    """Сколько новостей ленты «По профилю» за три дня попало в базу после `since` и заголовок самой важной."""
+    company = company_or_404(company_id)
+    shown = feed.page(feed.build(company, "profile", _moment(None), hours=72), company_id, feed.LONGEST, taught=True)
+    new = [news["title"] for news in shown["news"] if news["saved_at"] > _moment(since).isoformat()]
+    return {"new": len(new), "title": new[0] if new else ""}
 
 
 @app.get("/api/feed/{company_id}")

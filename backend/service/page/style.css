@@ -33,6 +33,7 @@ header nav { margin-left: auto; display: flex; gap: 20px; align-items: center; }
                      border-bottom: 1px solid var(--line); }
 .rows th { font-weight: normal; color: var(--muted); width: 36%; }
 .rows a { margin-right: 14px; white-space: nowrap; }
+#sources th { width: auto; }
 dt { font-weight: bold; margin-top: 12px; }
 dd { margin: 2px 0 0; }
 
@@ -64,6 +65,10 @@ main { padding: 14px 24px 60px; max-width: 1080px; }
 .choice button.on { border-bottom: 2px solid var(--ink); font-weight: bold; }
 .summary { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline;
            margin: 14px 0 0; padding: 8px 0; background: #fff; border-bottom: 1px solid var(--ink); }
+#progress:empty, .summary:empty { display: none; }
+/* новый порядок готов, а страница прокручена: сообщение видно внизу окна */
+#progress:has(button) { position: fixed; bottom: 16px; z-index: 2; margin: 0; padding: 10px 14px; color: var(--ink);
+                        background: #fff; border: 1px solid var(--ink); }
 .summary .right { margin-left: auto; }
 .filter { padding: 0; border: 0; color: var(--accent); }
 .filter.on { color: var(--ink); font-weight: bold; }
@@ -126,4 +131,9 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
   .field > .note, #text { grid-column: 1; }
   aside { order: 1; border-right: 0; border-top: 1px solid var(--line); }
   #profile { position: static; max-height: none; }
+}
+@media (max-width: 600px) {                          /* факт профиля столбиком: значение, слова, под ними число новостей */
+  .facts, .facts thead, .facts tbody, .facts tfoot { display: block; }
+  .facts tr { display: flex; flex-wrap: wrap; padding-bottom: 8px; }
+  .facts th, .facts td:nth-child(-n+2) { width: 100%; padding-right: 0; }
 }

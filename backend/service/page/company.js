@@ -9,6 +9,12 @@ const GROUPS = {products: ["Продукция", "Что компания про
 const params = new URLSearchParams(location.search);
 const USER = "user", INDUSTRY = "industry", split = text => text.split(",").map(part => part.trim()).filter(Boolean);
 let options, profile, usual;                          // usual – темы, типичные для выбранной сферы деятельности
+let changed = false;                                  // есть несохраненные правки: браузер переспросит перед уходом
+window.onbeforeunload = () => changed || undefined;
+$("form").oninput = () => { changed = true; };
+$("form").addEventListener("click", event => {        // кнопки, которые добавляют и убирают строки и значения
+  if (event.target.closest(".chosen button, .facts button")) changed = true;
+}, true);
 
 async function open() {
   if (params.has("id")) {
@@ -38,6 +44,7 @@ function fail(text) {
 function fill() {
   for (const field of ["name", "description"]) $(field).value = profile[field] || "";
   $("aliases").value = (profile.aliases || []).join(", ");
+  $("exclude").value = (profile.exclude || []).join(", ");
   // отрасль и подотрасль с самым длинным подходящим началом кода, как на сервере
   const fits = o => Math.max(0, ...o.codes.filter(code => profile.okved.startsWith(code)).map(code => code.length));
   const field = profile.okved && options.okved.reduce((best, o) => fits(o) > fits(best) ? o : best);
@@ -139,6 +146,7 @@ function addRow(group, fact = {value: "", terms: []}) {
   $(group).append(row);
   return row;
 }
+$("exclude").onchange = check;
 $("groups").onclick = event => {
   if (event.target.dataset.group) addRow(event.target.dataset.group).querySelector("textarea").focus();
 };
@@ -155,9 +163,13 @@ const rows = group => [...$(group).rows].filter(row => read(row).value);
 // сколько новостей за три дня находит каждая строка. Слишком общие слова сервис при сохранении уберет из поиска
 async function check() {
   Object.keys(GROUPS).forEach(ready);
-  const all = Object.keys(GROUPS).flatMap(rows);
-  const {ok, body} = await api("/api/phrases", send({phrases: [...new Set(all.flatMap(row => read(row).terms))]}));
-  if (ok) for (const row of all) {
+  const all = Object.keys(GROUPS).flatMap(rows), exclude = split($("exclude").value);
+  const {ok, body} = await api("/api/phrases",
+    send({phrases: [...new Set([...all.flatMap(row => read(row).terms), ...exclude])]}));
+  if (!ok) return;
+  $("excluded").textContent = exclude.length ? "Новостей с ними за три дня: " +
+    exclude.reduce((sum, phrase) => sum + body.counts[phrase], 0) + "." : "";
+  for (const row of all) {
     const {terms} = read(row), common = terms.filter(term => body.common.includes(term));
     const count = terms.reduce((sum, term) => sum + body.counts[term], 0);
     row.cells[2].className = common.length || !terms.length ? "warn" : "note";
@@ -213,6 +225,7 @@ $("read").onclick = async () => {
   // то, что компания пишет о себе, важнее предположений по отрасли
   for (const group of new Set(facts.map(([group]) => group))) rows(group).filter(guessed).forEach(row => row.remove());
   facts.forEach(([group, fact]) => addRow(group, fact));
+  changed = true;
   let added = facts.length;
   for (const id of ["countries", "operating_regions"]) {
     const fresh = body[id].filter(place => !profile.chosen[id].includes(place));
@@ -234,10 +247,11 @@ $("form").onsubmit = async event => {
   const {chosen, ...saved} = profile, reasons = Object.fromEntries(profile.topics.map(topic => [topic.key, topic]));
   const {ok, body} = await api("/api/company/" + profile.id, send({...saved, ...chosen,
     name: $("name").value.trim(), aliases: split($("aliases").value), okved: $("okved").value,
-    description: $("description").value.trim(), region: $("region").value,
+    description: $("description").value.trim(), region: $("region").value, exclude: split($("exclude").value),
     topics: chosen.topics.map(key => reasons[key] ?? {key, source: USER,
       reason: usual.includes(key) ? "типично для отрасли" : "указано пользователем"}),
     ...Object.fromEntries(Object.keys(GROUPS).map(group => [group, rows(group).map(read)]))}, "PUT"));
+  changed = !ok;
   if (ok) location.href = "feed.html?company=" + body.id;
   else $("problem").textContent = body.detail;
 };
@@ -245,6 +259,7 @@ $("form").onsubmit = async event => {
 $("remove").onclick = async () => {
   if (!confirm($("remove").textContent + "?")) return;
   const {ok, body} = await api("/api/company/" + profile.id, {method: "DELETE"});
+  changed &&= !ok;
   if (ok) location.href = $("remove").textContent.startsWith("Удалить") ? "/" : $("back").href;
   else $("problem").textContent = body.detail;
 };

@@ -52,3 +52,9 @@ def test_quadratic_kappa_punishes_far_disagreement_more():
 def test_kappa_needs_paired_labels():
     with pytest.raises(ValueError):
         cohen_kappa([1], [1, 2])
+
+
+def test_file_saved_in_excel_keeps_its_grades(tmp_path):
+    path = tmp_path / "lenta.csv"
+    path.write_text("news_id,grade,note\na,2,\n", encoding="utf-8-sig")       # Excel ставит в начало файла BOM
+    assert read_labels(path) == {"a": 2}

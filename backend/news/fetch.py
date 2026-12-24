@@ -1,5 +1,6 @@
-"""Скачивание RSS-лент из списка `backend/news/sources.py`. Id новости – хэш ссылки, поэтому запись, пришедшая в двух
-сборах или в двух базах, не дублируется.
+"""Скачивание RSS-лент из списка `backend/news/sources.py`. Берутся все записи ленты: некоторые издания отдают их за
+сутки и больше, и после перерыва в сборе новости не теряются. Id новости – хэш ссылки, поэтому запись, пришедшая в
+двух сборах или в двух базах, не дублируется.
 
     uv run python -m backend.news.fetch                 # проверить, какие ленты отвечают
 """
@@ -16,7 +17,6 @@ from backend.news.sources import SOURCES
 
 TIMEOUT_SECONDS = 8
 RETRIES = 1
-MAX_ITEMS = 30
 USER_AGENT = "NewsRanking/0.1 (+research prototype)"
 
 
@@ -48,7 +48,7 @@ def parse_feed(source, content, fetched_at):
     if feed.bozo and not feed.entries:
         raise RuntimeError("not a valid RSS feed")
     items = []
-    for entry in feed.entries[: source.get("max_items", MAX_ITEMS)]:
+    for entry in feed.entries:
         url = entry.get("link")
         title = entry.get("title", "")
         body = entry["content"][0].get("value", "") if entry.get("content") else ""

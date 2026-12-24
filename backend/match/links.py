@@ -10,6 +10,10 @@
 дает бонус, география и общая тема без других связей дают 0, каждое сомнение уменьшает балл вдвое, итог умножается на
 свежесть. Отличие от M3 только в том, кто находит связи.
 
+Уточненная проверка (`refined`, так работает сервис) исправляет две потери верных связей: цитата может отличаться от
+текста формой слов («цены на нефть» при «цен на нефть»), и бонус заголовка дается, если тот же факт есть в заголовке, а
+модель процитировала статью. В эксперименте это отдельный вариант, основная строка M4 считается без нее.
+
 Модель дорогая, поэтому M4 – второй этап. Кандидаты – объединение первых `depth` новостей M3 и BM25, модель
 оценивает только их. Новость, которую не нашел ни один из этих методов, M4 тоже не покажет.
 """
@@ -23,17 +27,16 @@ from backend import factors, vocabulary
 from backend.company.schema import CompanyProfile
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, parse_json
 from backend.match.bm25 import by_bm25
-from backend.match.quotes import contains, normalize, words_of
+from backend.match.quotes import contains, in_form, normalize, words_of
 from backend.match.score import CONTEXT_TOPICS, Weights, freshness, matcher_for, rank
 from backend.match.tags import published
-from backend.match.text import lemmas
 
 PROMPT_VERSION = "links_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
 MAX_NEWS_CHARS = 2500
 MIN_QUOTE_CHARS = 3
-# сколько первых новостей M3 и BM25 читает модель. Сервис берет меньше, иначе первую ленту пришлось бы ждать минут шесть
-DEPTH, SERVICE_DEPTH = 30, 10
+# сколько первых новостей M3 и BM25 читает модель. Сервис берет меньше: это треть времени, а nDCG@10 на dev почти тот же
+DEPTH, SERVICE_DEPTH = 30, 20
 
 # раздел профиля -> вид признака из M3, чтобы веса и абляция были общими
 GROUPS = {"products": ("p", "продукт"), "inputs": ("r", "сырье и затраты"), "markets": ("m", "рынок"),
@@ -46,6 +49,7 @@ class FactRef:
     kind: str
     text: str
     context: bool = False       # связь с ним одним новость не отбирает
+    key: str = ""               # тот же факт среди признаков M3, см. `_title_keys`
 
 
 @dataclass
@@ -69,21 +73,21 @@ class Judgement:
 
 def profile_facts(company: CompanyProfile) -> list[FactRef]:
     """Факты профиля с короткими номерами, которые модель возвращает обратно."""
-    facts = [FactRef("n1", "name", f"компания: {', '.join([company.name, *company.aliases])}")]
+    facts = [FactRef("n1", "name", f"компания: {', '.join([company.name, *company.aliases])}", key="name")]
     industry = company.industry
     if industry:
-        facts.append(FactRef("o1", "industry", f"отрасль: {factors.industry_label(industry)}"))
+        facts.append(FactRef("o1", "industry", f"отрасль: {factors.industry_label(industry)}", key="industry"))
     for group, (prefix, label) in GROUPS.items():
         for number, fact in enumerate(getattr(company, group), 1):
-            facts.append(FactRef(f"{prefix}{number}", "term", f"{label}: {fact.value}"))
+            facts.append(FactRef(f"{prefix}{number}", "term", f"{label}: {fact.value}", key=f"term:{fact.value}"))
     topics = vocabulary.load()["topics"]
     for number, topic in enumerate(company.topics, 1):
         facts.append(FactRef(f"t{number}", "topic", f"тема: {topics[topic.key]['name']} – {topic.reason}",
-                             context=topic.key in CONTEXT_TOPICS))
-    countries = [country.title() for country in company.countries]
-    places = [place for place in (company.region, *company.operating_regions, *countries) if place]
-    for number, place in enumerate(dict.fromkeys(places), 1):
-        facts.append(FactRef(f"g{number}", "geo", f"география: {place}", context=True))
+                             context=topic.key in CONTEXT_TOPICS, key=topic.key))
+    places = {place: factors.region(place) for place in (company.region, *company.operating_regions) if place}
+    places |= {country.title(): factors.country(country) for country in company.countries}
+    for number, (place, key) in enumerate(places.items(), 1):
+        facts.append(FactRef(f"g{number}", "geo", f"география: {place}", context=True, key=key))
     return facts
 
 
@@ -102,9 +106,10 @@ def messages(company: CompanyProfile, item) -> list[dict]:
     return [{"role": "system", "content": PROMPT.read_text(encoding="utf-8")}, {"role": "user", "content": user}]
 
 
-def _same_lemmas(text: str, quote: str) -> bool:
-    words = " ".join(lemmas(quote))
-    return bool(words) and f" {words} " in f" {' '.join(lemmas(text))} "
+def _title_keys(company: CompanyProfile, item) -> set[str]:
+    """Факты профиля, которые словарь M3 находит в заголовке новости."""
+    return {one.kind if one.kind == "industry" else one.key for one in matcher_for(company).evidence(item)
+            if one.in_title}
 
 
 def _names_in(company: CompanyProfile, text: str, quote: str) -> bool:
@@ -116,11 +121,12 @@ def _names_in(company: CompanyProfile, text: str, quote: str) -> bool:
 
 
 def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
-          company: CompanyProfile | None = None) -> tuple[list[Link], Counter]:
+          company: CompanyProfile | None = None, refined: bool = False) -> tuple[list[Link], Counter]:
     """Связи из ответа модели, прошедшие проверку, и счетчик отброшенных по причинам."""
     known = {fact.id: fact for fact in facts}
     title, text = news_text(item)
     title_norm, text_norm = normalize(title), normalize(text)
+    in_title = _title_keys(company, item) if refined and company is not None else set()
     kept, rejected = [], Counter()
     links = answer.get("links") if isinstance(answer.get("links"), list) else []
     for raw in links:
@@ -129,18 +135,20 @@ def check(answer: dict, facts: list[FactRef], item, check_quotes: bool = True,
             continue
         fact = known.get(str(raw.get("fact", "")).strip())
         quote = normalize(str(raw.get("quote", "")).strip(" .,;:\"«»"))
+        if refined and fact is not None and fact.kind != "name" and not contains(text_norm, quote):
+            quote = normalize(in_form(text, quote)) or quote      # дальше проверяется фрагмент самой новости
         if fact is None:
             rejected["unknown_fact"] += 1
         elif check_quotes and len(quote) < MIN_QUOTE_CHARS:
             rejected["quote_short"] += 1
         elif check_quotes and not contains(text_norm, quote):
             # те же слова в другой форме («нефть» при «нефти» в тексте) считаются отдельно: это не выдумка модели
-            rejected["quote_word_form" if _same_lemmas(text, quote) else "quote_not_found"] += 1
+            rejected["quote_word_form" if in_form(text, quote) else "quote_not_found"] += 1
         elif check_quotes and fact.kind == "name" and company is not None and not _names_in(company, text, quote):
             rejected["name_not_in_quote"] += 1
         else:
-            kept.append(Link(fact.id, fact.kind, quote, str(raw.get("why", "")), contains(title_norm, quote),
-                             fact.context))
+            kept.append(Link(fact.id, fact.kind, quote, str(raw.get("why", "")),
+                             contains(title_norm, quote) or fact.key in in_title, fact.context))
     return kept, rejected
 
 
@@ -157,13 +165,16 @@ def link_score(links: list, weights: Weights = Weights()) -> float:
 
 
 class LinkRanker:
-    """M4 для одной модели. `check_quotes=False` – абляция: связи принимаются без проверки цитат."""
+    """M4 для одной модели. `check_quotes=False` – абляция: связи принимаются без проверки цитат. `refined` –
+    уточненная проверка, см. начало файла."""
 
-    def __init__(self, client, weights: Weights = Weights(), check_quotes: bool = True, depth: int = DEPTH):
+    def __init__(self, client, weights: Weights = Weights(), check_quotes: bool = True, depth: int = DEPTH,
+                 refined: bool = False):
         self.client = client
         self.weights = weights
         self.check_quotes = check_quotes
         self.depth = depth
+        self.refined = refined
         self.stats = Counter()
         self.source: dict[str, str] = {}  # откуда кандидат: M3, BM25 или оба
         self.errors_in_row = 0
@@ -182,7 +193,7 @@ class LinkRanker:
 
     def judge(self, company: CompanyProfile, item, now: datetime) -> Judgement:
         answer = self.ask(company, item)
-        links, rejected = check(answer, profile_facts(company), item, self.check_quotes, company)
+        links, rejected = check(answer, profile_facts(company), item, self.check_quotes, company, self.refined)
         self.stats["news"] += 1
         self.stats["proposed"] += len(links) + sum(rejected.values())
         self.stats["kept"] += len(links)

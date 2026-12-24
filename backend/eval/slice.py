@@ -115,11 +115,14 @@ def changed(items: list[dict], manifest: dict) -> list[str]:
 
 
 def load_set(path: Path, db: Path | None = None) -> tuple[list[dict], datetime, datetime]:
-    """Новости части по ее манифесту, начало и конец периода. Расхождения локальной базы с манифестом печатаются."""
+    """Новости части по ее манифесту, начало и конец периода. Если в базе есть не все новости среза, работа
+    останавливается: иначе пустая база молча заменила бы результаты в `results/` нулями."""
     manifest = read_manifest(path)
     items, missing = restore(connect(db), manifest)
     if missing:
-        print(f"нет в локальной базе: {len(missing)} новостей из {len(manifest['items'])}")
+        raise SystemExit(f"в базе нет {len(missing)} новостей из {len(manifest['items'])} среза {path.stem}, файлы не "
+                         "изменены. Нужна база, из которой сделан срез (NEWS_DB_PATH). Без нее таблицы пересчитывает "
+                         "команда: uv run python -m backend.eval.run report --set {path.stem} --from-runs")
     drift = changed(items, manifest)
     if drift:
         print(f"текст изменился после среза у {len(drift)} новостей из {len(items)}: ответы модели для них не из кэша")

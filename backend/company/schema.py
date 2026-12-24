@@ -72,7 +72,7 @@ class CompanyProfile(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(pattern=SLUG.pattern)
-    name: str = Field(min_length=1)
+    name: str = Field(max_length=200, pattern=r"\S")
     aliases: list[str] = []
     inn: str | None = Field(default=None, pattern=INN.pattern)
     ticker: str | None = None
@@ -89,6 +89,7 @@ class CompanyProfile(BaseModel):
     customers: list[Fact] = []
     suppliers: list[Fact] = []
     topics: list[Topic] = []
+    exclude: list[str] = []                           # новости с этими фразами сервис не показывает
     sources: list[Source] = Field(min_length=1)
 
     @field_validator("okved", "okved_extra")

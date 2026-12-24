@@ -41,6 +41,13 @@ class Record:
     url: str = EGRUL
 
 
+def right_inn(inn: str) -> bool:
+    """Верна ли контрольная цифра ИНН юридического лица. Код налогового органа не бывает нулевым."""
+    if not re.fullmatch(r"\d{10}", inn) or inn.startswith("0000"):
+        return False
+    return sum(int(a) * b for a, b in zip(inn, (2, 4, 10, 3, 5, 9, 4, 6, 8))) % 11 % 10 == int(inn[9])
+
+
 def tidy(title: str) -> str:
     """Название, как его пишут в новостях: ООО "КЗ "РОСТСЕЛЬМАШ" – «Ростсельмаш». Слова до четырех букв остаются
     заглавными: обычно это аббревиатуры."""
@@ -104,7 +111,7 @@ def search(query: str, http: httpx.Client | None = None) -> tuple[list[Record], 
         if query in found or any(order(one) == BEST for one in found.values()):
             break                                     # нашлась компания с этим ИНН или ПАО с этим названием
         try:
-            for one in source(http, text):
+            for one in filter(lambda one: right_inn(one.inn), source(http, text)):      # в реестре есть и нулевые ИНН
                 found.setdefault(one.inn, one)        # запись ГИР БО важнее: в ней есть ОКВЭД
         except RegistryError as error:
             problem = error

@@ -9,16 +9,16 @@ RSS = b"""<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><tit
 <description>&lt;p&gt;Board decision&lt;/p&gt;</description>
 <pubDate>Fri, 11 Sep 2026 13:30:00 +0300</pubDate></item>
 <item><title>No date</title><link>https://example.com/b</link></item>
-<item><title>Over limit</title><link>https://example.com/c</link></item>
+<item><title>Third</title><link>https://example.com/c</link></item>
 </channel></rss>"""
 
-SOURCE = {"id": "x", "name": "Example", "url": "https://example.com/rss", "country": "KZ", "max_items": 2}
+SOURCE = {"id": "x", "name": "Example", "url": "https://example.com/rss", "country": "KZ"}
 
 
 def test_parse_items():
     items, status = fetch_source(SOURCE, get=lambda url: RSS)
-    assert status == {"source": "x", "ok": True, "items": 2, "error": None}
-    a, b = items
+    assert status == {"source": "x", "ok": True, "items": 3, "error": None}
+    a, b, _ = items
     assert (a["title"], a["url"]) == ("Rate kept at 14%", "https://example.com/a")
     assert (a["country"], a["source"]) == ("KZ", "Example")
     assert a["published_at"] == "2026-09-11T10:30:00+00:00"
@@ -33,7 +33,7 @@ def test_failed_source_does_not_stop_others():
             raise RuntimeError("HTTP 404")
         return RSS
     items, statuses = fetch_all([SOURCE, {**SOURCE, "id": "bad", "url": "https://bad.example.com"}], get=get)
-    assert len(items) == 2
+    assert len(items) == 3
     assert statuses[1] == {"source": "bad", "ok": False, "items": 0, "error": "HTTP 404"}
 
 

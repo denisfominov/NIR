@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from backend.company.schema import CompanyProfile
-from backend.eval import m5, report, run, sensitivity, speed
+from backend.eval import judge, m5, report, run, sensitivity, speed
 from backend.eval.labels import add_to_label_file, read_rows, set_label
 from backend.eval.slice import load_set
 from backend.match import learned
@@ -126,7 +126,7 @@ def test_speed_is_measured_for_service_methods_and_model(setup, monkeypatch):
     monkeypatch.setattr(speed.dense, "make_embedder", lambda: None)
     text = speed.measure(requests=2, db=db)
     assert "| лента за 3 дня, новостей 2 |" in text and "| M3 профиль |" in text
-    assert "| M4, связи одной новости |" in text and "глубина 10 – 2 запросов" in text
+    assert "| M4, связи одной новости |" in text and "глубина 20 – 2 запросов" in text
 
 
 def test_pool_takes_first_news_of_methods_and_of_ablation(setup, monkeypatch):
@@ -271,8 +271,48 @@ def test_agreement_of_judge_and_human(setup):
     assert "Пар: 3, компаний: 1." in text and "совпали у 67% пар" in text and "| 0 | 0 | 0 | 1 | 0 |" in text
     assert text.count("- fert, судья") == 1 and "- fert, судья 0, человек 2: " in text
     assert "| M3 профиль | 2 | 2.00 | 2.00 |" in text and "| M1 BM25 | 1 | 2.00 | 0.00 |" in text
-    with pytest.raises(SystemExit):                                      # человек еще не размечал
-        run.main(["agreement", "--set", "test"])
+    add_to_label_file(path, ["n4"])
+    for name in ("dev", "test"):                     # человек оценил не все пары или еще не начинал
+        with pytest.raises(SystemExit):
+            run.main(["agreement", "--set", name])
+    assert (report.RESULTS / "dev-agreement.md").read_text(encoding="utf-8") == text
+
+
+def test_other_database_does_not_overwrite_results(setup, tmp_path):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    run.pool_set("dev", db=db)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and path != db}
+    for command in (run.save_runs, run.pool_set, run.judge_labels, sensitivity.analyse):
+        with pytest.raises(SystemExit, match="в базе нет"):
+            command("dev", db=tmp_path / "empty.db")
+    assert all(path.read_bytes() == text for path, text in before.items())
+    assert not (report.RESULTS / "dev-runs.json").exists() and not (report.RESULTS / "dev-sensitivity.md").exists()
+
+
+def test_second_judge_is_compared_with_the_first(setup, monkeypatch):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    run.pool_set("dev", db=db)
+    run.save_runs("dev", db)
+    monkeypatch.setattr(judge, "load_profiles", lambda: {"fert": COMPANY})
+
+    class Judge:
+        def __init__(self, grades):
+            self.grades = grades
+
+        def chat(self, messages):
+            news = messages[1]["content"].split("Новость:", 1)[1]
+            return json.dumps({"why": "", "grade": next(g for word, g in self.grades.items() if word in news)})
+
+    run.judge_labels("dev", db, Judge({"завод": 3, "удобрения": 2, "погоды": 0}))
+    assert "Вторая модель" not in report.write("dev").read_text(encoding="utf-8")
+    assert "check" not in run.judge_labels("dev", db, Judge({"завод": 2, "удобрения": 1, "погоды": 0}), second=True)
+    # оценки второй модели лежат отдельно, и основная таблица от них не меняется
+    assert not (root / "labels" / "second" / "dev-check").exists()
+    text = report.write("dev").read_text(encoding="utf-8")
+    assert "Пар с оценками обеих моделей: 3" in text and "у первой модели 2, у второй 1, общих 1" in text
+    assert "оценки совпали у 33%" in text
 
 
 def test_service_model_learns_from_saved_dev_rows(tmp_path, monkeypatch):

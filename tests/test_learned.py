@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from backend.eval import m5
 from backend.match import learned
 from tests.test_run import COMPANY, at, raw
 
@@ -53,3 +54,22 @@ def test_ranker_orders_by_predicted_probability():
             return np.column_stack([1 - p, p])
 
     assert learned.LearnedRanker(ByName())(COMPANY, items, at(17)) == ["b", "a"]
+
+
+@pytest.mark.parametrize("fit, value", [(m5.fit_pairs, 0.1), (m5.fit_grades, 50)])
+def test_variants_learn_the_order_of_grades(fit, value):
+    """Оценка 0–3 растет с первым признаком, поэтому на новых компаниях обе модели ставят важные новости выше."""
+    X, _, groups = synthetic()
+    grades = np.digitize(X[:, 0], [0, 1, 1.7])
+    new, _, _ = synthetic(seed=1)
+    truth = np.digitize(new[:, 0], [0, 1, 1.7])
+    model = fit(X, grades, groups, value)
+    assert m5.mean_ndcg(learned.scores(model, new), truth, groups) > 0.9
+    assert m5.mean_ndcg(-learned.scores(model, new), truth, groups) < 0.2
+
+
+def test_pairs_are_compared_only_inside_one_company():
+    """У второй компании все оценки равны, ее пар нет, хотя с первой она отличается."""
+    X, _, _ = synthetic()
+    with pytest.raises(ValueError):
+        m5.fit_pairs(X[:4], np.array([1, 1, 0, 0]), ["a", "a", "b", "b"], 1.0)

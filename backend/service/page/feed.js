@@ -5,9 +5,9 @@ import {KINDS, digestActions} from "./digest.js";
 const ABOUT = {
   profile: `Сервис ищет в новостях название компании, ее продукцию, сырье, рынки, темы и отрасль из профиля и складывает
     баллы за найденное, свежие новости получают больше. Языковая модель не участвует.`,
-  links: `До 20 новостей, отобранных по профилю и по словам, читает языковая модель на этом компьютере. Она указывает, с
+  links: `До 40 новостей, отобранных по профилю и по словам, читает языковая модель на этом компьютере. Она указывает, с
     каким фактом профиля связана новость, и приводит цитату. Сервис проверяет, что цитата есть в тексте, и сам считает
-    баллы. Первый расчет занимает несколько минут.`,
+    баллы. Первый расчет занимает несколько минут, до его конца показана лента «По профилю».`,
   learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на ваших отметках
     «полезно», «средне», «неважно».`,
   search: `Показаны новости, где есть все слова запроса в любой форме. Выше те, что лучше подходят к запросу и связаны с
@@ -36,8 +36,9 @@ let last = 0;                             // номер запроса: отве
 // состояние ленты в адресе: ссылку можно сохранить или переслать. На странице время местное, в адресе – UTC
 const params = new URLSearchParams(location.search);
 const moment = () => $("at").value ? new Date($("at").value).toISOString().slice(0, 16) : "";
+const setMoment = at => { $("at").value = new Date(at - at.getTimezoneOffset() * 60000).toISOString().slice(0, 16); };
 const at = new Date((params.get("at") || "").slice(0, 16) + "Z");
-if (!isNaN(at)) $("at").value = new Date(at - at.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+if (!isNaN(at)) setMoment(at);
 $("q").value = params.get("q") || "";
 
 function press(id, value) {
@@ -75,6 +76,7 @@ $("about").onclick = event => { if (event.target.id === "train") train(); };
 
 async function showProfile() {
   const company = $("company").value;
+  document.title = $("company").selectedOptions[0].text + " – новости";
   const {ok, body: p} = await api(`/api/company/${company}`);
   if (company !== $("company").value) return;
   if (!ok) { $("profile").textContent = p.detail; return; }
@@ -95,6 +97,7 @@ async function showProfile() {
     факт, чтобы оставить только их.</p>
     ${Object.entries(groups).filter(([, list]) => list.length).map(([title, list]) =>
       `<h3>${title}</h3>${list.map(fact).join("")}`).join("")}
+    ${p.profile.exclude.length ? `<h3>Не показывать</h3><p>${esc(p.profile.exclude.join(", "))}</p>` : ""}
     <p class="note" id="taught"></p>`;
   markProfile();
 }
@@ -152,29 +155,53 @@ async function load() {
   $("method").classList.toggle("idle", Boolean(searched));  // порядок в поиске от режима не зависит
   $("panel").hidden = true;
   $("feed").innerHTML = "";
-  $("summary").textContent = "Загружаю новости…";
+  $("summary").textContent = "";
+  const say = html => { $("progress").innerHTML = html; };
+  say("Загружаю новости…");
   const get = () => api(`/api/feed/${company}?${query}`);
-  let answer = await get(), lost = 0;
+  let answer = await get(), lost = 0, tried = false;
   // долгий расчет идет на сервере в фоне. Если сервер перезапускают, страница минуту ждет его и продолжает
   while ((answer.status === 202 || lost && !answer.status && lost < 30) && request === last) {
     lost = answer.status ? 1 : lost + 1;
     const {done, total, ahead} = answer.body;
-    if (!answer.status) $("summary").textContent = "Сервер не отвечает, жду его…";
-    else if (ahead) $("summary").textContent = `Расчет в очереди, перед ним: ${ahead}.`;
-    else $("summary").innerHTML = (state.method === "links" ? "Модель читает новости" : "Готовлю новости к сравнению")
-      + (total ? `: ${done} из ${total} <progress max="${total}" value="${done}"></progress>` : "…")
-      + " При повторном открытии лента появится сразу.";
+    const until = items.length ? " Пока ниже лента «По профилю»." : "";
+    if (!answer.status) say("Сервер не отвечает, жду его…");
+    else if (ahead) say(`Расчет в очереди, перед ним: ${ahead}.` + until);
+    else say((state.method === "links" ? "Модель читает новости" : "Готовлю новости к сравнению")
+      + (total ? `: ${done} из ${total} <progress max="${total}" value="${done}"></progress>` : "…") + until);
+    if (answer.status && !items.length && !tried) {    // пока идет долгий расчет, можно читать готовую ленту
+      tried = true;
+      const quick = await api(`/api/feed/${company}?${new URLSearchParams({...Object.fromEntries(query), method: "profile"})}`);
+      if (request !== last) return;
+      if (quick.ok && quick.body.news.length) show(quick.body, company);
+      continue;
+    }
     await pause(2000);
     answer = await get();
   }
   if (request !== last) return;
-  if (!answer.ok) { $("summary").textContent = answer.body.detail; return; }
-  ({at: feedAt, weights} = answer.body);
-  const before = searched || moment() ? 0 : lastVisit(company, Date.parse(feedAt));
-  items = answer.body.news.map((n, i) => ({...n, rank: i + 1, fresh: before > 0 && Date.parse(n.saved_at) > before}));
-  items.found = answer.body.found;
-  render();
+  if (!answer.ok) return say(esc(answer.body.detail));
+  say("");
+  if (tried && scrollY > 300) {                        // пользователь читает: порядок под ним сам не меняется
+    say('Расчет готов. <button class="link">Показать новый порядок</button>');
+    await new Promise(click => { $("progress").querySelector("button").onclick = click; });
+    if (request !== last) return;
+    say("");
+    answer = await get();                              // за это время могли появиться отметки
+    if (request !== last) return;
+    if (answer.status !== 200) return load();
+    scrollTo(0, 0);
+  }
+  show(answer.body, company);
   status();
+}
+
+function show(body, company) {
+  ({at: feedAt, weights} = body);
+  const before = searched || moment() ? 0 : lastVisit(company, Date.parse(feedAt));
+  items = body.news.map((n, i) => ({...n, rank: i + 1, fresh: before > 0 && Date.parse(n.saved_at) > before}));
+  items.found = body.found;
+  render();
 }
 
 // новости, связанные с компанией только общей темой, после двух первых сворачиваются: иначе все первое место занимает,
@@ -332,15 +359,22 @@ async function train() {
 
 // когда последний раз собирались новости: если сборщик стоит, лента «на сейчас» пустеет, и это видно сразу
 async function status() {
-  const {ok, body} = await api("/api/health");
+  const {ok, body} = await api("/api/health"), collected = Date.parse(body.last_collected);
   health = ok ? body : {};
-  const old = !moment() && (!body.last_collected || Date.now() - Date.parse(body.last_collected) > 3.6e6);
+  const old = ok && !moment() && !(Date.now() - collected < 3.6e6);
   $("status").classList.toggle("warn", !ok || old);
-  $("status").textContent = !ok ? body.detail : (body.last_collected
-    ? `Новости собраны ${time(body.last_collected)}, за сутки ${body.news_last_day}. ` : "Новости еще не собирались. ")
-    + (old ? "Сборщик давно не запускался, лента на текущий момент неполная. " : "")
+  $("status").innerHTML = !ok ? esc(body.detail) : (!collected ? "Новости еще не собирались. "
+    : moment() ? "" : `Новости собраны ${time(body.last_collected)}, за сутки ${body.news_last_day}. `)
+    + (old && collected ? `С тех пор сборщик не запускался, лента на текущий момент неполная.
+      <button class="link" id="then">Показать на момент сбора</button> ` : "")
+    + (!moment() && collected > Date.parse(feedAt) ? '<button class="link" id="again">Обновить ленту</button> ' : "")
     + (body.model ? "" : "Языковая модель недоступна: не работают режим «С чтением новостей» и оценка влияния.");
 }
+$("status").onclick = event => {
+  if (!event.target.matches("button")) return;
+  if (event.target.id === "then") setMoment(new Date(health.last_collected));
+  load();
+};
 
 const {ok, body: companies} = await api("/api/companies");
 if (ok) {

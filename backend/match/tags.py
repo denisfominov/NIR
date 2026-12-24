@@ -38,7 +38,7 @@ def vocabulary_matcher() -> PhraseMatcher:
     return PhraseMatcher(phrases)
 
 
-@lru_cache(maxsize=20_000)
+@lru_cache(maxsize=40_000)
 def text_factors(text: str) -> dict[str, list[str]]:
     """{фактор: [фрагменты текста, по которым он найден]}. От компании не зависит, поэтому считается один раз на
     новость. Словарь из кэша общий, изменять его нельзя."""

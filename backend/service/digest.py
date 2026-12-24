@@ -4,7 +4,7 @@
 оформляет документ. Тот же текст страница копирует в буфер обмена как HTML, чтобы вставить в письмо или в Word.
 """
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from io import BytesIO
 from typing import Annotated
 
@@ -18,7 +18,8 @@ from pydantic import AfterValidator, BaseModel, Field
 KINDS = {"risk": "Риск", "opportunity": "Возможность", "info": "К сведению"}
 
 # управляющие символы изредка приходят в заголовках лент, документ Word с ними не открывается
-Text = Annotated[str, AfterValidator(lambda text: re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text))]
+BROKEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+Text = Annotated[str, AfterValidator(lambda text: BROKEN.sub("", text))]
 
 
 class Impact(BaseModel):
@@ -31,7 +32,7 @@ class Entry(BaseModel):
     title: Text
     url: Text = Field(pattern=r"^(https?://.*)?$")   # пустая, если лента прислала ссылку не на http(s)
     source: Text
-    published_at: datetime
+    published_at: datetime = Field(ge=datetime(2000, 1, 1, tzinfo=timezone.utc))
     reasons: list[Text] = Field([], max_length=100)      # с чем в профиле связана новость
     impact: Impact | None = None
 

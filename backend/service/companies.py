@@ -1,6 +1,7 @@
 """API профилей: список компаний, поиск в реестре, черновик профиля, правка и удаление."""
 
-import time
+import re
+import uuid
 from collections import Counter
 from contextlib import closing
 from dataclasses import replace
@@ -60,7 +61,7 @@ def save_profile(company_id: str, raw: dict):
     """Сохраняет профиль из формы, для новой компании без ИНН вместо id приходит `new`. Слишком общие фразы для поиска
     убираются, форма о них предупреждает: рынок «Россия» привел бы в ленту треть всех новостей."""
     if company_id == "new":
-        company_id = f"own-{int(time.time())}"
+        company_id = f"own-{uuid.uuid4().hex[:10]}"
     try:
         company = store.check({**raw, "id": company_id})
     except ValidationError as error:
@@ -93,8 +94,13 @@ def remove_profile(company_id: str):
 @router.get("/api/registry")
 def find_in_registry(q: str = Query(min_length=3, max_length=100)):
     """Компании реестров ФНС по названию или ИНН. `complete` – ответили ли все реестры."""
+    asked = q.strip()
+    if len(asked) < 3:
+        raise HTTPException(422, "Введите хотя бы три буквы названия или ИНН.")
+    if re.fullmatch(r"\d{10}", asked) and not registry.right_inn(asked):
+        raise HTTPException(422, "Такого ИНН не бывает: не сходится контрольная цифра. Проверьте номер.")
     try:
-        found, complete = registry.search(q.strip())
+        found, complete = registry.search(asked)
     except registry.RegistryError as error:
         raise HTTPException(503, str(error)) from error
     return {"complete": complete, "found": [

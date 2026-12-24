@@ -17,6 +17,8 @@ from backend.company.schema import CompanyProfile
 from backend.config import get_settings
 from backend.eval import report
 from backend.match.score import Evidence
+from backend.news import collect
+from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
 from backend.service import feed, jobs, training
 
@@ -165,6 +167,9 @@ def test_impact_needs_quote_from_news(client, monkeypatch):
     good = '{"kind": "opportunity", "effect": "Больше выпуск.", "quote": "открыла завод", "action": "Оценить объем."}'
     monkeypatch.setattr(main, "make_client", lambda: Answer(good))
     assert client.get("/api/impact/fert/a").json()["kind"] == "opportunity"
+    other_form = good.replace("открыла завод", "открыли заводы")
+    monkeypatch.setattr(main, "make_client", lambda: Answer(other_form))
+    assert client.get("/api/impact/fert/a").json()["quote"] == "открыла завод"      # показывается текст новости
     made_up = good.replace("открыла завод", "закрыла завод")
     monkeypatch.setattr(main, "make_client", lambda: Answer(made_up))
     assert "цитатой" in client.get("/api/impact/fert/a").json()["error"]
@@ -329,6 +334,31 @@ def test_learned_feed(client, tmp_path):
     assert news[0]["id"] == "a" and news[0]["level"] == "company"
 
 
+def test_unwanted_words_hide_news_except_in_search(client, monkeypatch):
+    company = COMPANY.model_copy(update={"exclude": ["открыть завод"]})
+    monkeypatch.setattr(store, "load_profiles", lambda folder=None: {} if folder else {"fert": company})
+    assert ids(client) == ["b"] and ids(client, q="завод") == ["a"]
+
+
+def test_news_saved_since_last_visit_are_counted(client):
+    ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    found = client.get("/api/feed/fert/new", params={"since": ago}).json()
+    assert found == {"new": 2, "title": "Тестагро открыла завод"}
+    ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+    assert client.get("/api/feed/fert/new", params={"since": ahead}).json() == {"new": 0, "title": ""}
+    assert client.get("/api/feed/no/new", params={"since": ago}).status_code == 404
+
+
+def test_sources_show_fresh_news_and_last_error(client):
+    conn = connect()
+    with conn:
+        collect.log_run(conn, "2026-12-23T10:00:00+00:00", sources_ok=23, errors={"izvestia": "HTTP 429"})
+        collect.log_run(conn, "2026-12-23T10:10:00+00:00", errors={"run": "failed"})    # без сети: не о лентах
+    rows = {row["name"]: row for row in client.get("/api/sources").json()}
+    assert len(rows) == len(SOURCES) and rows["ТАСС"]["day"] == 3 and rows["ТАСС"]["error"] == ""
+    assert rows["Известия"] == {"name": "Известия", "last": "", "day": 0, "error": "HTTP 429"}
+
+
 def test_health_counts_only_runs_that_reached_a_source(client):
     with connect() as conn:
         conn.executemany("INSERT INTO collect_runs (started_at, finished_at, fetched, new_items, sources_ok, "
@@ -406,3 +436,18 @@ def test_jobs_wait_for_each_other(monkeypatch):
     assert jobs.ahead(first) == 0 and jobs.ahead(second) == 1 and second.finished is None
     release.set()
     assert second.ready.wait(5) and order == ["slow", "fast"] and jobs.ahead(second) == 0
+
+
+def test_extreme_dates_and_characters_are_not_server_errors(client):
+    for at in ("0001-01-01T00:00", "9999-12-31T23:59"):
+        assert client.get("/api/feed/fert", params={"at": at}).status_code == 422
+    entry = {"title": "Завод\ufffe", "url": "", "source": "Т", "published_at": "2026-12-16T09:00:00Z"}
+    digest = {"company": "Т", "period": "Сутки", "entries": [entry]}
+    assert client.post("/api/digest.docx", json=digest).status_code == 200
+    digest["entries"] = [{**entry, "published_at": "0001-01-01T00:00:00Z"}]
+    assert client.post("/api/digest.docx", json=digest).status_code == 422
+
+
+def test_country_names_keep_small_words():
+    names = ["БОСНИЯ И ГЕРЦЕГОВИНА", "КОТ Д'ИВУАР", "ЮЖНАЯ КОРЕЯ", "США"]
+    assert [feed.country(name) for name in names] == ["Босния и Герцеговина", "Кот д'Ивуар", "Южная Корея", "США"]

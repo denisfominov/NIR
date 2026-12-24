@@ -46,6 +46,15 @@ def test_fetches_only_needed_pages_once(tmp_path):
     statuses = dict(conn.execute("SELECT item_id, status FROM bodies").fetchall())
     assert statuses == {"a": 200, "b": 403}
     assert fulltext.pending(conn) == []
+    # без сети страница скачивается еще раз через час, а закрытая (403) – нет
+    with conn:
+        conn.execute("UPDATE bodies SET status = 0, text = '' WHERE item_id = 'a'")
+    assert fulltext.pending(conn) == []
+    with conn:
+        conn.execute("UPDATE bodies SET fetched_at = '2026-12-18T12:00:00+00:00'")
+    assert [item["id"] for item in fulltext.pending(conn)] == ["a"]
+    assert fulltext.fetch_bodies(conn, fake_http({}), pause=0) == {"with_text": 0, "without_text": 1}
+    assert fulltext.pending(conn) == []
 
 
 def test_page_written_by_another_process_is_not_an_error(tmp_path, monkeypatch):

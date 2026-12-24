@@ -18,6 +18,8 @@ class Settings(BaseSettings):
     llm_model: str = "qwen2.5:14b-instruct"
     # модель-судья для разметки, другого семейства, чем в M4, см. backend/eval/judge.py
     judge_model: str = "gemma2:9b"
+    # вторая модель размечает те же пары, чтобы проверить, зависит ли порядок методов от судьи
+    second_judge_model: str = "qwen2.5:14b-instruct"
     llm_api_key: str = ""
     llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
     # модель эмбеддингов для M2 на том же сервере, пустая строка – M2 выключен, см. backend/match/dense.py

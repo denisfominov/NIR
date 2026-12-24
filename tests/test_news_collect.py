@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from backend.news import collect, fulltext
+from backend.news.sources import SOURCES
 from backend.news.store import connect
 from tests.test_news_store import feed, raw
 
@@ -31,6 +32,23 @@ def test_failed_collection_is_logged_and_loop_goes_on(tmp_path):
     collect.collect_forever(conn, minutes=0, collect=once, log=lines.append, runs=2)
     assert "сбор не удался" in lines[0] and "нет сети" in lines[0] and "'new_items': 1" in lines[1]
     assert runs(conn) == [(0, 0, '{"run": "failed"}'), (1, 1, "{}")]
+
+
+def test_feed_that_refused_rests_for_half_an_hour(tmp_path):
+    conn, asked = connect(tmp_path / "news.db"), []
+
+    def fetch(sources):
+        asked.append(len(sources))
+        failed = [{"source": s["id"], "ok": False, "items": 0, "error": "HTTP 429"} for s in sources
+                  if s["id"] == "izvestia"]
+        return [], failed
+
+    now = datetime.now(timezone.utc)
+    for minutes in (0, 10, 20, 40):                  # пропуск не считается новым отказом и не продлевает отдых
+        collect.collect_feeds(conn, fetch, now + timedelta(minutes=minutes))
+    assert asked == [len(SOURCES), len(SOURCES) - 1, len(SOURCES) - 1, len(SOURCES)]
+    assert [errors for *_, errors in runs(conn)][:2] == ['{"izvestia": "HTTP 429"}',
+                                                         '{"izvestia": "пропуск после HTTP 429"}']
 
 
 def test_collection_adds_pages_and_skips_translation_without_model(tmp_path, monkeypatch):

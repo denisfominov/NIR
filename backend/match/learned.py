@@ -145,6 +145,11 @@ def coefficients(model) -> dict[str, float]:
     return dict(zip(FEATURES, (float(w) for w in weights)))
 
 
+def scores(model, X: np.ndarray) -> np.ndarray:
+    """Число, по убыванию которого стоят новости: вероятность важности, а у регрессии – предсказанная оценка."""
+    return model.predict_proba(X)[:, 1] if hasattr(model, "predict_proba") else model.predict(X)
+
+
 class LearnedRanker:
     """M5 с тем же входом и выходом, что у остальных методов."""
 
@@ -156,9 +161,9 @@ class LearnedRanker:
         items = [item for item in items if item["published_at"] <= now.isoformat()]
         if not items:
             return []
-        scores = self.model.predict_proba(features(company, items, now, self.embedder))[:, 1]
+        found = scores(self.model, features(company, items, now, self.embedder))
         order = sorted(range(len(items)), key=lambda i: items[i]["published_at"], reverse=True)
-        order = sorted(order, key=lambda i: -scores[i])
+        order = sorted(order, key=lambda i: -found[i])
         return [items[i]["id"] for i in order[:k]]
 
 

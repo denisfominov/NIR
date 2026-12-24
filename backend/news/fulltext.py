@@ -18,7 +18,10 @@
 
 import argparse
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
+from urllib.parse import urlsplit
 
 import httpx
 import trafilatura
@@ -34,14 +37,17 @@ USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per ar
 
 
 def pending(conn, since: str = "") -> list[dict]:
-    """Новости, у которых нет текста из ленты и страница еще не скачивалась."""
+    """Новости, у которых нет текста из ленты и страница еще не скачивалась. Если не было сети или сайт был перегружен,
+    страница скачивается еще раз, но не раньше чем через час."""
     skip = sorted(ENGLISH | NO_PAGE)
+    hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     rows = conn.execute(
         f"SELECT i.id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
-        f"WHERE b.item_id IS NULL AND i.body = '' AND i.url != '' "
+        f"WHERE (b.item_id IS NULL OR (b.status IN (0, 429) OR b.status >= 500) AND b.fetched_at < ?) "
+        f"AND i.body = '' AND i.url != '' "
         f"AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
         f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
-        (*skip, since)).fetchall()
+        (hour_ago, *skip, since)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -64,34 +70,38 @@ def _same_heading(line: str, title: str) -> bool:
     return bool(line and title) and (line in title or (title in line and len(line) < len(title) + 40))
 
 
-def download(http: httpx.Client, item) -> tuple[int, str]:
-    """Код ответа и текст статьи. При ошибке сети – код 0."""
+def download(http: httpx.Client, url: str) -> tuple[int, str]:
+    """Код ответа и страница. При ошибке сети – код 0."""
     try:
-        response = http.get(item["url"])
+        response = http.get(url)
+        return response.status_code, response.text if response.status_code == 200 else ""
     except httpx.HTTPError:
         return 0, ""
-    if response.status_code != 200:
-        return response.status_code, ""
-    return 200, extract(response.text, item["title"])
 
 
 def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE_SECONDS, log=print) -> dict:
-    """Скачивает страницы новых новостей. Неудачная попытка тоже записывается, чтобы не повторять ее."""
-    found = failed = 0
-    for n, item in enumerate(pending(conn, since), 1):
-        status, text = download(http, item)
-        with conn:
-            # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается пустым
-            conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
-                         "status = excluded.status, text = excluded.text, fetched_at = excluded.fetched_at "
-                         "WHERE bodies.text = '' AND excluded.text != ''",
-                         (item["id"], status, text, utc_now()))
-        found += bool(text)
-        failed += not text
-        if n % 200 == 0:
-            log(f"страниц {n}, с текстом {found}")
-        time.sleep(pause)
-    return {"with_text": found, "without_text": failed}
+    """Скачивает страницы новых новостей, разные сайты одновременно, с каждого по одной. Неудачная попытка тоже
+    записывается, см. `pending`."""
+    by_site = {}
+    for item in pending(conn, since):
+        by_site.setdefault(urlsplit(item["url"]).netloc, []).append(item)
+    done = found = 0
+    with ThreadPoolExecutor(max(len(by_site), 1)) as pool:
+        for batch in zip_longest(*by_site.values()):
+            batch = [item for item in batch if item]
+            pages = list(pool.map(lambda item: download(http, item["url"]), batch))
+            for item, (status, html) in zip(batch, pages):
+                text = extract(html, item["title"]) if html else ""      # общий кэш trafilatura: только в одном потоке
+                with conn:
+                    # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается
+                    conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
+                                 "status = excluded.status, text = excluded.text, fetched_at = excluded.fetched_at "
+                                 "WHERE bodies.text = ''", (item["id"], status, text, utc_now()))
+                done, found = done + 1, found + bool(text)
+                if done % 200 == 0:
+                    log(f"страниц {done}, с текстом {found}")
+            time.sleep(pause)
+    return {"with_text": found, "without_text": done - found}
 
 
 def apply(conn, items: list[dict]) -> list[dict]:

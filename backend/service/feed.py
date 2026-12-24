@@ -22,6 +22,7 @@ from backend.match.links import GROUPS, SERVICE_DEPTH, LinkRanker, profile_facts
 from backend.match.score import Weights, freshness, rank
 from backend.match.search import search
 from backend.match.tags import news_text
+from backend.match.text import PhraseMatcher
 from backend.news.sources import TITLES, safe_url
 from backend.news.store import connect, members
 from backend.news.window import load_window
@@ -46,7 +47,9 @@ def _lower(label: str) -> str:
 
 def country(name: str) -> str:
     """В словаре страны заглавными: «ЮЖНАЯ КОРЕЯ» – «Южная Корея», а «США» и «ОАЭ» не меняются."""
-    return name.upper() if len(name) < 4 else name.title()
+    if len(name) < 4:
+        return name.upper()
+    return re.sub(r" (?:И |Д')", lambda found: found[0].lower(), name.title())     # «Босния и Герцеговина»
 
 
 def places(company) -> list[str]:
@@ -159,7 +162,7 @@ class Reader(LinkRanker):
     """M4, который сообщает расчету, сколько новостей прочитает модель и сколько уже прочитала."""
 
     def __init__(self, client, job):
-        super().__init__(client, depth=SERVICE_DEPTH)
+        super().__init__(client, depth=SERVICE_DEPTH, refined=True)
         self.job = job
 
     def candidates(self, company, items, now: datetime) -> list:
@@ -235,9 +238,12 @@ def _add_outlets(conn, news: list[dict], now: str) -> None:
 
 def build(company, method: str, now: datetime, hours: int, query: str = "", job=None) -> dict:
     """Все новости ленты по порядку на момент `now`. Он возвращается вместе с новостями: по нему отметка пользователя
-    запоминает, какое окно новостей было на экране."""
+    запоминает, какое окно новостей было на экране. Новости со словами-исключениями находит только поиск."""
     with closing(connect()) as conn:
         items = load_window(conn, now - timedelta(hours=hours), now)
+    if company.exclude and not query:
+        unwanted = PhraseMatcher({"exclude": company.exclude})
+        items = [item for item in items if not unwanted.find(news_text(item))]
     news = by_query(company, items, now, query) if query else METHODS[method](company, items, now, job)
     return {"at": now.isoformat(), "found": len(news), "news": news}
 

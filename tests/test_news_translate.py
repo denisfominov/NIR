@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+import httpx
 import pytest
 
 from backend.llm.client import LLMUnavailable
@@ -91,3 +92,47 @@ def test_collector_translates_fresh_news_and_survives_without_model(tmp_path, mo
         raise LLMUnavailable("модель выключена")
     monkeypatch.setattr(translate, "make_clients", off)
     assert translate.translate_recent(conn) == "модель выключена"
+
+
+def test_collector_does_not_repeat_a_failed_translation_every_time(tmp_path, monkeypatch):
+    conn = connect(tmp_path / "news.db")
+    now = datetime.now(timezone.utc)
+    save_items(conn, [{**raw("a", "bbc", "broken answer"), "published_at": now.isoformat()}])
+    model = Model()
+    monkeypatch.setattr(translate, "make_clients", lambda: (model, None))
+    assert translate.translate_recent(conn) == {"translated": 0, "failed": 1}
+    assert translate.translate_recent(conn) == {"translated": 0, "failed": 0} and model.calls == 1
+    assert translate.apply(conn, [raw("a", "bbc", "broken answer")])[0]["title"] == "broken answer"
+    conn.execute("UPDATE translations SET created_at = ?", ((now - timedelta(hours=7)).isoformat(),))
+    assert translate.translate_recent(conn) == {"translated": 0, "failed": 1} and model.calls == 2
+
+
+def test_no_connection_stops_the_run_and_is_not_a_failed_translation(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw("a", "bbc", "Copper prices rise")])
+
+    class NoServer(Model):
+        def chat(self, messages):
+            raise LLMUnavailable("нет соединения") from httpx.ConnectError("refused")
+
+    with pytest.raises(LLMUnavailable):
+        translate.translate(conn, NoServer(), log=lambda _: None)
+    assert conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0] == 0
+
+
+def test_second_process_may_translate_the_same_news(tmp_path):
+    """Сборщик и ручной перевод работают одновременно: пока модель отвечала одному, новость перевел другой."""
+    path = tmp_path / "news.db"
+    conn = connect(path)
+    save_items(conn, [raw("a", "bbc", "Copper prices rise")])
+    conn.commit()
+
+    class Slow(Model):
+        def chat(self, messages):
+            other = connect(path)
+            translate.translate(other, Model(), log=lambda _: None)
+            other.close()
+            return super().chat(messages)
+
+    assert translate.translate(conn, Slow(), log=lambda _: None) == {"translated": 1, "failed": 0}
+    assert conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0] == 1

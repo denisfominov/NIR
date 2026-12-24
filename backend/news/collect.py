@@ -17,7 +17,11 @@ from datetime import datetime, timedelta, timezone
 from backend.news import fulltext, translate
 from backend.news.clean import clean_all
 from backend.news.fetch import fetch_all
-from backend.news.store import connect, regroup, save_items, utc_now
+from backend.news.sources import SOURCES
+from backend.news.store import REGROUP_DAYS, connect, regroup, save_items, utc_now
+
+REFUSED = ("HTTP 403", "HTTP 429")
+REST = timedelta(minutes=30)       # столько не спрашиваем издание, которое отказало из-за частых запросов
 
 
 def log_run(conn, started_at: str, fetched=0, new_items=0, sources_ok=0, errors: dict | None = None) -> None:
@@ -28,13 +32,23 @@ def log_run(conn, started_at: str, fetched=0, new_items=0, sources_ok=0, errors:
                   json.dumps(errors, ensure_ascii=False)))
 
 
-def collect_feeds(conn, fetch=fetch_all) -> dict:
-    """Новые записи лент. Лента, которая не ответила, попадает в журнал и не мешает остальным."""
-    started_at = utc_now()
-    raw, statuses = fetch()
-    items = clean_all(raw)
+def refused(conn, now: datetime) -> dict[str, str]:
+    """Ленты, которые за последние `REST` ответили отказом, и текст для журнала. Пропуск записывается другими словами,
+    чем отказ, иначе он продлевал бы сам себя."""
+    rows = conn.execute("SELECT errors FROM collect_runs WHERE started_at > ?", ((now - REST).isoformat(),)).fetchall()
+    return {source: f"пропуск после {error}" for row in rows for source, error in json.loads(row["errors"]).items()
+            if error in REFUSED}
+
+
+def collect_feeds(conn, fetch=fetch_all, now: datetime | None = None) -> dict:
+    """Новые записи лент не старше недели. Лента, которая не ответила, попадает в журнал и не мешает остальным."""
+    started_at, now = utc_now(), now or datetime.now(timezone.utc)
+    skipped, since = refused(conn, now), (now - timedelta(days=REGROUP_DAYS)).isoformat()
+    raw, statuses = fetch([source for source in SOURCES if source["id"] not in skipped])
+    items = [item for item in clean_all(raw) if not item["published_at"] or item["published_at"] >= since]
     errors = {status["source"]: status["error"] for status in statuses if not status["ok"]}
     found = {"fetched": len(items), "sources_ok": len(statuses) - len(errors)}
+    errors |= skipped
     with conn:
         found["new_items"] = save_items(conn, items)
         regroup(conn)

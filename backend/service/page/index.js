@@ -1,5 +1,5 @@
-// Начальная страница: список компаний по отраслям и поиск новой компании в реестре ФНС.
-import {$, api, esc} from "./common.js";
+// Начальная страница: недавно открытые компании, список по отраслям и поиск новой компании в реестре ФНС.
+import {$, api, esc, plural} from "./common.js";
 
 const {ok, body: companies} = await api("/api/companies");
 if (!ok) $("companies").textContent = companies.detail;
@@ -14,6 +14,22 @@ function show() {
 }
 show();
 $("q").oninput = show;
+
+// компании, ленты которых открывали в этом браузере (`lastVisit` в feed.js), и что появилось с тех пор
+async function recent() {
+  const visits = (ok ? companies : []).map(c => ({...c, last: JSON.parse(localStorage.getItem("visit:" + c.id))?.last}))
+    .filter(c => c.last).sort((a, b) => b.last - a.last).slice(0, 5);
+  $("recent").hidden = !visits.length;
+  $("recent").innerHTML = visits.map(c => `<tr><th>${c === visits[0] ? "Вы открывали" : ""}</th>
+    <td><a href="feed.html?company=${esc(c.id)}">${esc(c.name)}</a> <span id="new-${esc(c.id)}"></span></td></tr>`).join("");
+  for (const c of visits) {
+    const {ok, body} = await api(`/api/feed/${c.id}/new?since=${new Date(c.last).toISOString()}`);
+    if (ok) $("new-" + c.id).innerHTML = body.new
+      ? `<b>${plural(body.new, "новая", "новые", "новых")}</b>, важнее всех: ${esc(body.title)}`
+      : '<span class="note">новых нет</span>';
+  }
+}
+recent();
 
 $("search").onsubmit = async event => {
   event.preventDefault();

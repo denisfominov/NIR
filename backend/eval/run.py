@@ -11,7 +11,7 @@
 - `pool` прогоняет методы по каждой компании и дописывает объединение их первых `POOL_DEPTH` новостей в файлы разметки.
 - `judge` размечает пул моделью-судьей и готовит выборку для проверки человеком (`backend/eval/judge.py`),
   `agreement` сравнивает оценки судьи и человека: каппа Коэна, расхождения и средние оценки по методам,
-  `results/<набор>-agreement.md`.
+  `results/<набор>-agreement.md`. `judge --second` размечает те же пары второй моделью, `report` добавляет сравнение.
 - `train` обучает M5 на разметке dev (`backend/eval/m5.py`). M5 участвует только в пуле и отчете test, поэтому пул
   test строится после разметки dev.
 - `report` прогоняет методы и варианты абляции, сохраняет их выдачу в `results/<набор>-runs.json` и пишет таблицы
@@ -73,7 +73,7 @@ def methods(client=None, embedder=None, model=None) -> dict[str, Method]:
     if embedder is not None:
         found["M2 векторы"] = dense.DenseRanker(embedder)
     if model is not None:
-        found["M5 обученные веса"] = learned.LearnedRanker(model, embedder)
+        found[report.LEARNED_METHOD] = learned.LearnedRanker(model, embedder)
     if client is not None and not isinstance(client, OffClient):
         found["прямой выбор LLM"] = baselines.DirectChoice(client)
         found[report.LLM_METHOD] = LinkRanker(client)
@@ -92,16 +92,20 @@ def headline_only(method: Method) -> Method:
     return variant
 
 
-def ablation(client=None) -> dict[str, Method]:
+def ablation(client=None, embedder=None, learned_variants=None) -> dict[str, Method]:
     """Варианты для абляции: M3 без одной части, с широкой отраслью и без текста статьи; M4 без проверки цитат, без
-    сомнений и с глубиной кандидатов, как в сервисе."""
+    сомнений, с меньшей глубиной, с уточненной проверкой цитат и так, как в сервисе: с ней и с глубиной 20;
+    `learned_variants` – модели `m5.variants`. Они добавлены после того, как пул test построен, и в пул не входят."""
     found = {f"M3 без {part}": by_profile(Weights().without(kind)) for kind, part in PARTS.items()}
     found["M3 с отраслью вместо подотрасли"] = by_profile(narrow=False)
     found["M3 без текста статьи"] = headline_only(by_profile())
     if client is not None and not isinstance(client, OffClient):
         found["M4 без проверки цитат"] = LinkRanker(client, check_quotes=False)
         found["M4 без сомнений"] = LinkRanker(client, Weights().without("doubt"))
-        found[f"M4 с глубиной {SERVICE_DEPTH}"] = LinkRanker(client, depth=SERVICE_DEPTH)
+        found["M4 с глубиной 10"] = LinkRanker(client, depth=10)
+        found["M4 с уточненной проверкой"] = LinkRanker(client, refined=True)
+        found["M4 как в сервисе"] = LinkRanker(client, depth=SERVICE_DEPTH, refined=True)
+    found |= {name: learned.LearnedRanker(model, embedder) for name, model in (learned_variants or {}).items()}
     return found
 
 
@@ -164,8 +168,9 @@ def save_runs(name: str, db: Path | None = None, client=None, embedder=None) -> 
     items, start, end = load_set(report.SLICES / f"{name}.json", db)
     training = m5.trained(db, embedder) if name == "test" else None
     main_methods = methods(client, embedder, training.model if training else None)
+    variants = m5.variants(db, embedder) if training else None
     parts = {"methods": rankings(items, start, end, main_methods),
-             "ablation": rankings(items, start, end, ablation(client))}
+             "ablation": rankings(items, start, end, ablation(client, embedder, variants))}
     runs = {part: {"/".join(feed): {method: " ".join(ids) for method, ids in by_method.items()}
                    for feed, by_method in ranked.items()} for part, ranked in parts.items()}
     runs["named"] = {cid: " ".join(ids) for cid, ids in named(items, end).items()}
@@ -178,12 +183,20 @@ def save_runs(name: str, db: Path | None = None, client=None, embedder=None) -> 
     return path
 
 
-def judge_labels(name: str, db: Path | None = None, client=None) -> dict[str, int]:
-    """Разметка пула моделью-судьей, выборка для проверки человеком – в `<набор>-check/`."""
-    client = client or make_client(model=get_settings().judge_model)
+def judge_labels(name: str, db: Path | None = None, client=None, second: bool = False) -> dict[str, int]:
+    """Разметка пула моделью-судьей, выборка для проверки человеком – в `<набор>-check/`. С `second` те же пары
+    размечает вторая модель, в `second/<набор>/`."""
+    settings, folder = get_settings(), report.LABELS / name
+    load_set(report.SLICES / f"{name}.json", db)          # с чужой базой останавливается до записи файлов
+    client = client or make_client(model=settings.second_judge_model if second else settings.judge_model)
+    if second:
+        folder = report.LABELS / "second" / name
+        for path in sorted((report.LABELS / name).glob("*.csv")):
+            labels.add_to_label_file(folder / path.name, [row["news_id"] for row in labels.read_rows(path)])
     manifest = report.SLICES / f"{name}.json"
-    found = judge.judge_set(report.LABELS / name, client, connect(db), week=lambda moment: week_label(manifest, moment))
-    found["check"] = judge.make_check(report.LABELS / name)
+    found = judge.judge_set(folder, client, connect(db), lambda moment: week_label(manifest, moment), check=not second)
+    if not second:
+        found["check"] = judge.make_check(folder)
     return found
 
 
@@ -204,6 +217,7 @@ def main(argv=None):
     sub.add_argument("--set", default="test", choices=["dev", "test"])
     for command in ("judge", "agreement"):
         commands.add_parser(command).add_argument("--set", default="dev", choices=["dev", "test"])
+    commands.choices["judge"].add_argument("--second", action="store_true", help="разметка второй моделью-судьей")
     args = parser.parse_args(argv)
     if args.command == "slice":
         print(make_slices(day(args.start), day(args.boundary), day(args.end)))
@@ -215,7 +229,7 @@ def main(argv=None):
         except ValueError as error:
             parser.error(str(error))
     elif args.command == "judge":
-        print(judge_labels(args.set))
+        print(judge_labels(args.set, second=args.second))
     elif args.command == "train":
         training = m5.trained(embedder=dense.make_embedder())
         print(learned.format_training(training) if training else "нет разметки dev для обучения M5")

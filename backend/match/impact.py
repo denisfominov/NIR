@@ -10,7 +10,7 @@ from pathlib import Path
 from backend.company.schema import CompanyProfile
 from backend.llm.client import parse_json
 from backend.match.links import news_text, profile_facts
-from backend.match.quotes import contains, normalize
+from backend.match.quotes import contains, in_form, normalize
 
 PROMPT_VERSION = "impact_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
@@ -32,7 +32,10 @@ def assess(client, company: CompanyProfile, item) -> dict:
     quote = str(answer.get("quote", "")).strip(" .,;:\"«»")
     if kind not in KINDS or not effect:
         return {"error": "неполный ответ модели"}
-    if not contains(normalize(news_text(item)[1]), normalize(quote)):
+    text = news_text(item)[1]
+    if not contains(normalize(text), normalize(quote)):
+        quote = in_form(text, quote)                      # те же слова в другой форме: берется фрагмент новости
+    if not quote:
         return {"error": "вывод модели не подтверждается цитатой из новости"}
     action = str(answer.get("action", "")).strip() if kind != "info" else ""
     return {"kind": kind, "effect": effect, "quote": quote, "action": action}

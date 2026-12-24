@@ -55,7 +55,7 @@ def looks_proper(text: str, start: int, end: int) -> bool:
     return bool(before) and (before[-1] in QUOTES or before[-1] not in ".!?:\n")
 
 
-@lru_cache(maxsize=20_000)
+@lru_cache(maxsize=40_000)
 def lemmas(text: str) -> tuple[str, ...]:
     """Начальные формы слов текста. Результат запоминается: одну новость проверяют на признаки многих компаний."""
     return tuple(lemma(word) for word in words(text))
@@ -84,22 +84,21 @@ class PhraseMatcher:
 
     def find(self, text: str) -> dict[str, list[str]]:
         tokens = lemmas(text)
-        starts = [start for start, token in enumerate(tokens) if token in self._index]
-        if not starts:
+        if self._index.keys().isdisjoint(tokens):        # быстрая проверка: в большинстве новостей слов профиля нет
+            return {}
+        matched = [(start, *entry) for start, token in enumerate(tokens) for entry in self._index.get(token, ())
+                   if tokens[start:start + len(entry[0])] == entry[0]]
+        if not matched:
             return {}
         spans = [match.span() for match in WORD.finditer(text)]
         surface = [text[a:b].lower() for a, b in spans]
         found: dict[str, list[str]] = {}
-        for start in starts:
-            for phrase, key, strict, upper in self._index[tokens[start]]:
-                if tokens[start:start + len(phrase)] != phrase:
-                    continue
-                a, b = spans[start]
-                if strict and (DOMAIN.match(text, b) or
-                               not (text[a:b].isupper() if upper else looks_proper(text, a, b))):
-                    continue
-                fragment = " ".join(surface[start:start + len(phrase)])
-                hits = found.setdefault(key, [])
-                if fragment not in hits:
-                    hits.append(fragment)
+        for start, phrase, key, strict, upper in matched:
+            a, b = spans[start]
+            if strict and (DOMAIN.match(text, b) or not (text[a:b].isupper() if upper else looks_proper(text, a, b))):
+                continue
+            fragment = " ".join(surface[start:start + len(phrase)])
+            hits = found.setdefault(key, [])
+            if fragment not in hits:
+                hits.append(fragment)
         return found

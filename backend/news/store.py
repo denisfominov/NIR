@@ -114,9 +114,7 @@ def regroup(conn, days=REGROUP_DAYS):
     if not items:
         return 0
     groups = group_duplicates(items)
-    old_groups = {r["group_id"] for r in conn.execute(
-        f"SELECT DISTINCT group_id FROM news_items WHERE id IN ({', '.join('?' * len(items))})",
-        [i["id"] for i in items]) if r["group_id"]}
+    old_groups = {i["group_id"] for i in items if i["group_id"]}
     conn.executemany("DELETE FROM news_groups WHERE id = ?", [(g,) for g in old_groups])
     conn.executemany(
         "INSERT OR REPLACE INTO news_groups (id, main_item_id, size, sources, first_seen) VALUES (?, ?, ?, ?, ?)",
