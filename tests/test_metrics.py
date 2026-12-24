@@ -1,7 +1,9 @@
 import math
+import random
 
 import numpy as np
 import pytest
+from sklearn.metrics import ndcg_score
 
 from backend.eval.metrics import (
     bootstrap_interval,
@@ -25,6 +27,16 @@ def test_ndcg_counted_by_hand():
     expected = 4 / (3 + 3 / math.log2(3) + 1)
     assert ndcg_at_k(["a", "b", "c"], judgments, k=3) == pytest.approx(expected)
     assert expected == pytest.approx(0.6788, abs=1e-4)
+
+
+def test_ndcg_agrees_with_sklearn():
+    rng = random.Random(0)
+    news = [f"n{i}" for i in range(30)]
+    for _ in range(20):
+        grades = {one: rng.choice([0, 0, 1, 2, 3]) for one in news}
+        ranking = rng.sample(news, 15)
+        scores = [len(ranking) - ranking.index(one) if one in ranking else 0 for one in news]
+        assert ndcg_at_k(ranking, grades, 10) == pytest.approx(ndcg_score([list(grades.values())], [scores], k=10))
 
 
 def test_ideal_ranking_gives_one():

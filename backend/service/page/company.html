@@ -20,14 +20,17 @@
     <span class="note">Так, как компанию называют в новостях.</span></div>
   <div class="field"><label for="aliases">Другие названия</label><input id="aliases">
     <span class="note">Через запятую: бренды, сокращения, английское написание.</span></div>
-  <div class="field"><label for="okved">Сфера деятельности</label><select id="okved" required></select></div>
+  <div class="field"><label for="okved">Сфера деятельности</label><select id="okved" required></select>
+    <span class="note">У холдинга в реестре бывает указано управление или аренда. Тогда выберите сферу сами, темы ниже
+    сменятся вместе с ней.</span></div>
   <div class="field"><label for="description">Описание</label><textarea id="description" rows="3"></textarea>
     <span class="note">Одно-два предложения. Их видит языковая модель, когда читает новости.</span></div>
   <div class="field"><label for="site">Сайт</label><div class="search">
       <input id="site" maxlength="200" placeholder="company.ru">
       <button type="button" id="read">Дополнить с сайта</button></div>
-    <span class="note" id="site-note">Языковая модель прочитает главную страницу и страницу о компании и предложит
-    факты. Факты, которых нет в тексте сайта, сервис отбросит. Занимает одну-две минуты.</span></div>
+    <span class="note" id="site-note">Языковая модель прочитает до четырех страниц сайта и предложит факты. Факты,
+    которых нет в тексте сайта, сервис отбросит. Занимает две-три минуты.</span>
+    <textarea id="text" rows="6" maxlength="20000" aria-label="Текст о компании с сайта" hidden></textarea></div>
   <div id="groups"></div>
   <div class="field"><span>Темы</span><div id="topics"></div>
     <span class="note">О чем еще важно знать компании: ставки, курсы, пошлины, цены на сырье.</span></div>
@@ -35,6 +38,9 @@
   <div class="field"><span>Где еще работает</span><div id="operating_regions"></div></div>
   <div class="field"><span>Страны</span><div id="countries"></div>
     <span class="note">Куда компания продает или откуда закупает.</span></div>
+  <div class="field" id="added-field"><span>Пополнение списков</span><details><summary>Значения, которые сервис добавил
+    в списки готовых</summary><div id="added"></div></details>
+    <span class="note">Они появились при сборке профилей. Убранное из списков в сохраненных профилях остается.</span></div>
   <div class="field" id="sources-field"><span>Источники сведений</span><div id="sources"></div></div>
   <div class="bar"><button class="main">Сохранить и открыть ленту</button><a href="/" id="back">Отмена</a>
     <button type="button" class="link" id="remove" hidden></button><span class="warn" id="problem"></span></div>

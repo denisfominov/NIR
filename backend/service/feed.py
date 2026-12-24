@@ -2,16 +2,20 @@
 
 У новости есть уровень связи `level` (названа компания, затронуты ее продукты и рынки или только отрасль и темы) и
 причины `why`. Ключ факта в причине общий для M3 и M4: по нему страница считает, сколько новостей дал каждый факт
-профиля, фильтрует ленту, а отметки пользователя меняют вес факта (`by_feedback`). M4 и M5 получают `job`: их первый
-расчет идет минуты (модель читает новости, считаются векторы), поэтому он работает в фоне и сообщает прогресс, см.
+профиля, фильтрует ленту, а отметки пользователя меняют вес факта (`by_feedback`). Если фразы нет в заголовке и
+анонсе, причина содержит фрагмент статьи с ней (`place`). M4 и M5 получают `job`: их первый расчет идет минуты
+(модель читает новости, считаются векторы), поэтому он работает в фоне и сообщает прогресс, см.
 `backend/service/jobs.py`.
 """
 
 import pickle
+import re
 from contextlib import closing
 from datetime import datetime, timedelta
 
 from backend import factors, vocabulary
+from backend.company import catalog, store
+from backend.company.schema import FACT_GROUPS
 from backend.llm.client import make_client
 from backend.match import dense, learned
 from backend.match.links import GROUPS, SERVICE_DEPTH, LinkRanker, profile_facts
@@ -26,6 +30,8 @@ from backend.service import feedback, training
 # уровень связи по самому прямому признаку
 LEVELS = {"name": "company", "term": "business"}
 LONGEST = 50               # больше новостей страница не просит
+GUESS = 0.5                # вес типичного для отрасли факта, который пользователь не подтвердил
+AROUND = 40                # знаков статьи до и после найденной фразы
 
 
 def plain(text: str) -> str:
@@ -92,13 +98,32 @@ def _short(text: str, size: int = 300) -> str:
     return text if len(text) <= size else text[:size].rsplit(" ", 1)[0].rstrip(" ,.;:–-") + "…"
 
 
+def _place(quote: str, seen: str, body: str) -> str:
+    """Фрагмент статьи с найденной фразой, если на странице ее не видно: иначе непонятно, откуда взялась связь."""
+    phrase = re.compile(r"\b" + r"\W+".join(re.findall(r"\w+", plain(quote))) + r"\b", re.I)
+    if phrase.search(plain(seen)):
+        return ""
+    for line in plain(body).split("\n"):
+        if found := phrase.search(line):
+            start, end = found.start() - AROUND, found.end() + AROUND
+            before = "…" + line[start:found.start()].partition(" ")[2] if start > 0 else line[:found.start()]
+            after = line[found.end():]
+            return before + found.group() + (_short(after, AROUND) if end < len(line) else after)
+    return ""
+
+
 def _news(item, score: float, why: list[dict], kinds: set[str], doubts=()) -> dict:
     level = next((LEVELS[kind] for kind in LEVELS if kind in kinds), "industry" if kinds else "other")
-    return {"id": item["id"], "title": item["title"], "url": safe_url(item["url"]), "level": level,
+    news = {"id": item["id"], "title": item["title"], "url": safe_url(item["url"]), "level": level,
             "summary": _short(item.get("summary", "")), "source": TITLES.get(item.get("source_id", ""), item["source"]),
-            "published_at": item["published_at"], "score": round(score, 2), "doubts": list(doubts),
-            "why": [{key: plain(value) if key in ("reason", "why") else value for key, value in reason.items()}
-                    for reason in why]}
+            "published_at": item["published_at"], "score": round(score, 2), "doubts": list(doubts), "why": []}
+    seen = f"{news['title']}\n{news['summary']}"
+    for reason in why:
+        # для географии место в статье не нужно: упоминание города ничего не объясняет
+        place = "" if reason["fact"].startswith("geo:") else _place(reason["quote"], seen, item.get("body") or "")
+        seen += "\n" + place
+        news["why"].append({**reason, "reason": plain(reason["reason"]), "place": place})
+    return news
 
 
 def _matched(item, match, score: float | None = None) -> dict:
@@ -157,8 +182,9 @@ def by_links(company, items, now: datetime, job) -> list[dict]:
                   **{f"g{n}": f"география: {place}" for n, place in enumerate(places(company), 1)}})
     keys, by_id = link_keys(company), {item["id"]: item for item in items}
     return [_news(by_id[j.news_id], j.score,
-                  [{"reason": facts[link.fact], "quote": link.quote, "why": link.why if link.kind == "term" else "",
-                    "fact": keys[link.fact]} for link in j.links], {link.kind for link in j.links}, j.doubts)
+                  [{"reason": facts[link.fact], "quote": link.quote, "fact": keys[link.fact],
+                    "why": plain(link.why) if link.kind == "term" else ""} for link in j.links],
+                  {link.kind for link in j.links}, j.doubts)
             for j in Reader(make_client(), job).rank(company, items, now, k=len(items))]
 
 
@@ -216,11 +242,21 @@ def build(company, method: str, now: datetime, hours: int, query: str = "", job=
     return {"at": now.isoformat(), "found": len(news), "news": news}
 
 
+def guess_weights(company_id: str) -> dict[str, float]:
+    """Множитель фактов, которые сервис подставил по отрасли, а пользователь не подтвердил. В профилях эксперимента
+    таких фактов нет."""
+    company = store.profiles().get(company_id)
+    facts = [fact for group in FACT_GROUPS for fact in getattr(company, group)] if company else []
+    return {f"term:{fact.value}": GUESS for fact in facts if fact.source == catalog.SOURCE}
+
+
 def page(found: dict, company_id: str, k: int, taught: bool) -> dict:
     """Первые `k` новостей для страницы: с поправкой на отметки (`taught`), самими отметками и другими изданиями."""
     with closing(connect()) as conn, closing(feedback.connect()) as saved:
         weights = feedback.fact_weights(saved, company_id)
-        news = (by_feedback(found["news"], weights) if taught else found["news"])[:k]
+        guesses = guess_weights(company_id)
+        both = weights | {fact: weight * weights.get(fact, 1.0) for fact, weight in guesses.items()}
+        news = (by_feedback(found["news"], both) if taught else found["news"])[:k]
         _add_outlets(conn, news, found["at"])
         grades = {}                                       # главная запись группы повторов со временем может смениться
         for mark in feedback.marks(saved, company_id):

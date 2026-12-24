@@ -1,11 +1,13 @@
-"""Долгие расчеты в фоновом потоке: страница повторяет запрос и показывает прогресс, пока расчет не готов.
+"""Очередь долгих расчетов: страница повторяет запрос и показывает место в очереди и прогресс, пока расчет не готов.
 
-Расчет, о котором `ABANDONED` секунд никто не спрашивал, останавливается: страницу закрыли или переключили компанию.
-Локальная модель отвечает на запросы по одному, и брошенный расчет задерживал бы следующий. Прочитанные новости
-остаются в кэше ответов, поэтому повторный запрос продолжит с того же места.
+Локальная модель отвечает на запросы по одному, поэтому расчеты выполняет один поток в порядке поступления. Расчет, о
+котором `ABANDONED` секунд никто не спрашивал, останавливается или пропускается: страницу закрыли или переключили
+компанию. Очередь живет в памяти. После перезапуска сервиса открытая страница снова поставит свой расчет, а новости,
+которые модель успела прочитать, возьмутся из кэша ответов.
 """
 
 import math
+import queue
 import threading
 import time
 
@@ -25,26 +27,46 @@ class Job:
         self.done = self.total = 0
         self.result, self.error, self.cancelled, self.finished = None, "", False, None
         self.polled = time.monotonic()
-        self.thread = threading.Thread(target=self._run, args=(work,), daemon=True)
-        self.thread.start()
+        self.work, self.ready = work, threading.Event()
 
     def step(self, count: int = 1) -> None:
         self.done += count
+        self.check()
+
+    def check(self) -> None:
         if time.monotonic() - self.polled > ABANDONED:
             raise Cancelled
 
-    def _run(self, work) -> None:
+    def run(self) -> None:
         try:
-            self.result = work(self)
+            self.check()                                  # пока расчет ждал очереди, страницу могли закрыть
+            self.result = self.work(self)
         except Cancelled:
             self.cancelled = True
         except Exception as error:                        # noqa: BLE001 – ошибка потока показывается на странице
             self.error = str(error) or type(error).__name__
         self.finished = time.monotonic()
+        self.ready.set()
 
 
 JOBS: dict[tuple, Job] = {}
+QUEUE: queue.Queue[Job] = queue.Queue()
 LOCK = threading.Lock()
+
+
+def _work() -> None:
+    while True:
+        QUEUE.get().run()
+
+
+threading.Thread(target=_work, daemon=True).start()
+
+
+def ahead(job: Job) -> int:
+    """Сколько расчетов выполнится раньше этого, вместе с идущим."""
+    with LOCK:
+        waiting = [one for one in JOBS.values() if one.finished is None]
+    return waiting.index(job) if job in waiting else 0
 
 
 def poll(key: tuple, work, max_age: float = math.inf) -> Job:
@@ -58,8 +80,9 @@ def poll(key: tuple, work, max_age: float = math.inf) -> Job:
             if len(JOBS) >= KEEP:
                 del JOBS[next(iter(JOBS))]
             job = JOBS[key] = Job(work)
+            QUEUE.put(job)
         job.polled = time.monotonic()
-    job.thread.join(WAIT)
+    job.ready.wait(WAIT)
     if job.error:
         JOBS.pop(key, None)
     return job

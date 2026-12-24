@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
     # модель эмбеддингов для M2 на том же сервере, пустая строка – M2 выключен, см. backend/match/dense.py
     embed_model: str = ""
+    # ключ API Чекко: сайт и контракты новой компании, пустая строка – без них, см. backend/company/checko.py
+    checko_api_key: str = ""
 
 
 @lru_cache

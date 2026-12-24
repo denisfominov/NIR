@@ -7,12 +7,14 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+from backend import db
 from backend.config import get_settings
 from backend.news.dedup import group_duplicates
 
 REGROUP_DAYS = 7
 
-SCHEMA = """
+# новая миграция дописывается в конец списка, см. backend/db.py
+MIGRATIONS = ["""
 CREATE TABLE IF NOT EXISTS news_items (
     id TEXT PRIMARY KEY,
     source_id TEXT NOT NULL,
@@ -61,7 +63,7 @@ CREATE TABLE IF NOT EXISTS collect_runs (
     sources_failed INTEGER NOT NULL,
     errors TEXT NOT NULL
 );
-"""
+"""]
 
 ITEM_FIELDS = ["id", "source_id", "source", "country", "official", "url", "title", "summary", "body", "has_text",
                "published_at", "fetched_at"]
@@ -72,9 +74,8 @@ def utc_now() -> str:
 
 
 def connect(path=None):
-    conn = sqlite3.connect(path or get_settings().news_db_path, timeout=60)   # сборщик и страницы пишут и читают вместе
+    conn = db.connect(path or get_settings().news_db_path, MIGRATIONS)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
     return conn
 
 

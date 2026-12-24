@@ -5,12 +5,15 @@
 возвращается исходный.
 """
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
+from backend.company import catalog
 from backend.company.load import load_profiles
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.config import get_settings
+
+FRESH = timedelta(days=180)      # после этого срока сервис просит проверить профиль: компании меняют продукцию и рынки
 
 
 def folder() -> Path:
@@ -28,17 +31,27 @@ def origin(company_id: str) -> str:
     return "edited" if company_id in load_profiles() else "added"
 
 
-def save(raw: dict) -> CompanyProfile:
-    """Проверяет профиль по схеме и сохраняет. Источник `user` добавляется, если на него ссылаются факты или других
-    источников нет."""
-    sources = raw.get("sources") or []
+def checked(company: CompanyProfile) -> date:
+    """Когда профиль проверяли: последнее сохранение в форме, а у исходного – дата обращения к источникам."""
+    own = folder() / f"{company.id}.json"
+    return date.fromtimestamp(own.stat().st_mtime) if own.exists() else max(one.accessed for one in company.sources)
+
+
+def check(raw: dict) -> CompanyProfile:
+    """Профиль из формы, проверенный по схеме. Источники «пользователь» и «справочник отрасли» форма не присылает: они
+    добавляются, если на них ссылаются факты."""
+    sources = [source for source in raw.get("sources") or [] if source.get("id") != catalog.SOURCE]
     cited = {fact.get("source") for group in (*FACT_GROUPS, "topics") for fact in raw.get(group) or []}
     if (not sources or "user" in cited) and not any(source.get("id") == "user" for source in sources):
         sources = [*sources, {"id": "user", "title": "Указано пользователем", "accessed": date.today().isoformat()}]
-    company = CompanyProfile.model_validate({**raw, "sources": sources})
+    if catalog.SOURCE in cited:
+        sources = [*sources, catalog.source()]
+    return CompanyProfile.model_validate({**raw, "sources": sources})
+
+
+def save(company: CompanyProfile) -> None:
     folder().mkdir(exist_ok=True)
     (folder() / f"{company.id}.json").write_text(company.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    return company
 
 
 def remove(company_id: str) -> None:

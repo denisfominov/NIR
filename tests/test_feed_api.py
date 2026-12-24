@@ -73,9 +73,19 @@ def test_feed_explains_each_news(client):
     assert [n["id"] for n in news] == ["a", "b"]          # погода не связана, старая новость вне окна
     assert news[0]["source"] == "ТАСС"                    # название издания по-русски, в базе – из ленты
     assert [n["level"] for n in news] == ["company", "business"]
-    assert news[0]["why"][0] == {"reason": "названа компания", "quote": "тестагро", "fact": "name"}
-    assert {"reason": "фосфорные удобрения", "quote": "фосфорные удобрения",
-            "fact": "term:фосфорные удобрения"} in news[1]["why"]
+    assert news[0]["why"][0] == {"reason": "названа компания", "quote": "тестагро", "fact": "name", "place": ""}
+    assert {"reason": "фосфорные удобрения", "quote": "фосфорные удобрения", "fact": "term:фосфорные удобрения",
+            "place": ""} in news[1]["why"]
+
+
+def test_reason_shows_the_place_in_the_article():
+    body = "Премии платят не все компании.\nВ следующем году рост зарплат ждет и рабочих: технологов, наладчиков, " \
+           "операторов станков с ЧПУ, сварщиков и монтажников, а также водителей грузовиков и трамваев."
+    place = feed._place("станков с чпу", "Кому положена премия", body)
+    assert place.startswith("…") and "операторов станков с ЧПУ, сварщиков" in place and place.endswith("…")
+    assert "Премии" not in place and len(place) < 2 * feed.AROUND + 20
+    assert feed._place("премии", "Премии вырастут", body) == ""          # слово видно в заголовке
+    assert feed._place("станок", "Кому положена премия", body) == ""     # в статье такой формы нет
 
 
 def test_feed_tells_why_the_score_is_lower(client):
@@ -268,18 +278,25 @@ def test_links_feed_is_computed_in_background(client, model):
     news = response.json()["news"]
     assert [n["id"] for n in news] == ["a"]
     name, product = news[0]["why"]
-    assert name == {"reason": "названа компания", "quote": "тестагро", "why": "", "fact": "name"}
+    assert name == {"reason": "названа компания", "quote": "тестагро", "why": "", "fact": "name", "place": ""}
     assert product["why"] == "ее удобрения" and product["fact"].startswith("term:")
 
 
 def test_abandoned_links_feed_stops_and_starts_again(client, model, monkeypatch):
-    model(Links)
-    monkeypatch.setattr(jobs, "ABANDONED", -1)            # страницу «закрыли» сразу после первого запроса
+    class Closing(Links):
+        def chat(self, messages):
+            monkeypatch.setattr(jobs, "ABANDONED", -1)    # страницу «закрыли», пока модель читала первую новость
+            return super().chat(messages)
+
+    model(Closing)
     client.get("/api/feed/fert", params={"method": "links"})
     job = next(iter(jobs.JOBS.values()))
-    job.thread.join(5)
+    job.ready.wait(5)
     assert job.cancelled and job.done == 1                # модель прочитала одну новость из двух
+    skipped = jobs.poll(("закрыли до начала",), lambda job: 1)
+    assert skipped.ready.wait(5) and skipped.cancelled
     monkeypatch.setattr(jobs, "ABANDONED", 90)
+    model(Links)
     assert wait(client, method="links").status_code == 200
 
 
@@ -372,3 +389,20 @@ def test_reason_text_on_page():
     assert place("region:Мурманская область") == "география: Мурманская область"
     assert place("country:ЮЖНАЯ КОРЕЯ") == "география: Южная Корея" and place("country:США") == "география: США"
     assert feed.plain("Ключевая ставка и стоимость заёмных денег") == "Ключевая ставка и стоимость заемных денег"
+
+
+def test_jobs_wait_for_each_other(monkeypatch):
+    monkeypatch.setattr(jobs, "WAIT", 0)
+    jobs.JOBS.clear()
+    release, order = threading.Event(), []
+
+    def slow(job):
+        release.wait(5)
+        order.append("slow")
+        return "slow"
+
+    first = jobs.poll(("slow",), slow)
+    second = jobs.poll(("fast",), lambda job: order.append("fast") or "fast")
+    assert jobs.ahead(first) == 0 and jobs.ahead(second) == 1 and second.finished is None
+    release.set()
+    assert second.ready.wait(5) and order == ["slow", "fast"] and jobs.ahead(second) == 0

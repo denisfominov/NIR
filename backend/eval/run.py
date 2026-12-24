@@ -3,15 +3,15 @@
     uv run python -m backend.eval.run slice --start 2026-12-15 --boundary 2026-12-18 --end 2026-12-22
     uv run python -m backend.eval.run pool --set dev
     uv run python -m backend.eval.run judge --set dev
-    uv run python -m backend.eval.run agreement --set dev --with check
     uv run python -m backend.eval.run report --set dev
+    uv run python -m backend.eval.run agreement --set dev
     uv run python -m backend.eval.run train
 
 - `slice` пишет манифесты `data/slices/dev.json` и `test.json`.
 - `pool` прогоняет методы по каждой компании и дописывает объединение их первых `POOL_DEPTH` новостей в файлы разметки.
 - `judge` размечает пул моделью-судьей и готовит выборку для проверки человеком (`backend/eval/judge.py`),
-  `agreement --with check` сравнивает судью с человеком каппой Коэна. `repeat` выбирает 10% размеченных пар для
-  повторной разметки вслепую (набор `<набор>-repeat`), `agreement` без `--with` сравнивает две разметки.
+  `agreement` сравнивает оценки судьи и человека: каппа Коэна, расхождения и средние оценки по методам,
+  `results/<набор>-agreement.md`.
 - `train` обучает M5 на разметке dev (`backend/eval/m5.py`). M5 участвует только в пуле и отчете test, поэтому пул
   test строится после разметки dev.
 - `report` прогоняет методы и варианты абляции, сохраняет их выдачу в `results/<набор>-runs.json` и пишет таблицы
@@ -28,7 +28,6 @@ M4 и прямой выбор модели включаются, если в `.e
 
 import argparse
 import json
-import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,59 +128,28 @@ def make_slices(start: datetime, boundary: datetime, end: datetime, db: Path | N
     return sizes
 
 
-def rankings(items, start, end, methods=METHODS, k=10, companies=None,
-             seconds: dict[str, float] | None = None) -> dict[tuple, dict[str, list[str]]]:
-    """{(компания, конец недели): {метод: id новостей по порядку}}. В `seconds` складывается время каждого метода."""
+def rankings(items, start, end, methods=METHODS, k=10, companies=None) -> dict[tuple, dict[str, list[str]]]:
+    """{(компания, конец недели): {метод: id новостей по порядку}}."""
     companies = companies or load_profiles()
-    seconds = {} if seconds is None else seconds
     ranked = {}
     for week_start, week_end in weeks(start, end):
         window = [item for item in items if week_start.isoformat() <= item["published_at"] < week_end.isoformat()]
         for cid, company in companies.items():
-            feed = {}
-            for name, method in methods.items():
-                started = time.perf_counter()
-                feed[name] = method(company, window, week_end, k=k)
-                seconds[name] = seconds.get(name, 0.0) + time.perf_counter() - started
-            ranked[cid, f"{week_end:%Y-%m-%d}"] = feed
+            ranked[cid, f"{week_end:%Y-%m-%d}"] = {name: method(company, window, week_end, k=k)
+                                                   for name, method in methods.items()}
     return ranked
 
 
 def pool_set(name: str, depth: int = POOL_DEPTH, db: Path | None = None, client=None, embedder=None) -> dict[str, int]:
     items, start, end = load_set(report.SLICES / f"{name}.json", db)
     training = m5.trained(db, embedder) if name == "test" else None
-    found = methods(client, embedder, training.model if training else None)
-    seconds = {}
-    ranked = rankings(items, start, end, found, k=depth, seconds=seconds)
-    write_cost(name, found, seconds, len(ranked), client)
+    ranked = rankings(items, start, end, methods(client, embedder, training.model if training else None), k=depth)
     variants = rankings(items, start, end, ablation(client), k=depth)
     added = {}
     for (cid, week), by_method in ranked.items():
         pooled = labels.pool({**by_method, **variants[cid, week]}, depth=depth, seed=f"{name}:{cid}:{week}")
         added[cid] = added.get(cid, 0) + labels.add_to_label_file(report.LABELS / name / f"{cid}.csv", pooled)
     return added
-
-
-def write_cost(name: str, found: dict[str, Method], seconds: dict[str, float], feeds: int, client=None) -> Path:
-    """Время на ленту и запросы к модели при построении пула. Первый прогон спрашивает модель, повторный берет ответы
-    из кэша, и его время ничего не говорит о скорости. Поэтому запись остается от прогона, где запросов было больше."""
-    path = report.RESULTS / f"{name}-cost.json"
-    if path.exists():
-        before = json.loads(path.read_text(encoding="utf-8")).get("_model", {}).get("requests", 0)
-        if before > getattr(client, "calls", 0):
-            return path
-    cost = {method: {"seconds_per_feed": seconds[method] / feeds} for method in found}
-    for method, ranker in found.items():
-        if isinstance(ranker, LinkRanker):
-            cost[method]["requests_per_feed"] = ranker.stats["news"] / feeds
-        elif isinstance(ranker, baselines.DirectChoice):
-            cost[method]["requests_per_feed"] = 1
-    if client is not None and hasattr(client, "calls"):
-        cost["_model"] = {"model": client.model, "requests": client.calls, "from_cache": client.hits,
-                          "seconds_per_request": client.seconds / client.calls if client.calls else 0.0}
-    report.RESULTS.mkdir(exist_ok=True)
-    path.write_text(json.dumps(cost, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    return path
 
 
 def named(items, end: datetime, companies=None) -> dict[str, list[str]]:
@@ -234,23 +202,18 @@ def main(argv=None):
     commands.add_parser("train")
     sub = commands.add_parser("errors")
     sub.add_argument("--set", default="test", choices=["dev", "test"])
-    for command in ("repeat", "agreement"):
-        sub = commands.add_parser(command)
-        sub.add_argument("--set", default="test", choices=["dev", "test"])
-    commands.choices["agreement"].add_argument("--with", dest="other", default="repeat", choices=["repeat", "check"])
-    commands.add_parser("judge").add_argument("--set", default="dev", choices=["dev", "test"])
+    for command in ("judge", "agreement"):
+        commands.add_parser(command).add_argument("--set", default="dev", choices=["dev", "test"])
     args = parser.parse_args(argv)
     if args.command == "slice":
         print(make_slices(day(args.start), day(args.boundary), day(args.end)))
     elif args.command == "errors":
         print(report.errors(args.set).read_text(encoding="utf-8"))
-    elif args.command == "repeat":
-        count = labels.make_repeat(report.LABELS / args.set)
-        print(f"для повторной разметки выбрано {count} пар, набор {args.set}-repeat")
     elif args.command == "agreement":
-        found = labels.agreement(report.LABELS / args.set, args.other)
-        print(f"пар: {found['pairs']}, каппа с квадратичными весами: {found['kappa_quadratic']:.3f}, "
-              f"простая каппа: {found['kappa']:.3f}, совпадений: {found['same']:.0%}")
+        try:
+            print(report.agreement(args.set).read_text(encoding="utf-8"))
+        except ValueError as error:
+            parser.error(str(error))
     elif args.command == "judge":
         print(judge_labels(args.set))
     elif args.command == "train":

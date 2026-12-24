@@ -13,15 +13,16 @@ def load_window(conn: sqlite3.Connection, start: datetime, end: datetime) -> lis
     """Новости с первой публикацией в [start, end), по времени. Новость – группа повторов: текст и ссылка берутся из
     главной записи, время – по первой записи группы, а число лент считается только по записям до `end`. Так лента
     на момент `end` не знает о повторах, вышедших позже."""
+    # главная запись не раньше первой записи группы, поэтому все, что вышло до start, отсекается индексом по времени
     rows = conn.execute(
         """
         SELECT * FROM (
             SELECT i.*, COALESCE(g.first_seen, i.published_at, i.fetched_at) AS first_seen
             FROM news_items i LEFT JOIN news_groups g ON g.id = i.group_id
-            WHERE i.group_id IS NULL OR g.main_item_id = i.id)
+            WHERE COALESCE(i.published_at, i.fetched_at) >= ? AND (i.group_id IS NULL OR g.main_item_id = i.id))
         WHERE first_seen >= ? AND first_seen < ?
         """,
-        (start.isoformat(), end.isoformat())).fetchall()
+        (start.isoformat(), start.isoformat(), end.isoformat())).fetchall()
     members = {}
     groups = [row["group_id"] for row in rows if row["group_id"]]
     for chunk in range(0, len(groups), 500):

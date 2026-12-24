@@ -1,0 +1,35 @@
+# Сервис и сборщик новостей. Языковая модель работает снаружи, на самом компьютере: в Docker на Mac она не видит GPU.
+#   docker compose up --build                        без модели
+#   LLM_BACKEND=openai docker compose up --build     с Ollama, запущенной на этом компьютере
+x-app: &app
+  build: .
+  image: news-ranking
+  restart: unless-stopped
+  environment:
+    LLM_BACKEND: ${LLM_BACKEND:-off}
+    LLM_BASE_URL: ${DOCKER_LLM_BASE_URL:-http://host.docker.internal:11434/v1}   # localhost из .env здесь не подходит
+    LLM_MODEL: ${LLM_MODEL:-qwen2.5:14b-instruct}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    EMBED_MODEL: ${EMBED_MODEL:-}
+    CHECKO_API_KEY: ${CHECKO_API_KEY:-}
+  extra_hosts:
+    - host.docker.internal:host-gateway
+  volumes:
+    - storage:/storage
+
+services:
+  web:
+    <<: *app
+    ports:
+      - 127.0.0.1:8000:8000      # только с этого компьютера: входа и прав в сервисе нет
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as r; r.urlopen('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+  collector:
+    <<: *app
+    command: [python, -m, backend.news.collect, --every, "10"]
+
+volumes:
+  storage:

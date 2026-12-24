@@ -1,13 +1,14 @@
 """Поиск компании по названию или ИНН в открытых сервисах ФНС, без ключей и регистрации.
 
-Сначала ГИР БО (`bo.nalog.gov.ru`, бухгалтерская отчетность): там есть код ОКВЭД, по нему сервис узнает отрасль.
-Компаний с закрытой отчетностью в нем нет, для них берется ЕГРЮЛ (`egrul.nalog.ru`): название и регион, а код
-ОКВЭД пользователь вводит сам.
+В ГИР БО (`bo.nalog.gov.ru`, бухгалтерская отчетность) есть код ОКВЭД, по нему сервис узнает отрасль. Компаний с
+закрытой отчетностью в нем нет, для них берется ЕГРЮЛ (`egrul.nalog.ru`): название и регион, а сферу деятельности
+пользователь выбирает сам.
 """
 
 import re
 import time
 from dataclasses import dataclass
+from functools import partial
 
 import httpx
 
@@ -15,11 +16,14 @@ from backend import vocabulary
 
 BFO = "https://bo.nalog.gov.ru"
 EGRUL = "https://egrul.nalog.ru"
-LIMIT = 10
+ROWS = 20                                             # строк в ответе каждого реестра
+LIMIT = 10                                            # строк в ответе сервиса
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; news-ranking research)", "Accept": "application/json"}
-FORMS = re.compile(r"^(?:(?:ООО|ПАО|ОАО|ЗАО|НАО|АО|ФГУП|ГУП|МУП)\s+)?(?:(?:ТД|КЗ|УК|ГК|ГМК|НПО|НПП|НПК|ПО|ПКФ|АК)\s+"
-                   r"(?=\S{4}))?")
+FORMS = re.compile(r"^(?:(?:(?:МК)?(?:ООО|ПАО|АО)|ОАО|ЗАО|НАО|ФГУП|ГУП|МУП)\s+)?"
+                   r"(?:(?:ТД|КЗ|УК|ГК|ГМК|НПО|НПП|НПК|ПО|ПКФ|АК)\s+(?=\S{4}))?")
 COMMON = {"республика", "область", "край", "автономная", "народная", "федеральная", "территория"}
+LATER = "Повторите через несколько минут или введите данные вручную."
+_seen: dict[str, "Record"] = {}                       # найденное в поиске: при выборе компании реестр не спрашивается
 
 
 class RegistryError(RuntimeError):
@@ -58,7 +62,7 @@ def _plain(text: str | None) -> str:
 
 
 def _from_bfo(http: httpx.Client, query: str) -> list[Record]:
-    answer = http.get(f"{BFO}/advanced-search/organizations/search", params={"query": query, "page": 0, "size": LIMIT})
+    answer = http.get(f"{BFO}/advanced-search/organizations/search", params={"query": query, "page": 0, "size": ROWS})
     return [Record(_plain(row["inn"]), _plain(row["shortName"]), region_of(row.get("region") or ""),
                    row.get("statusCode") == "ACTIVE", row.get("okved2") or "",
                    url=f"{BFO}/organizations-card/{row['id']}")
@@ -66,33 +70,56 @@ def _from_bfo(http: httpx.Client, query: str) -> list[Record]:
 
 
 def _from_egrul(http: httpx.Client, query: str) -> list[Record]:
-    asked = http.post(EGRUL, data={"query": query}).raise_for_status().json()
-    if asked.get("captchaRequired"):
-        raise RegistryError("ЕГРЮЛ просит подтвердить, что запрос делает человек. Повторите позже или введите данные "
-                            "вручную.")
+    answer = http.post(EGRUL, data={"query": query})
+    if "captchaSearch" in answer.text:                # так сервис отвечает после десятка запросов подряд
+        raise RegistryError(f"ЕГРЮЛ временно ограничил число запросов. {LATER}")
+    asked = answer.raise_for_status().json()
     for _ in range(10):                               # ответ готовится, до этого сервис возвращает status = wait
         found = http.get(f"{EGRUL}/search-result/{asked['t']}").raise_for_status().json()
         if "rows" in found:
             return [Record(row["i"], row.get("c") or row["n"], region_of(row.get("rn", "")), "e" not in row)
-                    for row in found["rows"][:LIMIT] if row.get("k") == "ul" and row.get("i")]
+                    for row in found["rows"] if row.get("k") == "ul" and row.get("i")]
         time.sleep(0.5)
-    raise RegistryError("ЕГРЮЛ не ответил. Повторите позже.")
+    raise RegistryError(f"ЕГРЮЛ не ответил. {LATER}")
 
 
-def search(query: str, http: httpx.Client | None = None) -> list[Record]:
-    """Компании по названию или ИНН, действующие сверху."""
-    http = http or httpx.Client(headers=HEADERS, timeout=15, follow_redirects=True)
-    try:
-        found = _from_bfo(http, query) or _from_egrul(http, query)
-    except (httpx.HTTPError, KeyError, ValueError) as error:
-        raise RegistryError("Реестр ФНС не отвечает. Повторите позже или введите данные вручную.") from error
-    return sorted(found, key=lambda record: not record.active)
+BEST = (False, False, False, 0)                       # действующее ПАО с точным названием
+
+
+def _order(asked: str, one: Record) -> tuple:
+    """Действующие компании выше закрытых, точное название выше похожего, дальше по форме: ПАО, АО, ООО, остальные."""
+    name, form = tidy(one.title).lower(), one.title.partition(" ")[0].upper().removeprefix("МК")
+    return not one.active, name != asked, asked not in name, ("ПАО", "АО", "ООО", form).index(form)
+
+
+def search(query: str, http: httpx.Client | None = None) -> tuple[list[Record], bool]:
+    """Компании по названию или ИНН и признак, что ответили все реестры. Последний запрос – с формой ПАО: без нее
+    крупная компания теряется среди одноименных и закрытых фирм."""
+    http = http or httpx.Client(headers=HEADERS, timeout=8, follow_redirects=True)
+    name = tidy(query)
+    order = partial(_order, name.lower())
+    places = [(_from_bfo, query), (_from_egrul, query), (_from_egrul, f"ПАО {name}")]
+    found, problem = {}, None
+    for source, text in places[:2] if query.isdigit() else places:
+        if query in found or any(order(one) == BEST for one in found.values()):
+            break                                     # нашлась компания с этим ИНН или ПАО с этим названием
+        try:
+            for one in source(http, text):
+                found.setdefault(one.inn, one)        # запись ГИР БО важнее: в ней есть ОКВЭД
+        except RegistryError as error:
+            problem = error
+        except (httpx.HTTPError, KeyError, ValueError):
+            problem = RegistryError(f"Реестр ФНС не отвечает. {LATER}")
+    if problem and not found:
+        raise problem
+    _seen.update(found)
+    return sorted(found.values(), key=order)[:LIMIT], problem is None
 
 
 def record(inn: str, http: httpx.Client | None = None) -> Record | None:
     """Запись одной компании вместе с названием ее вида деятельности."""
-    http = http or httpx.Client(headers=HEADERS, timeout=15, follow_redirects=True)
-    found = next((one for one in search(inn, http) if one.inn == inn), None)
+    http = http or httpx.Client(headers=HEADERS, timeout=8, follow_redirects=True)
+    found = _seen.get(inn) or next((one for one in search(inn, http)[0] if one.inn == inn), None)
     if found and found.okved:
         try:
             card = http.get(found.url.replace("/organizations-card/", "/nbo/organizations/")).raise_for_status().json()

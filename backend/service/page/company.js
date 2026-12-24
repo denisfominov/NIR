@@ -7,8 +7,8 @@ const GROUPS = {products: ["Продукция", "Что компания про
                 customers: ["Покупатели", "Кто у нее покупает."],
                 suppliers: ["Поставщики", "У кого закупает."]};
 const params = new URLSearchParams(location.search);
-const USER = "user", split = text => text.split(",").map(part => part.trim()).filter(Boolean);
-let options, profile;
+const USER = "user", INDUSTRY = "industry", split = text => text.split(",").map(part => part.trim()).filter(Boolean);
+let options, profile, usual;                          // usual – темы, типичные для выбранной сферы деятельности
 
 async function open() {
   if (params.has("id")) {
@@ -24,8 +24,8 @@ async function open() {
   $("note").textContent = "Загружаю сведения из реестра ФНС…";
   const {ok, body} = await api("/api/draft/" + encodeURIComponent(params.get("inn")));
   if (!ok) return fail(body.detail);
-  $("note").textContent = "Название, вид деятельности и регион взяты из реестра ФНС, темы – по отрасли. Проверьте их " +
-    "и добавьте продукцию и сырье: без них сервис находит в основном общие новости.";
+  $("note").textContent = "Название, вид деятельности и регион взяты из реестра ФНС. Темы, сырье, покупатели и " +
+    "поставщики подставлены по отрасли, проверьте их. Продукцию можно взять с сайта компании, сервис сейчас его ищет.";
   return body;
 }
 
@@ -45,6 +45,7 @@ function fill() {
     const own = o === field && fits(o);
     return `<option value="${own ? profile.okved : o.codes[0]}" ${own ? "selected" : ""}>${esc(o.name)}</option>`;
   }).join("");
+  usual = typical();
   $("region").innerHTML = `<option value="">не указан</option>` +
     options.regions.map(name => `<option>${esc(name)}</option>`).join("");
   $("region").value = profile.region || "";
@@ -52,16 +53,66 @@ function fill() {
     <span>${title}</span><table class="facts">
     <thead><tr><th>${about}</th><th>Какие слова искать, через запятую</th><th></th></tr></thead>
     <tbody id="${group}"></tbody>
-    <tfoot><tr><td><button type="button" class="link" data-group="${group}">Добавить строку</button></td></tr></tfoot>
+    <tfoot><tr><td><button type="button" class="link" data-group="${group}">Добавить строку</button></td>
+    <td><select data-ready="${group}" aria-label="Готовые значения: ${title}"></select></td></tr></tfoot>
     </table></div>`).join("");
   for (const group in GROUPS) (profile[group] || []).forEach(fact => addRow(group, fact));
   profile.chosen = {topics: profile.topics.map(topic => topic.key), countries: profile.countries || [],
                     operating_regions: profile.operating_regions || []};
+  pickers();
+  sources();
+  check();
+}
+
+const byName = (a, b) => a.localeCompare(b, "ru");
+
+// готовые значения группы по алфавиту, кроме тех, что уже есть в профиле. Если значение есть у нескольких сфер, слова для
+// поиска берутся из сферы компании
+function ready(group) {
+  const list = document.querySelector(`[data-ready="${group}"]`), own = options.okved[$("okved").selectedIndex - 1]?.facts;
+  const used = new Set(rows(group).map(row => read(row).value.toLowerCase())), found = new Map();
+  const fields = group === "markets" ? [options.markets]
+    : [options.facts[own], ...Object.values(options.facts)].map(field => field?.[group] ?? []);
+  for (const fact of [...fields, options.added[group]].flat()) {
+    const key = fact.value.toLowerCase();
+    if (!used.has(key) && !found.has(key)) found.set(key, fact);
+  }
+  const facts = [...found.values()].sort((a, b) => byName(a.value, b.value));
+  list.innerHTML = `<option value="">выбрать из готовых…</option>` +
+    facts.map((fact, i) => `<option value="${i}">${esc(fact.value)}</option>`).join("");
+  list.onchange = () => {
+    // значение выбрал пользователь, поэтому при смене сферы и чтении сайта оно остается
+    addRow(group, {...facts[list.value], picked: true});
+    check();
+  };
+}
+
+// подставленное по отрасли, чего пользователь не выбирал и не менял
+const guessed = row => row.fact.source === INDUSTRY && !row.fact.picked && read(row).source === INDUSTRY;
+
+const typical = () => options.okved[$("okved").selectedIndex - 1]?.topics ?? [];
+// вместе со сферой меняются ее типичные темы и описание из реестра, остальное остается
+$("okved").onchange = async () => {
+  const {chosen} = profile, now = typical();
+  chosen.topics = [...new Set([...chosen.topics.filter(topic => !usual.includes(topic) || now.includes(topic)),
+                               ...now.filter(topic => !usual.includes(topic))])];
+  usual = now;
+  if (params.has("inn") && $("description").value === profile.description) $("description").value = "";
+  picker("topics", options.topics);
+  if (!params.has("id") && $("okved").value) {
+    const {ok, body} = await api("/api/typical?okved=" + $("okved").value);
+    if (ok) for (const group in body) {
+      rows(group).filter(guessed).forEach(row => row.remove());
+      if (!rows(group).length) body[group].forEach(fact => addRow(group, fact));
+    }
+  }
+  check();
+};
+
+function pickers() {
   picker("topics", options.topics);
   picker("operating_regions", Object.fromEntries(options.regions.map(name => [name, name])));
   picker("countries", options.countries);
-  sources();
-  check();
 }
 
 // выбранное из словаря, у каждого значения кнопка «убрать», и список, из которого можно добавить еще
@@ -69,7 +120,7 @@ function picker(id, all) {
   const chosen = profile.chosen[id];
   $(id).innerHTML = `<div class="chosen">${chosen.map((value, i) => `<span>${esc(all[value])}<button type="button"
     data-i="${i}" title="Убрать">×</button></span>`).join("")}</div><select><option value="">добавить…</option>
-    ${Object.entries(all).filter(([value]) => !chosen.includes(value)).map(([value, name]) =>
+    ${Object.entries(all).filter(([value]) => !chosen.includes(value)).sort((a, b) => byName(a[1], b[1])).map(([value, name]) =>
       `<option value="${esc(value)}">${esc(name)}</option>`).join("")}</select>`;
   $(id).onclick = event => {
     if (event.target.dataset.i) { chosen.splice(event.target.dataset.i, 1); picker(id, all); }
@@ -83,7 +134,7 @@ function addRow(group, fact = {value: "", terms: []}) {
   const area = text => `<textarea rows="${Math.ceil(text.length / 38) || 1}">${esc(text)}</textarea>`;
   row.innerHTML = `<td>${area(fact.value)}</td><td>${area(fact.terms.join(", "))}</td><td></td>
     <td><button type="button" class="link">Убрать</button></td>`;
-  row.querySelector("button").onclick = () => row.remove();
+  row.querySelector("button").onclick = () => { row.remove(); ready(group); };
   row.onchange = check;
   $(group).append(row);
   return row;
@@ -97,46 +148,84 @@ $("groups").onclick = event => {
 function read(row) {
   const [value, words] = [...row.querySelectorAll("textarea")].map(field => field.value.trim());
   const terms = split(words).length || value.split(" ").length > 4 ? split(words) : [value];
-  return {value, terms, source: value === row.fact.value ? row.fact.source : USER};
+  return {value, terms, source: value === row.fact.value && !row.fact.picked ? row.fact.source : USER};
 }
 const rows = group => [...$(group).rows].filter(row => read(row).value);
 
-// сколько новостей за три дня находит каждая строка: слишком общие слова приведут в ленту чужие новости
+// сколько новостей за три дня находит каждая строка. Слишком общие слова сервис при сохранении уберет из поиска
 async function check() {
+  Object.keys(GROUPS).forEach(ready);
   const all = Object.keys(GROUPS).flatMap(rows);
   const {ok, body} = await api("/api/phrases", send({phrases: [...new Set(all.flatMap(row => read(row).terms))]}));
   if (ok) for (const row of all) {
     const {terms} = read(row), common = terms.filter(term => body.common.includes(term));
     const count = terms.reduce((sum, term) => sum + body.counts[term], 0);
     row.cells[2].className = common.length || !terms.length ? "warn" : "note";
-    row.cells[2].textContent = !terms.length ? "укажите слова для поиска" : common.length
-      ? `слишком общее: ${common.join(", ")}` : count ? `новостей: ${count}` : "пока не встречалось";
+    row.cells[2].textContent = !terms.length ? "укажите слова для поиска"
+      : common.length ? `слишком общее, в поиске не участвует: ${common.join(", ")}`
+      : (guessed(row) ? "типично для отрасли, " : read(row).source === "checko" ? "по данным Чекко, " : "") +
+        (count ? `новостей: ${count}` : "пока не встречалось");
   }
 }
 
+// накопленные при сборке профилей значения: лишнее пользователь убирает из списков
+function addedValues() {
+  const groups = Object.entries(GROUPS).filter(([group]) => options.added[group].length);
+  $("added-field").hidden = !groups.length;
+  $("added").innerHTML = groups.map(([group, [title]]) => `<h3>${title}</h3><div class="chosen">` +
+    options.added[group].map(fact => fact.value).sort(byName).map(value => `<span>${esc(value)}<button type="button"
+      data-part="${group}" data-value="${esc(value)}" title="Убрать из списков">×</button></span>`).join("") +
+    "</div>").join("");
+}
+$("added").onclick = async event => {
+  const {part, value} = event.target.dataset;
+  if (!part || !(await api("/api/ready/forget", send({group: part, value}))).ok) return;
+  await loadOptions();
+  ready(part);
+};
+
 function sources() {
   $("sources-field").hidden = !profile.sources.length;
-  $("sources").innerHTML = profile.sources.map(s =>
-    s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>` : esc(s.title)).join(", ");
+  $("sources").innerHTML = profile.sources.map(s => (s.url
+    ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a>` : esc(s.title)) +
+    ` <span class="note">на ${new Date(s.accessed).toLocaleDateString("ru")}</span>`).join(", ");
 }
 
+// многие сайты не отдают страницы программам, тогда текст о компании можно вставить в поле под адресом
+$("site").oninput = () => { $("text").value = ""; $("text").hidden = true; };
+const say = text => { $("site-note").textContent = text; };
 $("read").onclick = async () => {
-  const say = text => { $("site-note").textContent = text; };
-  const name = $("name").value.trim(), site = $("site").value.trim();
+  const offer = reason => {
+    $("text").hidden = false;
+    say(reason + " Откройте сайт в браузере, скопируйте текст о компании, вставьте его ниже и нажмите кнопку еще раз.");
+  };
+  const name = $("name").value.trim(), site = $("site").value.trim(), text = $("text").value.trim();
   if (!name || !site) return say("Укажите название и сайт.");
   $("read").disabled = true;
-  say("Модель читает сайт, это занимает одну-две минуты…");
-  const {ok, body} = await api("/api/site", send({name, site}));
+  say("Модель читает сайт, это занимает две-три минуты…");
+  const {ok, status, body} = await api("/api/site", send({name, site, text}));
   $("read").disabled = false;
+  if (status === 502) return offer(body.detail);
   if (!ok) return say(body.detail);
   const known = new Set(Object.keys(GROUPS).flatMap(rows).map(row => read(row).value.toLowerCase()));
   const facts = Object.entries(body.facts).flatMap(([group, list]) => list.map(fact => [group, fact]))
     .filter(([, fact]) => !known.has(fact.value.toLowerCase()));
+  // то, что компания пишет о себе, важнее предположений по отрасли
+  for (const group of new Set(facts.map(([group]) => group))) rows(group).filter(guessed).forEach(row => row.remove());
   facts.forEach(([group, fact]) => addRow(group, fact));
+  let added = facts.length;
+  for (const id of ["countries", "operating_regions"]) {
+    const fresh = body[id].filter(place => !profile.chosen[id].includes(place));
+    profile.chosen[id].push(...fresh);
+    added += fresh.length;
+  }
+  if (!added) return offer("В тексте не нашлось новых фактов.");
   profile.sources = [...profile.sources.filter(source => source.id !== body.source.id), body.source];
+  await loadOptions();                                // в списках появились значения с этого сайта
+  pickers();
   sources();
-  say(`Добавлено фактов: ${facts.length}, отброшено без подтверждения в тексте: ${body.dropped}. Просмотрите их и ` +
-    "уберите лишнее.");
+  say(`Добавлено фактов: ${added}, отброшено: ${body.dropped} (не подтверждены текстом или слишком общие). ` +
+    "Просмотрите их и уберите лишнее.");
   check();
 };
 
@@ -146,7 +235,8 @@ $("form").onsubmit = async event => {
   const {ok, body} = await api("/api/company/" + profile.id, send({...saved, ...chosen,
     name: $("name").value.trim(), aliases: split($("aliases").value), okved: $("okved").value,
     description: $("description").value.trim(), region: $("region").value,
-    topics: chosen.topics.map(key => reasons[key] ?? {key, reason: "указано пользователем", source: USER}),
+    topics: chosen.topics.map(key => reasons[key] ?? {key, source: USER,
+      reason: usual.includes(key) ? "типично для отрасли" : "указано пользователем"}),
     ...Object.fromEntries(Object.keys(GROUPS).map(group => [group, rows(group).map(read)]))}, "PUT"));
   if (ok) location.href = "feed.html?company=" + body.id;
   else $("problem").textContent = body.detail;
@@ -159,5 +249,24 @@ $("remove").onclick = async () => {
   else $("problem").textContent = body.detail;
 };
 
-[{body: options}, profile] = await Promise.all([api("/api/options"), open()]);
+// сайт новой компании сервис ищет сам. Если на нем есть ИНН компании, сразу читает, иначе адрес проверяет пользователь
+async function readSite() {
+  say("Ищу сайт компании…");
+  const {ok, body} = await api("/api/find-site?" + new URLSearchParams({name: profile.name, inn: profile.inn}));
+  if ($("site").value) return;                        // пользователь уже указал адрес
+  if (!ok || !body.site) return say("Сайт компании найти не удалось. Укажите адрес, и модель допишет факты с него.");
+  $("site").value = body.site;
+  if (body.sure) return $("read").click();
+  $("site-note").innerHTML = `Похоже, это сайт компании: <a href="${esc(body.site)}" target="_blank" rel="noopener">` +
+    "откройте</a> и проверьте. Если он верный, нажмите «Дополнить с сайта».";
+}
+
+async function loadOptions() {
+  options = (await api("/api/options")).body;
+  addedValues();
+}
+
+profile = await open();                               // сборка черновика тоже пополняет списки, поэтому они загружаются после
+if (profile) await loadOptions();
 if (profile) fill();
+if (profile && params.has("inn")) readSite();

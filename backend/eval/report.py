@@ -12,6 +12,8 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+
 from backend.config import REPO_ROOT
 from backend.eval import labels, metrics
 from backend.eval.slice import read_manifest, weeks
@@ -226,25 +228,6 @@ def format_gaps(manifest: dict) -> str:
             + (f" Часов без сбора по лентам: {by_feed}." if by_feed else ""))
 
 
-def format_cost(name: str) -> str:
-    """Таблица скорости по записи `pool`. Если пул еще не строился, таблицы нет."""
-    path = RESULTS / f"{name}-cost.json"
-    if not path.exists():
-        return ""
-    cost = json.loads(path.read_text(encoding="utf-8"))
-    model = cost.pop("_model", None)
-    lines = ["| Метод | секунд на ленту | запросов к модели на ленту |", "|---|---|---|"]
-    for method, row in cost.items():
-        requests = f"{row['requests_per_feed']:.1f}" if "requests_per_feed" in row else "–"
-        lines.append(f"| {method} | {row['seconds_per_feed']:.3f} | {requests} |")
-    note = ""
-    if model:
-        full = max(row.get("requests_per_feed", 0) for row in cost.values()) * model["seconds_per_request"]
-        note = (f"\n\nМодель {model['model']}: {model['requests']} запросов, еще {model['from_cache']} взяты из кэша, "
-                f"{model['seconds_per_request']:.1f} с на запрос. Без кэша M4 заняла бы {full:.0f} с на ленту.")
-    return "## Время\n\nИзмерено при построении пула, на этом компьютере.\n\n" + "\n".join(lines) + note + "\n\n"
-
-
 KIND_NAMES = {"name": "компания", "term": "продукт или сырье", "topic": "тема", "industry": "отрасль",
               "geo": "география"}
 SOURCES = {"both": "M3 и BM25", "m3": "только M3", "bm25": "только BM25"}
@@ -287,11 +270,64 @@ def write(name: str) -> Path:
             f"## Абляция\n\n{format_ablation(runs, judged)}\n\n"
             f"## Компании, которых называют часто и редко\n\n"
             f"{format_groups(table, {cid: len(ids) for cid, ids in runs['named'].items()})}\n\n"
-            f"{format_cost(name)}{format_links(runs['m4'])}")
+            f"{format_links(runs['m4'])}")
     if runs["m5"]:
         text += f"\n## M5: обучение на dev\n\n{runs['m5']}"
     path = RESULTS / f"{name}.md"
     path.write_text(text, encoding="utf-8")
+    return path
+
+
+def format_methods_by_human(name: str, pairs: list[tuple[str, str, int, int]]) -> str:
+    """Средняя оценка человека и судьи у новостей из первой десятки каждого метода: видно, не завышает ли судья оценки
+    какому-то методу. Сравнивать по ней сами методы нельзя, на метод приходится всего 15–30 пар."""
+    ranked = read_runs(name)["methods"]
+    lines = ["Новости выборки, которые метод поставил в первую десятку:\n",
+             "| Метод | новостей | средняя оценка человека | средняя оценка судьи |", "|---" * 4 + "|"]
+    for method in next(iter(ranked.values())):
+        shown = {(cid, news_id) for (cid, _), feed in ranked.items() for news_id in feed[method]}
+        grades = [(judged, human) for cid, news_id, judged, human in pairs if (cid, news_id) in shown]
+        if grades:
+            judged, human = map(_mean, zip(*grades))
+            lines.append(f"| {method} | {len(grades)} | {human:.2f} | {judged:.2f} |")
+    return "\n".join(lines)
+
+
+def agreement(name: str, draws: int = 2000) -> Path:
+    """Согласие судьи с человеком на выборке проверки: каппа Коэна, ее 95% интервал (бутстреп по компаниям, как у
+    метрик), таблица оценок, средние оценки по методам и заголовки пар, где оценки разошлись на 2 и больше."""
+    pairs = labels.judge_and_human(LABELS / name)
+    if not pairs:
+        raise ValueError(f"в data/labels/{name}-check нет оценок человека")
+    by_company = {}
+    for cid, _, judged, human in pairs:
+        by_company.setdefault(cid, []).append((judged, human))
+    groups, rng = list(by_company.values()), np.random.default_rng(0)
+
+    def kappa(chosen, quadratic=True):
+        return labels.cohen_kappa(*zip(*(pair for i in chosen for pair in groups[i])), quadratic=quadratic)
+
+    everyone, border = range(len(groups)), metrics.RELEVANT_FROM
+    low, high = np.percentile([kappa(rng.integers(len(groups), size=len(groups))) for _ in range(draws)], [2.5, 97.5])
+    judged, human = zip(*(pair for group in groups for pair in group))
+    counts = Counter(zip(judged, human))
+    titles = {item["id"]: item["title"] for item in read_manifest(SLICES / f"{name}.json")["items"]}
+    lines = [f"# Согласие судьи и человека: {name}\n",
+             f"Пар: {len(pairs)}, компаний: {len(groups)}. Каппа с квадратичными весами "
+             f"{kappa(everyone):.2f}, 95% интервал {low:.2f}–{high:.2f}, простая каппа "
+             f"{kappa(everyone, quadratic=False):.2f}. Оценки совпали у "
+             f"{sum(a == b for a, b in zip(judged, human)) / len(pairs):.0%} пар, ответ «важна или нет» (граница "
+             f"{border}) – у {sum((a >= border) == (b >= border) for a, b in zip(judged, human)) / len(pairs):.0%}.\n",
+             "| Судья \\ человек | " + " | ".join(map(str, labels.GRADES)) + " |", "|---" * 5 + "|"]
+    lines += [f"| {a} | " + " | ".join(str(counts[a, b]) for b in labels.GRADES) + " |" for a in labels.GRADES]
+    if (RESULTS / f"{name}-runs.json").exists():
+        lines.append("\n" + format_methods_by_human(name, pairs))
+    lines.append("\nРасхождения на 2 и больше:\n")
+    lines += [f"- {cid}, судья {a}, человек {b}: {titles.get(news_id, news_id)}" for cid, news_id, a, b in pairs
+              if abs(a - b) >= 2] or ["нет"]
+    RESULTS.mkdir(exist_ok=True)
+    path = RESULTS / f"{name}-agreement.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 

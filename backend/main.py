@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 from backend.company import store
 from backend.config import get_settings
-from backend.llm.client import LLMUnavailable, OffClient, make_client
+from backend.llm.client import MODEL_OFF, LLMUnavailable, make_client
 from backend.match import impact
 from backend.news import fulltext, translate
 from backend.news.store import connect, members
@@ -31,7 +31,6 @@ from backend.service import companies, digest, feed, feedback, icons, jobs, trai
 from backend.service.companies import company_or_404
 
 PAGES = Path(__file__).parent / "service" / "page"
-MODEL_OFF = "Языковая модель выключена в настройках сервиса (LLM_BACKEND=off)."
 FRESH = 600                # секунд: лента «на сейчас» в M4 и M5 считается заново не чаще, чем собираются новости
 
 
@@ -115,7 +114,8 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(72
         if job.error:
             raise HTTPException(503, f"лента не построилась: {job.error}")
         if job.result is None:
-            return JSONResponse({"pending": True, "done": job.done, "total": job.total}, status_code=202)
+            return JSONResponse({"pending": True, "done": job.done, "total": job.total, "ahead": jobs.ahead(job)},
+                                status_code=202)
         found = job.result
     return feed.page(found, company_id, k, taught=not query and method != "learned")
 
@@ -129,11 +129,8 @@ def news_impact(company_id: str, news_id: str):
         if row is None:
             raise HTTPException(404, "нет такой новости")
         item = translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
-    client = make_client()
-    if isinstance(client, OffClient):
-        raise HTTPException(503, MODEL_OFF)
     try:
-        found = impact.assess(client, company, item)
+        found = impact.assess(make_client(), company, item)
     except LLMUnavailable as error:
         raise HTTPException(503, str(error)) from error
     return {name: text if name == "quote" else feed.plain(text) for name, text in found.items()}
@@ -176,14 +173,14 @@ def training_status():
 
 @app.post("/api/train", status_code=202)
 def train_on_marks():
-    """Дообучает M5 сервиса на разметке dev и отметках пользователя. Около полуминуты: признаки считаются по окну
-    каждой отметки. После обучения режим «learned» берет новую модель."""
+    """Дообучает M5 сервиса на разметке dev и отметках пользователя. До полуминуты: признаки отметок считаются по
+    их лентам. После обучения режим «learned» берет новую модель."""
     with closing(feedback.connect()) as saved:
         marks = len(feedback.marks(saved))
     if not marks:                                     # отметки сняты: лента возвращается к модели эксперимента
         training.model_path().unlink(missing_ok=True)
-        raise HTTPException(400, "Отметок пока нет. Отметьте несколько новостей кнопками «Полезно», «Средне», "
-                                 "«Неважно» и повторите.")
+        raise HTTPException(400, "Отметок пока нет. Отметьте несколько новостей кнопками «полезно», «средне», "
+                                 "«неважно» и повторите.")
     return training.start(marks)
 
 

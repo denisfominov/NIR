@@ -83,8 +83,14 @@ async function showProfile() {
   names = {name: "название компании", industry: "отрасль"};
   Object.values(groups).flat().forEach(f => { names[f.key] = f.text; });
   const fact = f => `<button class="fact" data-fact="${esc(f.key)}"><span>${esc(f.text)}</span><i></i><b></b></button>`;
+  const bare = ![p.products, p.inputs, p.markets, p.customers, p.suppliers].some(list => list.length);
   $("profile").innerHTML = `<h1>${esc(p.name)}</h1><p class="note">${esc(p.industry)}</p><p>${esc(p.description)}</p>
-    <p><a href="company.html?id=${esc(company)}">Изменить профиль</a></p>
+    ${bare ? "<p>Пока известны только отрасль и темы, поэтому в ленте много общих новостей. Добавьте в профиль " +
+      "продукцию, сырье и рынки.</p>" : ""}
+    <p><a href="company.html?id=${esc(company)}">Изменить профиль</a>
+    <span class="note">проверен ${new Date(p.checked).toLocaleDateString("ru")}</span></p>
+    ${p.old ? `<p class="warn">Профиль не проверяли больше полугода. Откройте его, исправьте устаревшее и сохраните.</p>`
+      : ""}
     <p class="note">Ниже факты, по которым ищутся новости, справа – сколько новостей ленты связано с каждым. Нажмите на
     факт, чтобы оставить только их.</p>
     ${Object.entries(groups).filter(([, list]) => list.length).map(([title, list]) =>
@@ -148,10 +154,14 @@ async function load() {
   $("feed").innerHTML = "";
   $("summary").textContent = "Загружаю новости…";
   const get = () => api(`/api/feed/${company}?${query}`);
-  let answer = await get();
-  while (answer.status === 202 && request === last) {  // долгий расчет идет на сервере в фоне
-    const {done, total} = answer.body;
-    $("summary").innerHTML = (state.method === "links" ? "Модель читает новости" : "Готовлю новости к сравнению")
+  let answer = await get(), lost = 0;
+  // долгий расчет идет на сервере в фоне. Если сервер перезапускают, страница минуту ждет его и продолжает
+  while ((answer.status === 202 || lost && !answer.status && lost < 30) && request === last) {
+    lost = answer.status ? 1 : lost + 1;
+    const {done, total, ahead} = answer.body;
+    if (!answer.status) $("summary").textContent = "Сервер не отвечает, жду его…";
+    else if (ahead) $("summary").textContent = `Расчет в очереди, перед ним: ${ahead}.`;
+    else $("summary").innerHTML = (state.method === "links" ? "Модель читает новости" : "Готовлю новости к сравнению")
       + (total ? `: ${done} из ${total} <progress max="${total}" value="${done}"></progress>` : "…")
       + " При повторном открытии лента появится сразу.";
     await pause(2000);
@@ -234,8 +244,10 @@ function underline(text, why) {
 function news(n) {
   const link = (url, html) => url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${html}</a>` : html;
   const outlets = n.outlets.map(outlet => link(outlet.url, esc(outlet.name))).join(", ");
-  const reason = w => `<li>${w.fact === "name" ? "" : esc(short(w.reason)) + ": "}«${esc(w.quote)}»${
-    w.why ? ". " + esc(w.why) : ""}</li>`;
+  // если фразы нет в заголовке и анонсе, показывается место статьи, где она встретилась
+  const quote = w => w.place ? `в статье «${underline(w.place, [w])}»` : `«${esc(w.quote)}»`;
+  const reason = w => `<li>${w.fact === "name" ? "" : esc(short(w.reason)) + ": "}${quote(w)}${
+    w.why ? ". " + esc(w.why[0].toUpperCase() + w.why.slice(1)) : ""}</li>`;
   const asked = impacts[key(n)] || notes[key(n)];
   return `<div class="news ${n.grade === "useless" ? "off" : ""}" data-id="${esc(n.id)}">
     <div class="place">${n.rank}</div>
@@ -303,12 +315,12 @@ digestActions({
     ` за ${{24: "сутки", 72: "3 дня", 168: "неделю"}[state.hours]} на ${time(feedAt)}`}),
 });
 
-// обучение идет на сервере в фоне около полуминуты, страница ждет и сообщает результат
+// обучение идет на сервере в фоне до полуминуты, страница ждет и сообщает результат
 async function train() {
   const note = text => { if ($("train-note")) $("train-note").textContent = text; };
   let {ok, body: job} = await api("/api/train", {method: "POST"});
   while (ok && job.state === "running") {
-    note("Идет обучение, около полуминуты…");
+    note("Идет обучение, до полуминуты…");
     await pause(2000);
     ({ok, body: job} = await api("/api/train"));
   }

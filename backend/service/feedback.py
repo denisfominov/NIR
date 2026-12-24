@@ -20,18 +20,21 @@ import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
 
+from backend import db
 from backend.config import get_settings
 
 GRADES = {"useful": 1.0, "medium": 0.5, "useless": 0.0}
 PRIOR = 3          # на каждом факте как будто уже стоят три отметки «средне», поэтому одна отметка меняет вес немного
-SCHEMA = """CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT, grade TEXT, facts TEXT, at TEXT,
-            hours INTEGER, created_at TEXT, PRIMARY KEY (company_id, news_id))"""
+MIGRATIONS = ["""CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT, grade TEXT, facts TEXT, at TEXT,
+            hours INTEGER, created_at TEXT, PRIMARY KEY (company_id, news_id))""",
+              # готовые значения формы профиля, см. ready.py. `key` – значение в начальной форме
+              """CREATE TABLE ready_values (part TEXT, key TEXT, value TEXT, terms TEXT, created_at TEXT,
+            PRIMARY KEY (part, key))"""]
 
 
 def connect(path=None) -> sqlite3.Connection:
-    conn = sqlite3.connect(path or get_settings().news_db_path.with_name("feedback.db"), timeout=60)
+    conn = db.connect(path or get_settings().news_db_path.with_name("feedback.db"), MIGRATIONS)
     conn.row_factory = sqlite3.Row
-    conn.execute(SCHEMA)
     return conn
 
 

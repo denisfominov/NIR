@@ -2,15 +2,16 @@ import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from backend.company.schema import CompanyProfile
-from backend.eval import m5, report, run, sensitivity
+from backend.eval import m5, report, run, sensitivity, speed
 from backend.eval.labels import add_to_label_file, read_rows, set_label
 from backend.eval.slice import load_set
 from backend.match import learned
 from backend.news.store import connect, regroup, save_items
-from backend.service import feedback, training
+from backend.service import feed, feedback, training
 
 
 def at(day, hour=12):
@@ -111,10 +112,21 @@ def test_report_with_model_adds_m4_and_link_stats(setup):
     assert float(m4.split("|")[2]) > 0 and "| M4 без проверки цитат" in text and "| прямой выбор LLM |" in text
     assert "Модель: fake" in text and "| цитаты нет в тексте | 1 |" in text
     assert "продукт или сырье 1" in text and "| M3 и BM25 | 2 | 1 |" in text
-    # время записано при построении пула: на ленту одна неделя, M4 спросил модель о каждом кандидате
-    assert "## Время" in text and "| M4 связи LLM | " in text.split("## Время")[1]
     assert "| запрос мониторинга |" in text
     assert "Перерывы в сборе дольше 45 минут" in text
+
+
+def test_speed_is_measured_for_service_methods_and_model(setup, monkeypatch):
+    db, _ = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    for module in (speed, feed):
+        monkeypatch.setattr(module, "connect", lambda: connect(db))
+    monkeypatch.setattr(speed, "load_profiles", lambda: {"fert": COMPANY})
+    monkeypatch.setattr(speed, "make_client", lambda: SimpleNamespace(client=Model(), model="fake"))
+    monkeypatch.setattr(speed.dense, "make_embedder", lambda: None)
+    text = speed.measure(requests=2, db=db)
+    assert "| лента за 3 дня, новостей 2 |" in text and "| M3 профиль |" in text
+    assert "| M4, связи одной новости |" in text and "глубина 10 – 2 запросов" in text
 
 
 def test_pool_takes_first_news_of_methods_and_of_ablation(setup, monkeypatch):
@@ -124,13 +136,6 @@ def test_pool_takes_first_news_of_methods_and_of_ablation(setup, monkeypatch):
     monkeypatch.setattr(run, "ablation", lambda client: {"вариант": lambda company, items, now, k: ["n3"]})
     assert run.pool_set("dev", depth=1, db=db) == {"fert": 2}
     assert {row["news_id"] for row in read_rows(root / "labels" / "dev" / "fert.csv")} == {"n1", "n3"}
-
-
-def test_cost_is_kept_from_the_run_that_asked_the_model(setup):
-    first, repeated = (SimpleNamespace(model="m", calls=calls, hits=5 - calls, seconds=8.0 * calls) for calls in (5, 0))
-    path = run.write_cost("dev", {"M4": None}, {"M4": 40.0}, 1, first)
-    run.write_cost("dev", {"M4": None}, {"M4": 0.1}, 1, repeated)         # ответы из кэша, время ничего не значит
-    assert json.loads(path.read_text(encoding="utf-8"))["M4"]["seconds_per_feed"] == 40.0
 
 
 def test_metrics_are_averaged_per_company_before_the_interval():
@@ -207,6 +212,8 @@ def test_m5_is_saved_and_reused_for_test(setup, monkeypatch, capsys):
     monkeypatch.setattr(learned, "train", lambda X, y, groups: trained.append(len(y)) or "model")
     assert m5.trained(db) == "model" and m5.trained(db) == "model"
     assert trained == [3]                                   # второй раз модель взята из results/m5.pkl
+    (X, y, groups), saved = m5.training_data(db), m5.saved_data()       # та же выборка лежит в файле репозитория
+    assert np.allclose(X, saved[0], atol=1e-5) and list(y) == list(saved[1]) and groups == saved[2]
     set_label(path, "n3", 1)
     assert m5.trained(db) == "model" and "разметка dev изменилась" in capsys.readouterr().out
 
@@ -247,6 +254,41 @@ def test_marks_become_training_rows(setup, monkeypatch):
     X, y, groups = training.feedback_data(db)
     assert X.shape == (4, len(learned.FEATURES)) and groups == ["fert"] * 4
     assert sorted([sum(y[:2]), sum(y[2:])]) == [1, 2]                    # «средне» – одна строка из двух важная
+
+
+def test_agreement_of_judge_and_human(setup):
+    db, root = setup
+    run.make_slices(at(15, 0), at(19, 0), at(22, 0), db)
+    for folder, grades in (("dev", (3, 1, 0)), ("dev-check", (3, 1, 2))):
+        path = root / "labels" / folder / "fert.csv"
+        add_to_label_file(path, ["n1", "n2", "n3"])
+        for news_id, grade in zip(("n1", "n2", "n3"), grades):
+            set_label(path, news_id, grade)
+    report.RESULTS.mkdir(exist_ok=True)
+    runs = {"methods": {"fert/2026-12-19": {"M3 профиль": "n1 n2", "M1 BM25": "n3 n4"}}, "ablation": {}, "named": {}}
+    (report.RESULTS / "dev-runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    text = report.agreement("dev").read_text(encoding="utf-8")
+    assert "Пар: 3, компаний: 1." in text and "совпали у 67% пар" in text and "| 0 | 0 | 0 | 1 | 0 |" in text
+    assert text.count("- fert, судья") == 1 and "- fert, судья 0, человек 2: " in text
+    assert "| M3 профиль | 2 | 2.00 | 2.00 |" in text and "| M1 BM25 | 1 | 2.00 | 0.00 |" in text
+    with pytest.raises(SystemExit):                                      # человек еще не размечал
+        run.main(["agreement", "--set", "test"])
+
+
+def test_service_model_learns_from_saved_dev_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, "RESULTS", tmp_path)
+    monkeypatch.setattr(training, "model_path", lambda: tmp_path / "m5-service.pkl")
+    monkeypatch.setattr(training, "feedback_data", lambda db, embedder: (np.ones((2, len(learned.FEATURES))),
+                                                                         np.array([1, 0]), ["fert"] * 2))
+    monkeypatch.setattr(learned, "train", lambda X, y, groups: (X, list(y), groups))
+    with pytest.raises(ValueError, match="eval.run train"):
+        training.train()
+    m5.save_data(np.full((3, len(learned.FEATURES)), 0.5), np.array([1, 0, 0]), ["mine"] * 3)
+    (X, y, groups), marks = training.train(embedder=object())
+    assert marks == 1 and y == [1, 0, 0, 1, 0] and groups == ["mine"] * 3 + ["fert"] * 2
+    (without, _, _), _ = training.train()                                # модели эмбеддингов нет: признак M2 обнулен
+    column = learned.FEATURES.index("близость M2")
+    assert X[0, column] == 0.5 and without[0, column] == 0 and without[0, column - 1] == 0.5
 
 
 def test_sensitivity_reuses_evidence_and_keeps_the_base_order(setup, monkeypatch):

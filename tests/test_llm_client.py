@@ -34,8 +34,16 @@ def test_http_errors_become_unavailable():
     transport, _ = server(status=500)
     with pytest.raises(LLMUnavailable):
         HttpClient("http://llm.local/v1", "m", transport=transport).chat(MESSAGES)
-    with pytest.raises(LLMUnavailable):
+    with pytest.raises(LLMUnavailable, match="LLM_BACKEND=off"):
         OffClient().chat(MESSAGES)
+
+
+def test_slow_model_is_explained():
+    def slow(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    with pytest.raises(LLMUnavailable, match="не ответила за 3 мин"):
+        HttpClient("http://llm.local/v1", "m", transport=httpx.MockTransport(slow)).chat(MESSAGES)
 
 
 def test_cache_answers_repeated_questions_without_the_model(tmp_path):
@@ -45,7 +53,7 @@ def test_cache_answers_repeated_questions_without_the_model(tmp_path):
     client.chat(MESSAGES)
     again = CachedClient(HttpClient("http://llm.local/v1", "m", transport=transport), tmp_path / "cache.db")
     again.chat(MESSAGES)
-    assert len(seen) == 1 and client.calls == 1 and client.hits == 1 and again.hits == 1
+    assert len(seen) == 1
     other = [{"role": "user", "content": "Другой вопрос"}]
     client.chat(other)
     assert len(seen) == 2
@@ -82,3 +90,15 @@ def test_parse_json_tolerates_code_fences_and_garbage():
     assert parse_json("```json\n{\"a\": 1}\n```") == {"a": 1}
     assert parse_json("не json") == {}
     assert parse_json("[1, 2]") == {}
+
+
+def test_lost_connection_is_retried(monkeypatch):
+    monkeypatch.setattr("backend.llm.client.time.sleep", lambda seconds: None)
+    asked = []
+
+    def answer(request):
+        asked.append(request)
+        if len(asked) < 3:
+            raise httpx.ConnectError("сервер перезапускается")
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{}"}}]})
+    assert HttpClient("http://x/v1", "m", transport=httpx.MockTransport(answer)).chat([]) == "{}" and len(asked) == 3

@@ -73,8 +73,7 @@ def test_agreement_with_check_and_label_page_shows_only_check(tmp_path, monkeypa
     labels.add_to_label_file(tmp_path / "labels" / "dev-check" / "fert.csv", ["a", "b"])
     labels.set_label(tmp_path / "labels" / "dev-check" / "fert.csv", "a", 1)
     labels.set_label(tmp_path / "labels" / "dev-check" / "fert.csv", "b", 2)
-    found = labels.agreement(folder, "check")
-    assert found["pairs"] == 2 and found["same"] == 0.5
+    assert labels.judge_and_human(folder) == [("fert", "a", 1, 1), ("fert", "b", 3, 2)]
 
     monkeypatch.setattr(label_app, "LABELS", tmp_path / "labels")
     progress = TestClient(label_app.app).get("/api/progress").json()

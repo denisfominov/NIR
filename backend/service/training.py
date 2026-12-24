@@ -2,7 +2,8 @@
 
     uv run python -m backend.service.training
 
-Модель сохраняется в `results/m5-service.pkl`, ее берет только лента сервиса, в эксперименте она не участвует.
+Признаки размеченных пар dev берутся готовыми из `results/m5-dev.csv`, база новостей dev для этого не нужна. Модель
+сохраняется рядом с базой новостей в `m5-service.pkl`, ее берет только лента сервиса, в эксперименте она не участвует.
 Кнопка «Обучить на отметках» на странице делает то же самое в фоновом потоке.
 
 Каждая отметка дает две строки обучающей выборки: «полезно» – обе важные, «неважно» – обе неважные, «средне» – одна
@@ -19,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from backend.company import store
+from backend.config import get_settings
 from backend.eval import m5, report
 from backend.match import dense, learned
 from backend.news.store import connect, members
@@ -31,7 +33,7 @@ LOCK = threading.Lock()
 
 
 def model_path() -> Path:
-    return report.RESULTS / "m5-service.pkl"
+    return get_settings().news_db_path.with_name("m5-service.pkl")
 
 
 def current_model() -> Path | None:
@@ -71,10 +73,11 @@ def feedback_data(db: Path | None = None, embedder=None) -> tuple[np.ndarray, np
 
 def train(db: Path | None = None, embedder=None) -> tuple[learned.Training, int]:
     """Обученная модель и число отметок, попавших в обучение: части новостей уже может не быть в базе."""
-    X, y, groups = m5.training_data(db, embedder)
+    X, y, groups = m5.saved_data()
+    if embedder is None:                                     # без модели эмбеддингов близости M2 нет и у новых новостей
+        X[:, learned.FEATURES.index("близость M2")] = 0
     marked_X, marked_y, companies = feedback_data(db, embedder)
     training = learned.train(np.vstack([X, marked_X]), np.concatenate([y, marked_y]).astype(int), groups + companies)
-    report.RESULTS.mkdir(exist_ok=True)
     model_path().write_bytes(pickle.dumps({"training": training}))
     return training, len(marked_y) // 2
 

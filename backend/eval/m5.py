@@ -1,10 +1,12 @@
 """Обучение M5 на разметке dev.
 
 Обучающие строки – пары «компания – новость» из dev с признаками `backend/match/learned.py`. Обученная модель хранится в
-`results/m5.pkl`, и пул и отчет по test берут одну и ту же. Модель для ленты сервиса, которая учится еще и на отметках
-пользователя, – в `backend/service/training.py`.
+`results/m5.pkl`, и пул и отчет по test берут одну и ту же. Сама выборка лежит рядом в `results/m5-dev.csv`: для
+признаков нужны тексты новостей, а в репозитории их нет. По этому файлу сервис дообучает модель на отметках пользователя
+(`backend/service/training.py`).
 """
 
+import csv
 import hashlib
 import pickle
 import random
@@ -16,6 +18,8 @@ from backend.company.load import load_profiles
 from backend.eval import labels, metrics, report
 from backend.eval.slice import load_set, weeks
 from backend.match import learned
+
+DATA = "m5-dev.csv"
 
 
 def training_data(db: Path | None = None, embedder=None, unpooled: int = 1) -> tuple[np.ndarray, np.ndarray, list[str]]:
@@ -51,6 +55,23 @@ def training_data(db: Path | None = None, embedder=None, unpooled: int = 1) -> t
     return np.vstack(X), np.asarray(y, dtype=int), groups
 
 
+def save_data(X: np.ndarray, y: np.ndarray, groups: list[str]) -> None:
+    with (report.RESULTS / DATA).open("w", encoding="utf-8", newline="") as file:
+        rows = csv.writer(file, lineterminator="\n")
+        rows.writerow(["компания", "важна", *learned.FEATURES])
+        rows.writerows([cid, answer, *(f"{value:.6g}" for value in row)] for cid, answer, row in zip(groups, y, X))
+
+
+def saved_data() -> tuple[np.ndarray, np.ndarray, list[str]]:
+    path = report.RESULTS / DATA
+    if not path.exists():
+        raise ValueError(f"нет файла results/{DATA}, его создает команда `python -m backend.eval.run train`")
+    with path.open(encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+    return (np.array([[float(row[name]) for name in learned.FEATURES] for row in rows]),
+            np.array([int(row["важна"]) for row in rows]), [row["компания"] for row in rows])
+
+
 def _labels_hash() -> str:
     digest = hashlib.sha256()
     for path in sorted((report.LABELS / "dev").glob("*.csv")):
@@ -73,11 +94,13 @@ def trained(db: Path | None = None, embedder=None) -> learned.Training | None:
             print("разметка dev изменилась после обучения M5, используется сохраненная модель (удалите "
                   f"{path.name}, чтобы обучить заново)")
         return saved["training"]
+    data = training_data(db, embedder)
     try:
-        training = learned.train(*training_data(db, embedder))
+        training = learned.train(*data)
     except ValueError as error:
         print(f"M5 не обучен: {error}")
         return None
     report.RESULTS.mkdir(exist_ok=True)
+    save_data(*data)
     path.write_bytes(pickle.dumps({"labels": current, "training": training}))
     return training

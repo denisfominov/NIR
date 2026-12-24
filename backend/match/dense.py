@@ -11,13 +11,13 @@
 """
 
 import hashlib
-import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 import numpy as np
 
+from backend import db
 from backend.company.schema import CompanyProfile
 from backend.config import get_settings
 from backend.llm.client import LLMUnavailable
@@ -62,8 +62,7 @@ class CachedEmbedder:
     def __init__(self, embedder, path: Path):
         self.embedder = embedder
         self.model = embedder.model
-        self.conn = sqlite3.connect(path, timeout=60)
-        self.conn.execute("CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, model TEXT, vector BLOB)")
+        self.conn = db.connect(path, db.CACHE)
         self.memory: dict[str, np.ndarray] = {}
 
     def key(self, text: str) -> str:
