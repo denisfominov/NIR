@@ -263,7 +263,9 @@ def test_agreement_of_judge_and_human(setup):
         path = root / "labels" / folder / "fert.csv"
         add_to_label_file(path, ["n1", "n2", "n3"])
         for news_id, grade in zip(("n1", "n2", "n3"), grades):
-            set_label(path, news_id, grade)
+            set_label(path, news_id, grade, "модель: про завод" if folder == "dev" else "")
+    set_label(path, "n1", 3, "это сама компания")
+    set_label(path, "n3", 2, "покупатель\nкомпании")
     report.RESULTS.mkdir(exist_ok=True)
     runs = {"methods": {"fert/2026-12-19": {"M3 профиль": "n1 n2", "M1 BM25": "n3 n4"}}, "ablation": {}, "named": {}}
     (report.RESULTS / "dev-runs.json").write_text(json.dumps(runs), encoding="utf-8")
@@ -271,6 +273,9 @@ def test_agreement_of_judge_and_human(setup):
     assert "Пар: 3, компаний: 1." in text and "совпали у 67% пар" in text and "| 0 | 0 | 0 | 1 | 0 |" in text
     assert text.count("- fert, судья") == 1 and "- fert, судья 0, человек 2: " in text
     assert "| M3 профиль | 2 | 2.00 | 2.00 |" in text and "| M1 BM25 | 1 | 2.00 | 0.00 |" in text
+    notes = text[text.index("Заметки человека:"):]   # первой идет пара, где оценки разошлись; пара без заметки не идет
+    assert notes.index("человек: покупатель компании") < notes.index("человек: это сама компания")
+    assert notes.count("судья: про завод") == 2 and "место в десятках: M1 BM25 – 1" in notes
     add_to_label_file(path, ["n4"])
     for name in ("dev", "test"):                     # человек оценил не все пары или еще не начинал
         with pytest.raises(SystemExit):
@@ -284,7 +289,7 @@ def test_other_database_does_not_overwrite_results(setup, tmp_path):
     run.pool_set("dev", db=db)
     before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file() and path != db}
     for command in (run.save_runs, run.pool_set, run.judge_labels, sensitivity.analyse):
-        with pytest.raises(SystemExit, match="в базе нет"):
+        with pytest.raises(SystemExit, match="в базе нет.*--set dev --from-runs"):
             command("dev", db=tmp_path / "empty.db")
     assert all(path.read_bytes() == text for path, text in before.items())
     assert not (report.RESULTS / "dev-runs.json").exists() and not (report.RESULTS / "dev-sensitivity.md").exists()

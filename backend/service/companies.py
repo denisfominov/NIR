@@ -15,7 +15,7 @@ from backend.company import catalog, checko, draft, registry, store
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
-from backend.match.text import PhraseMatcher
+from backend.match.text import PhraseMatcher, lemmas
 from backend.news.store import connect
 from backend.news.window import load_window
 from backend.service import feed, feedback, ready
@@ -23,6 +23,10 @@ from backend.service import feed, feedback, ready
 router = APIRouter()
 COMMON_SHARE = 0.015       # фраза, которая есть в большей доле новостей, слишком общая: приведет в ленту чужие новости
 COMMON_FROM = 20           # новостей: в только что созданной базе их мало, и судить по доле рано
+# слова о любом бизнесе: по отдельности они слишком общие, даже если за три дня встретились редко
+GENERAL = {"выручка", "прибыль", "убыток", "доход", "расход", "продажа", "цена", "спрос", "рынок", "акция",
+           "отчетность", "компания", "бизнес", "производство", "товар", "услуга", "клиент", "поставка", "инвестиция",
+           "сотрудник"}
 FIELDS = {"name": "название", "okved": "ОКВЭД", "region": "регион", "operating_regions": "регионы",
           "countries": "страны", "topics": "темы", "sources": "источники", "inn": "ИНН"}
 
@@ -109,13 +113,16 @@ def find_in_registry(q: str = Query(min_length=3, max_length=100)):
 
 
 def usage(phrases: list[str]) -> tuple[Counter, set[str]]:
-    """Сколько новостей последних трех суток содержит каждая фраза и какие фразы слишком общие."""
+    """Сколько новостей последних трех суток содержит каждая фраза и какие фразы слишком общие: частые или из одного
+    слова о любом бизнесе."""
     now = datetime.now(timezone.utc)
     with closing(connect()) as conn:
         texts = [news_text(item) for item in load_window(conn, now - timedelta(days=3), now)]
     matcher = PhraseMatcher({phrase: [phrase] for phrase in phrases})
     counts = Counter(phrase for text in texts for phrase in matcher.find(text))
-    return counts, {phrase for phrase in counts if counts[phrase] > max(COMMON_FROM, COMMON_SHARE * len(texts))}
+    limit = max(COMMON_FROM, COMMON_SHARE * len(texts))
+    return counts, {phrase for phrase in set(phrases)
+                    if counts[phrase] > limit or lemmas(phrase) in {(word,) for word in GENERAL}}
 
 
 class Phrases(BaseModel):

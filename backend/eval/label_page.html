@@ -2,6 +2,7 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png?v=2">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=2">
@@ -26,12 +27,26 @@
                    cursor: pointer; text-align: left; }
   .grades button:hover { border-color: var(--accent); }
   .grades b { display: block; font-size: 20px; color: var(--accent); }
-  input[name=note] { width: 100%; margin-top: 10px; padding: 6px 8px; font: inherit; border: 1px solid var(--line); }
+  header button, .next { font: inherit; padding: 4px 10px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
+  .grades button.chosen { border-color: var(--accent); background: #eef3fd; }
+  .error { color: #b3261e; }
+  @media (max-width: 700px) {
+    header { flex-wrap: wrap; padding: 8px 12px; }
+    header select { max-width: 100%; }
+    main { display: flex; flex-direction: column; padding: 12px; }
+    article { order: -1; }
+    aside { border-right: 0; border-top: 1px solid var(--line); padding: 12px 0 0; }
+    .text { max-height: none; }
+    .grades { flex-wrap: wrap; position: sticky; bottom: 0; background: #fff; padding: 8px 0; }
+    .grades button { flex: 1 1 45%; }
+  }
+  textarea[name=note] { width: 100%; resize: vertical; margin-top: 10px; padding: 6px 8px; font: inherit; border: 1px solid var(--line); }
 </style>
 </head>
 <body>
 <header>
   <select id="pick"></select>
+  <button id="back" hidden>Исправить предыдущую</button>
   <span id="status"></span>
 </header>
 <main>
@@ -44,7 +59,11 @@ const GRADES = [["0", "не касается"], ["1", "отрасль в цел�
                 ["2", "события компании, цены и спрос, регулятор, конкуренты"],
                 ["3", "санкции, авария, сделка, суд, резкий скачок цен"]];
 const pick = document.getElementById("pick");
-let current = null;
+const back = document.getElementById("back");
+const statusLine = document.getElementById("status");
+const box = document.getElementById("news");
+let current = null;   // пара на экране; пока оценка сохраняется, null, и второе нажатие ничего не перезапишет
+let previous = null;  // последняя сохраненная пара, ее можно исправить
 
 function list(title, items) {
   if (!items || !items.length) return "";
@@ -55,57 +74,109 @@ function escape(text) {
 }
 
 async function loadProgress() {
-  const previous = pick.value;
+  const [set] = pick.value.split("/"), before = pick.value;
   const sets = await (await fetch("/api/progress")).json();
   pick.innerHTML = sets.map(s => `<option value="${s.set}/${s.company}">${s.set} · ${s.company} · ${s.done}/${s.total}</option>`).join("");
-  const chosen = sets.find(s => `${s.set}/${s.company}` === previous) || sets.find(s => s.done < s.total);
+  const open = sets.filter(s => s.done < s.total);
+  const same = sets.find(s => `${s.set}/${s.company}` === before);
+  // компания размечена – следующая из того же набора; набор размечен – остаемся, на странице будет кнопка
+  const chosen = (same && same.done < same.total && same) || open.find(s => s.set === set) || same || open[0];
   if (chosen) pick.value = `${chosen.set}/${chosen.company}`;
+  return sets;
 }
 
-async function loadNext() {
-  if (!pick.value) {
-    document.getElementById("news").innerHTML =
-      "<h1>Файлов разметки нет</h1><p>Сначала постройте пул: <code>uv run python -m backend.eval.run pool --set dev</code></p>";
-    return;
-  }
-  const [set, company] = pick.value.split("/");
-  const data = await (await fetch(`/api/next?set=${set}&company=${company}`)).json();
-  const c = data.company;
+function showCompany(c) {
   document.getElementById("company").innerHTML = `<h2>${escape(c.name)}</h2>
     <div class="meta">ОКВЭД ${escape(c.okved)} · ${escape(c.region)}</div><p>${escape(c.description)}</p>
     ${list("Продукты", c.products)}${list("Сырье и затраты", c.inputs)}${list("Рынки", c.markets)}
     ${list("Покупатели", c.customers)}${list("Поставщики", c.suppliers)}${list("Страны", c.countries)}
     ${list("Чувствительна к", c.topics)}`;
-  document.getElementById("status").textContent = `осталось ${data.left} из ${data.total}`;
-  current = data.news ? {set, company, news_id: data.news.id} : null;
-  const box = document.getElementById("news");
-  if (!data.news) { box.innerHTML = "<h1>Все пары этой компании размечены</h1>"; return; }
-  const n = data.news;
-  box.innerHTML = `<h1>${escape(n.title)}</h1>
+}
+
+function showPair(pair, grade, note = "") {
+  const n = pair.news;
+  current = pair;
+  showCompany(pair.card);
+  box.innerHTML = `<div class="meta">компания: <b>${escape(pair.card.name)}</b></div>
+    <h1>${escape(n.title)}</h1>
     ${n.week ? `<div class="meta">лента за неделю ${escape(n.week)}: важна ли новость на этой неделе</div>` : ""}
     ${n.original ? `<div class="meta">перевод, оригинал: ${escape(n.original)}</div>` : ""}
     <div class="meta">${escape(n.source)} · ${escape(n.published_at)} · <a href="${escape(n.url)}" target="_blank" rel="noopener">источник</a></div>
     <div class="text">${escape(n.summary)}${n.body && n.body !== n.summary ? "\n\n" + escape(n.body) : ""}</div>
-    <div class="grades">${GRADES.map(([g, label]) => `<button data-grade="${g}"><b>${g}</b>${label}</button>`).join("")}</div>
-    <input name="note" placeholder="заметка, если оценка спорная">`;
-  box.querySelectorAll("button").forEach(b => b.onclick = () => save(Number(b.dataset.grade)));
+    <div class="grades">${GRADES.map(([g, label]) =>
+      `<button data-grade="${g}"${Number(g) === grade ? ' class="chosen"' : ""}><b>${g}</b>${label}</button>`).join("")}</div>
+    <textarea name="note" rows="3" placeholder="заметка: с чем в компании связана новость или почему связи нет. Esc – вернуться к клавишам 0–3">${escape(note)}</textarea>`;
+  box.querySelectorAll(".grades button").forEach(b => b.onclick = () => save(Number(b.dataset.grade)));
+  scrollTo(0, 0);
+}
+
+async function loadNext(sets) {
+  if (!pick.value) {
+    box.innerHTML =
+      "<h1>Файлов разметки нет</h1><p>Сначала постройте пул: <code>uv run python -m backend.eval.run pool --set dev</code></p>";
+    return;
+  }
+  const [set, company] = pick.value.split("/");
+  const data = await (await fetch(`/api/next?set=${set}&company=${company}`)).json();
+  const total = sets.filter(s => s.set === set).reduce((sum, s) => [sum[0] + s.done, sum[1] + s.total], [0, 0]);
+  statusLine.className = "";
+  statusLine.textContent = `${set}: размечено ${total[0]} из ${total[1]}`;
+  if (data.news) {
+    showPair({set, company, news: data.news, card: data.company});
+    return;
+  }
+  current = null;
+  showCompany(data.company);
+  if (total[0] < total[1]) { box.innerHTML = "<h1>Все пары этой компании размечены</h1>"; return; }
+  const other = sets.find(s => s.done < s.total);
+  box.innerHTML = `<h1>Набор ${escape(set)} размечен полностью</h1>` +
+    (other ? `<button class="next">Перейти к ${escape(other.set)}</button>` : "");
+  if (other) box.querySelector(".next").onclick = () => { pick.value = `${other.set}/${other.company}`; loadNext(sets); };
 }
 
 async function save(grade) {
   if (!current) return;
-  const note = document.querySelector("input[name=note]").value;
-  await fetch("/api/label", {method: "POST", headers: {"Content-Type": "application/json"},
-                             body: JSON.stringify({...current, grade, note})});
-  await loadProgress();
-  await loadNext();
+  const pair = current, note = document.querySelector("[name=note]").value;
+  current = null;
+  try {
+    const answer = await fetch("/api/label", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({set: pair.set, company: pair.company, news_id: pair.news.id, grade, note})});
+    if (!answer.ok) throw new Error(answer.status);
+  } catch {
+    current = pair;
+    statusLine.className = "error";
+    statusLine.textContent = "оценка не сохранена: сервер не ответил, нажмите еще раз";
+    return;
+  }
+  previous = {pair, grade, note};
+  back.hidden = false;
+  await refresh();
+  if (note.trim()) statusLine.textContent = `заметка сохранена · ${statusLine.textContent}`;
 }
 
+async function refresh() {
+  await loadNext(await loadProgress());
+}
+
+back.onclick = () => {
+  if (!previous) return;
+  showPair(previous.pair, previous.grade, previous.note);
+  previous = null;
+  back.hidden = true;
+};
 document.addEventListener("keydown", e => {
-  if (e.target.tagName === "INPUT") return;
+  if (e.target.name === "note") {
+    if (e.key === "Escape") e.target.blur();
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;   // Cmd+1 переключает вкладку, а не ставит оценку
   if (["0", "1", "2", "3"].includes(e.key)) save(Number(e.key));
 });
-pick.onchange = loadNext;
-loadProgress().then(loadNext);
+pick.onchange = async () => {
+  const sets = await (await fetch("/api/progress")).json();
+  await loadNext(sets);
+};
+refresh();
 </script>
 </body>
 </html>

@@ -323,9 +323,32 @@ def format_methods_by_human(name: str, pairs: list[tuple[str, str, int, int]]) -
     return "\n".join(lines)
 
 
+def format_notes(name: str, titles: dict[str, str]) -> str:
+    """Заметки человека к парам выборки рядом с оценкой и пояснением судьи и с местом новости в первых десятках методов:
+    по ним видно, кто ошибся – судья, правило метода или профиль. Сначала пары, где оценки расходятся сильнее."""
+    path = RESULTS / f"{name}-runs.json"
+    ranked = read_runs(name)["methods"] if path.exists() else {}
+    found = []
+    for path in sorted((LABELS / f"{name}-check").glob("*.csv")):
+        judged = {row["news_id"]: row for row in labels.read_rows(LABELS / name / path.name)}
+        for row in labels.read_rows(path):
+            if not row["note"].strip() or not judged.get(row["news_id"], {}).get("grade"):
+                continue
+            other = judged[row["news_id"]]
+            places = [f"{method} – {feed[method].index(row['news_id']) + 1}" for (cid, _), feed in ranked.items()
+                      if cid == path.stem for method in feed if row["news_id"] in feed[method]]
+            found.append((-abs(int(row["grade"]) - int(other["grade"])),
+                          f"- {path.stem}, человек {row['grade']}, судья {other['grade']}: "
+                          f"{titles.get(row['news_id'], row['news_id'])}\n"
+                          f"  - человек: {' '.join(row['note'].split())}\n"
+                          f"  - судья: {' '.join(other['note'].removeprefix('модель: ').split()) or 'без пояснения'}\n"
+                          f"  - место в десятках: {', '.join(places) or 'нет ни в одной'}"))
+    return "\n".join(text for _, text in sorted(found, key=lambda pair: pair[0])) or "нет"
+
+
 def agreement(name: str, draws: int = 2000) -> Path:
     """Согласие судьи с человеком на выборке проверки: каппа Коэна, ее 95% интервал (бутстреп по компаниям, как у
-    метрик), таблица оценок, средние оценки по методам и заголовки пар, где оценки разошлись на 2 и больше."""
+    метрик), таблица оценок, средние оценки по методам, заголовки пар, где оценки разошлись на 2 и больше, и заметки."""
     pairs = labels.judge_and_human(LABELS / name)
     asked = sum(len(labels.read_rows(path)) for path in (LABELS / f"{name}-check").glob("*.csv"))
     if not pairs or len(pairs) < asked:               # согласие по части выборки нельзя принять за итог
@@ -356,6 +379,7 @@ def agreement(name: str, draws: int = 2000) -> Path:
     lines.append("\nРасхождения на 2 и больше:\n")
     lines += [f"- {cid}, судья {a}, человек {b}: {titles.get(news_id, news_id)}" for cid, news_id, a, b in pairs
               if abs(a - b) >= 2] or ["нет"]
+    lines.append("\nЗаметки человека:\n\n" + format_notes(name, titles))
     RESULTS.mkdir(exist_ok=True)
     path = RESULTS / f"{name}-agreement.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

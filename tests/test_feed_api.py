@@ -97,6 +97,17 @@ def test_feed_tells_why_the_score_is_lower(client):
     assert [n["doubts"] for n in news] == [[], [], ["событие в другой стране"]]
 
 
+def test_stock_market_digest_is_marked_unless_its_title_is_about_the_company():
+    digest = {"id": "m", "url": "", "source": "ТАСС", "published_at": "", "title": "Индекс Мосбиржи снизился на 1%"}
+    # в первой сводке компания лишь в списке подорожавших бумаг, поэтому она свернута
+    why = [{"reason": "названа компания", "quote": "тестагро", "fact": "name"}]
+    titles = (digest["title"], "Индекс Мосбиржи снизился, акции «Тестагро» выросли", "Цена на седан для рынка РФ")
+    marked = [feed._news(digest | {"title": title}, 1, why, {"name"})["market"] for title in titles]
+    assert marked == [True, False, False]
+    builders = [{"fact": "term:девелопмент жилья", "quote": "застройщиков"}]
+    assert not feed._market("Индекс Мосбиржи, акции «Магнита» и бумаги застройщиков: дайджест", builders)
+
+
 def test_search_puts_news_linked_with_profile_first(client):
     add_news([("e", "TASS", "Рынок ждет роста цен на бензин", 1), ("f", "TASS", "Рынок ждет роста цен на кофе", 9)])
     # слова ищутся в любой форме, связанная с профилем новость выше более свежих, остальные по совпадению и времени

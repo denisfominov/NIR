@@ -205,20 +205,23 @@ function show(body, company) {
 }
 
 // новости, связанные с компанией только общей темой, после двух первых сворачиваются: иначе все первое место занимает,
-// например, ключевая ставка. Тема новости – та из ее тем, которая в ленте встречается чаще
-function fold(list) {
+// например, ключевая ставка. Тема новости – та из ее тем, которая в ленте встречается чаще.
+// Биржевые сводки собраны в конце одной строкой, в любом порядке ленты
+const MARKET = "market";
+function fold(all, byTopic) {
+  const list = all.filter(n => !n.market), market = all.filter(n => n.market);
   const topics = n => n.why.filter(w => w.fact.startsWith("topic:")).map(w => w.fact);
   const general = n => n.level === "industry" && n.why.every(w => /^(topic|geo):/.test(w.fact));
   const counts = {}, seen = {}, rows = [];
   list.filter(general).forEach(n => topics(n).forEach(t => { counts[t] = (counts[t] || 0) + 1; }));
   for (const n of list) {
-    const topic = general(n) && topics(n).sort((a, b) => counts[b] - counts[a])[0];
+    const topic = byTopic && general(n) && topics(n).sort((a, b) => counts[b] - counts[a])[0];
     const number = topic ? seen[topic] = (seen[topic] || 0) + 1 : 0;
     if (number <= 2 || unfolded.has(topic)) rows.push(n);
     else if (number === 3) rows.push({topic, hidden: 1});
     else rows.find(row => row.topic === topic).hidden++;
   }
-  return rows;
+  return rows.concat(unfolded.has(MARKET) || !market.length ? market : {topic: MARKET, hidden: market.length});
 }
 
 function render() {
@@ -230,7 +233,7 @@ function render() {
   const list = items.filter(n => (!state.level || n.level === state.level) &&
     (!state.mark || MARKS[state.mark][1](n)) && (!state.fact || n.why.some(w => w.fact === state.fact)));
   if (state.order === "time") list.sort((a, b) => b.published_at.localeCompare(a.published_at));
-  const rows = filtered || searched || state.order === "time" ? list : fold(list);
+  const rows = filtered || searched ? list : fold(list, state.order !== "time");
   shown = rows.slice(0, limit).filter(row => row.id);
   $("summary").innerHTML = `<button class="filter ${filtered ? "" : "on"}" data-group="all">все
     ${items.length}${items.found > items.length ? " (найдено " + items.found + ")" : ""}</button>` +
@@ -243,8 +246,9 @@ function render() {
   const empty = items.length ? "Под выбранный фильтр новостей нет."
     : searched ? "По этому запросу за выбранный период новостей нет." : "За выбранный период подходящих новостей нет.";
   $("feed").innerHTML = rows.slice(0, limit).map(row => row.id ? news(row) : `<div class="more">
-      <button class="link" data-topic="${esc(row.topic)}">Еще ${plural(row.hidden, "новость", "новости", "новостей")}
-      по теме «${esc(names[row.topic])}»</button></div>`).join("") +
+      <button class="link" data-topic="${esc(row.topic)}">Еще
+      ${row.topic === MARKET ? plural(row.hidden, "биржевая сводка", "биржевые сводки", "биржевых сводок")
+        : `${plural(row.hidden, "новость", "новости", "новостей")} по теме «${esc(names[row.topic])}»`}</button></div>`).join("") +
     (rows.length > limit ? '<div class="more"><button data-topic="">Показать еще</button></div>' : "")
     || `<p class="more">${empty}</p>`;
 }

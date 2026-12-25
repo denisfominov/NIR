@@ -33,6 +33,10 @@ LEVELS = {"name": "company", "term": "business"}
 LONGEST = 50               # больше новостей страница не просит
 GUESS = 0.5                # вес типичного для отрасли факта, который пользователь не подтвердил
 AROUND = 40                # знаков статьи до и после найденной фразы
+# заголовок биржевой сводки: индекс или рынок акций в целом. Компания бывает в ней лишь в списке подорожавших бумаг
+MARKET = re.compile(r"индекс\w* (мосбирж|ртс|московской бирж|\w+ фондовой бирж)|^рынок акций|рынке акций|"
+                    r"фондовые индексы|(российск|американск|европейск|азиатск)\w+ (фондов\w+ )?рын\w+ "
+                    r"(акций|утром|не устоял|растерял|растет|снижается|закрыл|открыл|завершил)", re.IGNORECASE)
 
 
 def plain(text: str) -> str:
@@ -126,7 +130,15 @@ def _news(item, score: float, why: list[dict], kinds: set[str], doubts=()) -> di
         place = "" if reason["fact"].startswith("geo:") else _place(reason["quote"], seen, item.get("body") or "")
         seen += "\n" + place
         news["why"].append({**reason, "reason": plain(reason["reason"]), "place": place})
+    news["market"] = _market(item["title"], why)
     return news
+
+
+def _market(title: str, why: list[dict]) -> bool:
+    """Биржевая сводка, которую страница сворачивает. Если ее заголовок о компании или ее рынке, она остается в ленте.
+    События в других странах не сворачиваются: урожай в Китае важен производителю удобрений."""
+    direct = any(r["fact"].split(":")[0] in LEVELS and r["quote"].lower() in title.lower() for r in why)
+    return bool(MARKET.search(title)) and not direct
 
 
 def _matched(item, match, score: float | None = None) -> dict:

@@ -234,6 +234,8 @@ def test_mistakes_in_form_are_explained(client):  # noqa: F811
 def test_phrases_that_match_too_many_news(client, monkeypatch):  # noqa: F811
     found = client.post("/api/phrases", json={"phrases": ["тестагро", "завод", "погода"]}).json()
     assert found == {"counts": {"тестагро": 1, "завод": 1, "погода": 1}, "common": []}     # новостей пока мало
+    general = client.post("/api/phrases", json={"phrases": ["выручки", "рост выручки"]}).json()["common"]
+    assert general == ["выручки"]                      # общее слово не ищется, даже если пока ни разу не встретилось
     monkeypatch.setattr(companies, "COMMON_FROM", 0)
     assert client.post("/api/phrases", json={"phrases": ["завод", "верфь"]}).json()["common"] == ["завод"]
     profile = {"name": "Булочная", "okved": "10.71",
