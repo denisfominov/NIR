@@ -37,7 +37,7 @@ def variants() -> dict[str, Weights]:
               "title_bonus": (1.0, 2.0, 3.0), "doubt": (0.25, 1.0), "half_life_hours": (12.0, 24.0, 96.0, None)}
     for parameter, options in values.items():
         for value in options:
-            label = "без учета возраста" if value is None else f"{getattr(base, parameter):g} → {value:g}"
+            label = "без учета возраста" if value is None else f"{value:g} вместо {getattr(base, parameter):g}"
             found[f"{NAMES[parameter]}: {label}"] = replace(base, **{parameter: value})
     found["все веса равны 1"] = replace(base, **{kind: 1.0 for kind in KINDS})
     return found
