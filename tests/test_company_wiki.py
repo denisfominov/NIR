@@ -1,0 +1,104 @@
+"""Сведения о компании из Википедии: сфера деятельности, сайт, статья, проверка, что компания та."""
+import httpx
+import pytest
+
+from backend.company import wiki
+
+ABOUT = "«Полю́с» (англ. Polus, сокр. Пл) — российская сеть супермаркетов. Крупнейший акционер — фонд. Владеет заводом."
+PAGES = {1: {"index": 2, "title": "Полюс (компания)", "extract": ABOUT, "fullurl": "https://ru.wikipedia.org/wiki/1",
+             "pageprops": {"wikibase_item": "Q1"}},
+         2: {"index": 1, "title": "Полюс (станция)", "extract": "«Полюс» — станция метро.",
+             "pageprops": {"wikibase_item": "Q2"}},
+         3: {"index": 3, "title": "Магнитный момент", "extract": "Величина в физике.",
+             "pageprops": {"wikibase_item": "Q3"}}}
+TEXT = ("Полюс — сеть.\n== История ==\nОснована давно.\n== Деятельность ==\nПродает хлеб.\n=== Рынки ===\nРоссия.\n"
+        "== Ссылки ==\nсайт")
+
+
+def claim(value, rank="normal"):
+    return {"rank": rank, "mainsnak": {"datavalue": {"value": value}}}
+
+
+def answer(request):
+    asked = request.url.params
+    if asked.get("generator"):
+        return httpx.Response(200, json={"query": {"pages": PAGES}})
+    if asked.get("titles"):
+        return httpx.Response(200, json={"query": {"pages": {"1": {"extract": TEXT}}}})
+    if asked["props"] == "labels":
+        names = {"Q9": "розничная торговля", "Q8": "хлеб", "Q7": "Хлебозавод №1", "Q6": "Победа"}
+        assert set(asked["ids"].split("|")) == names.keys()      # проданной компании Q5 в запросе нет
+        return httpx.Response(200, json={"entities": {key: {"labels": {"ru": {"value": name}}}
+                                                      for key, name in names.items()}})
+    assert asked["ids"] == "Q2|Q1|Q3"
+    sold = claim({"id": "Q5"}) | {"qualifiers": {"P582": [{}]}}
+    company = {"P452": [claim({"id": "Q9"})], "P1056": [claim({"id": "Q8"})],
+               "P355": [claim({"id": "Q7"}), claim({"id": "Q6"}), sold],
+               "P856": [claim("https://old.example"), claim("https://polus.example/en/", "preferred")]}
+    names = {"labels": {"en": {"value": "Polus"}}, "aliases": {"ru": [{"value": "ПАО «Полюс»"}]}}
+    return httpx.Response(200, json={"entities": {"Q2": {"claims": {"P17": []}}, "Q1": {"claims": company, **names}}})
+
+
+@pytest.fixture
+def http(monkeypatch):
+    monkeypatch.setattr(wiki, "_cards", {})
+    return httpx.Client(transport=httpx.MockTransport(answer))
+
+
+def test_company_is_told_from_other_articles(http):
+    found = wiki.card("Полюс", http)
+    assert (found["title"], found["site"], found["spheres"]) == ("Полюс (компания)", "https://polus.example/",
+                                                                ["розничная торговля"])
+    assert wiki.first_sentence(found["about"]) == "Российская сеть супермаркетов."
+    assert wiki.sphere(found) == "47"                  # «завод» в статье есть, но торговли в ней больше
+    assert wiki.card("Ромашка", http) == {}
+
+
+def test_names_and_products_come_from_wikidata(http):
+    """«ПАО Полюс» находится и так, «Победа» – обычное слово, проданная дочерняя компания не нужна."""
+    found = wiki.card("Полюс", http)
+    assert found["names"] == ["Polus", "Хлебозавод №1"]
+    assert wiki.products(found) == [{"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}]
+
+
+@pytest.mark.parametrize("name", ["ПАО «Полюс»", "Группа Полюс"])
+def test_article_is_found_by_another_name(http, name):
+    assert wiki.card(name, http)["title"] == "Полюс (компания)"
+
+
+def test_only_useful_sections_are_read(http):
+    text = wiki.article("Полюс", http)
+    assert "Продает хлеб" in text and "Россия" in text and "давно" not in text and "сайт" not in text
+
+
+def test_silence_is_not_a_missing_article(monkeypatch):
+    monkeypatch.setattr(wiki, "_cards", {})
+    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
+    refuses = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(429)))
+    with pytest.raises(wiki.WikiError):
+        wiki.card("Полюс", refuses)
+    assert wiki.article("Полюс", refuses) == ""
+
+
+def test_hanging_wikipedia_does_not_hold_the_form(monkeypatch):
+    """Каждый запрос ждет ответа пять секунд: после третьего сервис перестает спрашивать."""
+    clock, asked = iter([0, 5, 11, 18]), []
+    monkeypatch.setattr(wiki.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
+
+    def hang(request):
+        asked.append(request)
+        raise httpx.ReadTimeout("нет ответа")
+    with httpx.Client(transport=httpx.MockTransport(hang)) as slow:
+        with pytest.raises(wiki.WikiError):
+            wiki._ask(slow, wiki.WIKI)
+    assert len(asked) == 3
+
+
+def test_busy_search_is_asked_again(monkeypatch):
+    """Википедия сообщает о перегрузке с кодом 200, раньше это выглядело как «статьи нет»."""
+    monkeypatch.setattr(wiki, "_cards", {})
+    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
+    busy = iter([httpx.Response(200, json={"error": {"code": "cirrussearch-too-busy-error"}})])
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: next(busy, None) or answer(request)))
+    assert wiki.card("Полюс", http)["title"] == "Полюс (компания)"

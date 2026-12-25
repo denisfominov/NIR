@@ -1,0 +1,187 @@
+"""Сведения о компании из русской Википедии и Викиданных: чем занимается, официальный сайт, текст статьи, другие
+названия, дочерние компании и продукция.
+
+Реестр ФНС не всегда говорит, чем компания занимается. У головной компании холдинга там бывает аренда недвижимости или
+управление, у компаний с закрытой отчетностью кода нет совсем. Статья ищется по названию, поэтому берется, только если
+название стоит в ее заголовке или первом предложении, а в Викиданных у нее есть сведения, которые бывают у компаний.
+Пользователь видит источник в форме и может все исправить. Ключ и регистрация не нужны.
+"""
+
+import re
+import time
+from collections import Counter
+from datetime import date
+
+import httpx
+
+from backend import factors, vocabulary
+from backend.match.quotes import words_of
+from backend.match.tags import text_factors
+from backend.match.text import morph
+
+WIKI, DATA = "https://ru.wikipedia.org/w/api.php", "https://www.wikidata.org/w/api.php"
+SOURCE = "wiki"
+HEADERS = {"User-Agent": "news-ranking-research/1.0"}
+SPHERE, SITE, PRODUCT, DAUGHTER = "P452", "P856", "P1056", "P355"
+OF_COMPANY = {SPHERE, PRODUCT, DAUGHTER, "P414", "P1454"}  # и еще биржа, правовая форма
+ENDED = "P582"
+GROUP = "Группа "                                     # «Группа Русагро» в реестре, «Русагро» в Википедии
+LABELS = 50                                           # больше объектов за один запрос Викиданные не отдают
+# коды, по которым не видно, чем занимается холдинг: аренда и управление недвижимостью, холдинги, управление компаниями
+UNCLEAR = ("64.2", "64.9", "68", "70.1", "70.2", "82.9")
+SECTIONS = re.compile(r"деятельн|продук|производств|рынк|структур|описани|актив", re.I)
+TEXT_CHARS = 5000                                     # одна часть для модели
+TIMEOUT, PATIENCE = 5, 15                             # секунд на один ответ и на вопрос вместе с повторами
+_cards: dict[str, dict] = {}                          # форма спрашивает о компании несколько раз
+
+
+class WikiError(RuntimeError):
+    """Справочник не ответил. Это не значит, что статьи о компании нет."""
+
+
+def _ask(http: httpx.Client, url: str, **question) -> dict:
+    """Перегруженный справочник молчит или сообщает об этом в поле `error` с кодом 200, поэтому вопрос повторяется."""
+    started = time.monotonic()
+    for wait in (1, 2, 4, 0):
+        try:
+            answer = http.get(url, params={"format": "json", **question}).raise_for_status().json()
+            if "error" not in answer:
+                return answer
+        except (httpx.HTTPError, ValueError):
+            pass
+        if time.monotonic() - started + wait > PATIENCE:      # справочник недоступен, форма ждать не должна
+            break
+        time.sleep(wait)
+    raise WikiError("Википедия не ответила.")
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.replace("\u0301", "").replace("\u00a0", " ").split())     # «Магни́т» – «Магнит»
+
+
+def _names(page: dict, name: str) -> bool:
+    """Название компании есть в заголовке статьи или в первом предложении."""
+    asked = words_of(name.lower().replace("ё", "е"))
+    seen = f"{page['title']} . {_plain(page.get('extract', ''))[:250]}"
+    return bool(asked) and f" {asked} " in f" {words_of(seen.lower().replace('ё', 'е'))} "
+
+
+def _called(entity: dict) -> list[str]:
+    """Названия и варианты названия из Викиданных на русском и английском."""
+    return [one["value"] for one in (*entity.get("labels", {}).values(),
+                                     *(one for found in entity.get("aliases", {}).values() for one in found))]
+
+
+def _claims(entity: dict, wanted: str) -> list:
+    """Действующие сведения: у проданной дочерней компании в Викиданных стоит дата окончания."""
+    rows = [row for row in entity.get("claims", {}).get(wanted, [])
+            if row.get("rank") != "deprecated" and ENDED not in row.get("qualifiers", {})]
+    rows.sort(key=lambda row: row.get("rank") != "preferred")
+    return [row["mainsnak"]["datavalue"]["value"] for row in rows if "datavalue" in row.get("mainsnak", {})]
+
+
+def card(name: str, http: httpx.Client | None = None) -> dict:
+    """`title`, `url`, `about` – начало статьи, из Викиданных `spheres`, `products`, `site` и `names` – другие названия
+    и дочерние компании. Пустой словарь, если статьи о компании с таким названием нет, `WikiError`, если нет ответа."""
+    if name in _cards:
+        return _cards[name]
+    http = http or httpx.Client(headers=HEADERS, timeout=TIMEOUT)
+    found = _ask(http, WIKI, action="query", generator="search", gsrsearch=name, gsrlimit=5, exlimit=5, inprop="url",
+                 prop="extracts|pageprops|info", exintro=1, explaintext=1).get("query", {}).get("pages", {})
+    pages = [page for page in sorted(found.values(), key=lambda page: page.get("index", 0))
+             if "wikibase_item" in page.get("pageprops", {})]
+    ids = "|".join(page["pageprops"]["wikibase_item"] for page in pages)
+    items = _ask(http, DATA, action="wbgetentities", props="claims|labels|aliases", languages="ru|en",
+                 ids=ids).get("entities", {}) if ids else {}
+    known = [(page, items.get(page["pageprops"]["wikibase_item"], {})) for page in pages]
+    # «Хэдхантер» есть только среди других названий статьи HeadHunter, такие статьи проверяются последними
+    called = [pair for pair in known if _names(pair[0], name)]
+    called += [pair for pair in known if pair not in called and name.lower() in map(str.lower, _called(pair[1]))]
+    for page, entity in called:
+        if not OF_COMPANY & entity.get("claims", {}).keys():
+            continue
+        linked = {kind: [value["id"] for value in _claims(entity, kind)] for kind in (SPHERE, PRODUCT, DAUGHTER)}
+        asked = [one for ids in linked.values() for one in ids][:LABELS]
+        labels = _ask(http, DATA, action="wbgetentities", props="labels", languages="ru",
+                      ids="|".join(dict.fromkeys(asked))).get("entities", {}) if asked else {}
+        spheres, products, daughters = ([labels[one]["labels"]["ru"]["value"] for one in ids
+                                         if labels.get(one, {}).get("labels", {}).get("ru")] for ids in linked.values())
+        _cards[name] = {"title": page["title"], "url": page.get("fullurl", ""),
+                        "about": _plain(page.get("extract", "")), "spheres": spheres, "products": products,
+                        "names": other_names(name, _called(entity) + daughters),
+                        "site": re.sub(r"/en/?$", "/", next(iter(_claims(entity, SITE)), ""))}   # русская версия сайта
+        return _cards[name]
+    return card(name.removeprefix(GROUP), http) if name.startswith(GROUP) else {}
+
+
+def other_names(name: str, found: list[str]) -> list[str]:
+    """Названия, по которым компанию еще можно найти в новостях. Лишние не берутся: «ПАО Магнит» находится и по слову
+    «Магнит», а «Победа» и «Россия» – обычные слова, такую дочернюю компанию пользователь вписывает сам."""
+    kept = [words_of(name.lower())]
+    result = []
+    for one in sorted(dict.fromkeys(re.sub(r"\s*\([^()]*\)|[«»„“”\"]", "", one).strip() for one in found), key=len):
+        words = words_of(one.lower())
+        common = " " not in words and any("Orgn" not in form.tag for form in morph().parse(words) if form.is_known)
+        if 2 < len(words) <= 60 and not common and not any(f" {known} " in f" {words} " for known in kept):
+            kept.append(words)
+            result.append(one)
+    return result
+
+
+def products(known: dict) -> list[dict]:
+    """Продукция из Викиданных в виде фактов профиля."""
+    return [{"value": one, "source": SOURCE, "terms": [one]} for one in known.get("products", [])]
+
+
+def first_sentence(about: str) -> str:
+    """Чем занимается компания: первое предложение статьи без скобок и без названия перед тире. Точка в «им. Кирова» не
+    конец предложения."""
+    about = re.sub(r"\s*\([^()]*\)", "", about)
+    sentence = re.split(r"(?<=[^\W\d_]{3}[.])\s+(?=[А-ЯA-Z])", about, maxsplit=1)[0]
+    says = re.split(r"\s[—–-]\s", sentence, maxsplit=1)[-1].strip(" .")
+    return says[:1].upper() + says[1:] + "." if says else ""
+
+
+def sphere(known: dict) -> str:
+    """Код ОКВЭД сферы, слова которой чаще встречаются в сферах из Викиданных, в первом предложении и в начале статьи.
+    Сначала выбирается отрасль вместе с ее подотраслями, затем подотрасль внутри нее."""
+    words = vocabulary.load()
+    count, parent = Counter(), {key: factors.industry_of(entry["okved"][0]) for key, entry in words["branches"].items()}
+    texts = (("\n".join(known["spheres"]), 2), (first_sentence(known["about"]), 1), (known["about"], 1))
+    for text, weight in texts:                        # сферу в Викиданных указал редактор, это надежнее отдельных слов
+        for factor, seen in text_factors(text).items():
+            count[factor] += weight * sum(word != "промышленность" for word in seen)      # слово есть у любого завода
+    totals = Counter({key: count[factors.industry(key)] for key in words["industries"]})
+    for key, industry in parent.items():
+        totals[industry] += count[factors.branch(key)]
+    industry, seen = totals.most_common(1)[0]
+    if not seen:
+        return ""
+    branch = max((key for key in parent if parent[key] == industry), key=lambda key: count[factors.branch(key)],
+                 default="")
+    entry = words["branches"][branch] if branch and count[factors.branch(branch)] else words["industries"][industry]
+    return entry["okved"][0]
+
+
+def clear(okved: str) -> bool:
+    """Видно ли по коду ОКВЭД, чем занимается компания."""
+    return bool(factors.industry_of(okved)) and not okved.startswith(UNCLEAR)
+
+
+def article(title: str, http: httpx.Client | None = None) -> str:
+    """Начало статьи и разделы о деятельности, продукции и рынках. Без ответа текст пустой: факты дадут сайт и отчет."""
+    http = http or httpx.Client(headers=HEADERS, timeout=TIMEOUT)
+    try:
+        found = _ask(http, WIKI, action="query", titles=title, prop="extracts", explaintext=1).get("query", {})
+    except WikiError:
+        return ""
+    text = next(iter(found.get("pages", {}).values()), {}).get("extract", "")
+    head, *parts = re.split(r"\n(?===+ )", text)
+    wanted = [part for part in parts if SECTIONS.search(part.partition("\n")[0])]
+    lines = [_plain(line) for part in (head, *wanted) for line in part.splitlines() if line.strip()]
+    return "\n".join(lines)[:TEXT_CHARS]
+
+
+def source(known: dict) -> dict:
+    return {"id": SOURCE, "title": f"Википедия: {known['title']}", "url": known["url"],
+            "accessed": date.today().isoformat()}
