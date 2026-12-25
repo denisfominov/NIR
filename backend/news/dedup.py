@@ -50,12 +50,16 @@ def _main(members):
     return max(members, key=lambda i: (i["has_text"], len(i["summary"]) + len(i["body"]), -_earliest(i)))
 
 
-def _similar_pairs(items, threshold):
-    """{(a, b): близость} для пар новостей a < b, похожих по тексту и вышедших не дальше `WINDOW` друг от друга."""
+def vectors(items):
+    """TF-IDF заголовка и начала анонса, строка на новость. Время линейно по объему текста."""
     texts = [_normalize(f"{i['title']} {i['summary'][:200]}") for i in items]
-    # строки TF-IDF уже единичной длины, поэтому косинус – это скалярное произведение
-    matrix = TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit_transform(texts)
-    columns, pairs = matrix.T.tocsr(), {}
+    return TfidfVectorizer(analyzer="char_wb", ngram_range=(3, 5), sublinear_tf=True).fit_transform(texts)
+
+
+def similar_pairs(items, matrix, threshold):
+    """{(a, b): близость} для пар новостей a < b, похожих по тексту и вышедших не дальше `WINDOW` друг от друга.
+    Сравнивается каждая пара, время O(N²), но в памяти одновременно только `BLOCK` строк матрицы близости."""
+    columns, pairs = matrix.T.tocsr(), {}      # строки единичной длины, поэтому косинус – скалярное произведение
     for start in range(0, len(items), BLOCK):
         similarity = safe_sparse_dot(matrix[start:start + BLOCK], columns, dense_output=True)
         for row, b in np.argwhere(similarity >= threshold):
@@ -90,7 +94,7 @@ def group_duplicates(items, threshold=THRESHOLD):
         # другой и в них нет записей из одной ленты. При склейке по одной похожей паре шаблонные заметки
         # («Чистая прибыль X по РСБУ за 9 месяцев») сцеплялись в группы по 100 записей разных новостей, а в срез
         # из группы идет одна запись. Пары перебираются от самых похожих.
-        similar = _similar_pairs(items, threshold)
+        similar = similar_pairs(items, vectors(items), threshold)
         members = {}
         for i in range(len(items)):
             members.setdefault(find(i), []).append(i)
