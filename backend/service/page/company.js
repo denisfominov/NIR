@@ -8,6 +8,8 @@ const GROUPS = {products: ["Продукция", "Что компания про
                 suppliers: ["Поставщики", "У кого закупает."]};
 const params = new URLSearchParams(location.search);
 const USER = "user", INDUSTRY = "industry", split = text => text.split(",").map(part => part.trim()).filter(Boolean);
+let known = {article: "", site: ""};                  // статья Википедии и сайт новой компании
+let report = {text: "", title: ""};                   // выбранные страницы годового отчета
 let options, profile, usual;                          // usual – темы, типичные для выбранной сферы деятельности
 let changed = false;                                  // есть несохраненные правки: браузер переспросит перед уходом
 window.onbeforeunload = () => changed || undefined;
@@ -24,15 +26,20 @@ async function open() {
     $("back").href = "feed.html?company=" + body.profile.id;
     $("remove").hidden = !body.origin;
     $("remove").textContent = body.origin === "added" ? "Удалить компанию" : "Вернуть исходный профиль";
+    // название статьи берется из ссылки на нее: в списке источников оно записано по-разному
+    const page = body.profile.sources.find(source => source.id === "wiki")?.url?.split("/wiki/")[1];
+    if (page) known.article = decodeURIComponent(page).replaceAll("_", " ");
     return body.profile;
   }
   if (!params.has("inn")) return {id: "new", okved: "", topics: [], sources: []};
   $("note").textContent = "Загружаю сведения из реестра ФНС…";
   const {ok, body} = await api("/api/draft/" + encodeURIComponent(params.get("inn")));
   if (!ok) return fail(body.detail);
-  $("note").textContent = "Название, вид деятельности и регион взяты из реестра ФНС. Темы, сырье, покупатели и " +
-    "поставщики подставлены по отрасли, проверьте их. Продукцию можно взять с сайта компании, сервис сейчас его ищет.";
-  return body;
+  $("note").textContent = "Название и регион взяты из реестра ФНС. " + body.hint + " Темы, сырье, покупатели и поставщики " +
+    "подставлены по отрасли, проверьте их.";
+  const {hint, article, site, ...draft} = body;
+  known = {article, site};
+  return draft;
 }
 
 function fail(text) {
@@ -104,7 +111,7 @@ $("okved").onchange = async () => {
   chosen.topics = [...new Set([...chosen.topics.filter(topic => !usual.includes(topic) || now.includes(topic)),
                                ...now.filter(topic => !usual.includes(topic))])];
   usual = now;
-  if (params.has("inn") && $("description").value === profile.description) $("description").value = "";
+  if (params.has("inn") && !known.article && $("description").value === profile.description) $("description").value = "";
   picker("topics", options.topics);
   if (!params.has("id") && $("okved").value) {
     const {ok, body} = await api("/api/typical?okved=" + $("okved").value);
@@ -175,7 +182,9 @@ async function check() {
     row.cells[2].className = common.length || !terms.length ? "warn" : "note";
     row.cells[2].textContent = !terms.length ? "укажите слова для поиска"
       : common.length ? `слишком общее, в поиске не участвует: ${common.join(", ")}`
-      : (guessed(row) ? "типично для отрасли, " : read(row).source === "checko" ? "по данным Чекко, " : "") +
+      : (guessed(row) ? "типично для отрасли, " : {checko: "по данным Чекко, ", site: "с сайта, ", wiki: "из Википедии, ",
+          report: "из отчета, "}[
+          read(row).source] ?? "") +
         (count ? `новостей: ${count}` : "пока не встречалось");
   }
 }
@@ -206,24 +215,41 @@ function sources() {
 // многие сайты не отдают страницы программам, тогда текст о компании можно вставить в поле под адресом
 $("site").oninput = () => { $("text").value = ""; $("text").hidden = true; };
 const say = text => { $("site-note").textContent = text; };
+$("report").onchange = async () => {
+  const file = $("report").files[0], tell = text => { $("report-note").textContent = text; };
+  report = {text: "", title: ""};
+  if (!file) return tell("Файл не выбран.");
+  tell("Ищу в отчете страницы о продукции, сырье и рынках…");
+  const {ok, body} = await api("/api/document", {method: "POST", body: file, headers: {"Content-Type": "application/pdf"}});
+  if (!ok) return tell(body.detail);
+  report = {text: body.text, title: "Годовой отчет: " + file.name.slice(0, 150)};
+  tell(`Выбраны страницы ${body.pages.join(", ")} из ${body.total}. Нажмите «Дополнить из источников».`);
+};
 $("read").onclick = async () => {
   const offer = reason => {
     $("text").hidden = false;
     say(reason + " Откройте сайт в браузере, скопируйте текст о компании, вставьте его ниже и нажмите кнопку еще раз.");
   };
   const name = $("name").value.trim(), site = $("site").value.trim(), text = $("text").value.trim();
-  if (!name || !site) return say("Укажите название и сайт.");
+  if (!name || !site && !known.article && !report.text) return say("Укажите название и сайт.");
   $("read").disabled = true;
-  say("Модель читает сайт, это занимает две-три минуты…");
-  const {ok, status, body} = await api("/api/site", send({name, site, text}));
+  say(`Модель читает ${[report.text && "отчет", site && "сайт", known.article && "статью в Википедии"]
+    .filter(Boolean).join(", ")}, это занимает ` +
+      "несколько минут…");
+  const {ok, status, body} = await api("/api/site", send({name, site, text, article: known.article,
+    report: report.text, report_title: report.title, known: Object.keys(GROUPS).flatMap(rows)
+      .filter(row => !guessed(row)).map(read).flatMap(fact => [fact.value, ...fact.terms]).slice(0, 500)}));
   $("read").disabled = false;
   if (status === 502) return offer(body.detail);
   if (!ok) return say(body.detail);
-  const known = new Set(Object.keys(GROUPS).flatMap(rows).map(row => read(row).value.toLowerCase()));
+  const present = new Set(Object.keys(GROUPS).flatMap(rows).filter(row => !guessed(row))
+    .map(row => read(row).value.toLowerCase()));
   const facts = Object.entries(body.facts).flatMap(([group, list]) => list.map(fact => [group, fact]))
-    .filter(([, fact]) => !known.has(fact.value.toLowerCase()));
-  // то, что компания пишет о себе, важнее предположений по отрасли
-  for (const group of new Set(facts.map(([group]) => group))) rows(group).filter(guessed).forEach(row => row.remove());
+    .filter(([, fact]) => !present.has(fact.value.toLowerCase()));
+  // предположение по отрасли, которое подтвердилось текстом, заменяется, остальные остаются с половинным весом
+  const told = new Set(facts.map(([, fact]) => fact.value.toLowerCase()));
+  Object.keys(GROUPS).flatMap(rows).filter(row => guessed(row) && told.has(read(row).value.toLowerCase()))
+    .forEach(row => row.remove());
   facts.forEach(([group, fact]) => addRow(group, fact));
   changed = true;
   let added = facts.length;
@@ -233,12 +259,13 @@ $("read").onclick = async () => {
     added += fresh.length;
   }
   if (!added) return offer("В тексте не нашлось новых фактов.");
-  profile.sources = [...profile.sources.filter(source => source.id !== body.source.id), body.source];
+  const fresh = new Set(body.sources.map(source => source.id));
+  profile.sources = [...profile.sources.filter(source => !fresh.has(source.id)), ...body.sources];
   await loadOptions();                                // в списках появились значения с этого сайта
   pickers();
   sources();
-  say(`Добавлено фактов: ${added}, отброшено: ${body.dropped} (не подтверждены текстом или слишком общие). ` +
-    "Просмотрите их и уберите лишнее.");
+  say(`Добавлено фактов: ${added}, отброшено: ${body.dropped} (нет в тексте, слишком общие или уже есть). ` +
+    "Просмотрите их и уберите лишнее: непроверенные факты приводят в ленту чужие новости." + (site && body.problem ? " Сайт не прочитан: " + body.problem : ""));
   check();
 };
 
@@ -266,14 +293,21 @@ $("remove").onclick = async () => {
 
 // сайт новой компании сервис ищет сам. Если на нем есть ИНН компании, сразу читает, иначе адрес проверяет пользователь
 async function readSite() {
+  if (known.site) {                                   // официальный сайт из Викиданных
+    $("site").value = known.site;
+    return $("read").click();
+  }
   say("Ищу сайт компании…");
   const {ok, body} = await api("/api/find-site?" + new URLSearchParams({name: profile.name, inn: profile.inn}));
   if ($("site").value) return;                        // пользователь уже указал адрес
-  if (!ok || !body.site) return say("Сайт компании найти не удалось. Укажите адрес, и модель допишет факты с него.");
+  if (!ok || !body.site) {
+    if (known.article) return $("read").click();
+    return say("Сайт компании найти не удалось. Укажите адрес, и модель допишет факты с него.");
+  }
   $("site").value = body.site;
   if (body.sure) return $("read").click();
   $("site-note").innerHTML = `Похоже, это сайт компании: <a href="${esc(body.site)}" target="_blank" rel="noopener">` +
-    "откройте</a> и проверьте. Если он верный, нажмите «Дополнить с сайта».";
+    "откройте</a> и проверьте. Если он верный, нажмите «Дополнить из источников».";
 }
 
 async function loadOptions() {

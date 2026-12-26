@@ -1,7 +1,9 @@
-"""Черновик профиля новой компании: сведения из реестра, типичные факты и темы ее отрасли, факты с ее сайта.
+"""Черновик профиля новой компании: сведения из реестра, описание и сфера из Википедии, типичные факты и темы отрасли,
+факты с сайта компании и из статьи о ней.
 
-Из реестра берутся название, ОКВЭД и регион, темы и типичные факты подставляются по отрасли. Затем сервис ищет сайт
-компании (`find_site`), и языковая модель выписывает из него продукцию, сырье, покупателей, поставщиков и рынки. Как и
+Из реестра берутся название, ОКВЭД и регион, темы и типичные факты подставляются по отрасли. Если по коду реестра сферу
+не определить, она берется из Википедии (`with_article`). Затем языковая модель читает сайт компании (`find_site`) и
+статью и выписывает из них продукцию, сырье, покупателей, поставщиков и рынки. Как и
 в M4, код сверяет ответ с текстом: если в нем нет ни цитаты, которую привела модель, ни самого названия, факт
 отбрасывается. Все это пользователь видит в форме и правит до сохранения.
 """
@@ -10,6 +12,7 @@ import ipaddress
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -18,7 +21,7 @@ import httpx
 import trafilatura
 
 from backend import factors
-from backend.company import catalog
+from backend.company import catalog, wiki
 from backend.company.registry import HEADERS, Record, tidy
 from backend.llm.client import parse_json
 from backend.match.quotes import contains, normalize, words_of
@@ -30,6 +33,8 @@ GROUPS = ("products", "inputs", "customers", "suppliers", "markets")
 ABOUT = ("o-kompanii", "about", "o-nas", "company", "kompan")  # так обычно выглядит адрес страницы о компании
 OFFER = ("produk", "produc", "catalog", "katalog", "uslug", "servic")                # и о том, что она продает
 CONTACTS = ("kontakt", "contact", "rekvizit")
+AREAS = {"азия", "европа", "африка", "америка", "евразия", "океания", "снг", "мир", "зарубежье"}
+TYPICAL = ("/company/", "/about/", "/o-kompanii/")    # если меню рисует скрипт и ссылок в странице нет
 PAGES = 4                                             # страниц сайта вместе с главной
 PAGE_CHARS = 5000                                     # из одной страницы, чтобы каталог не вытеснил остальное
 SITE_CHARS = 10_000
@@ -50,6 +55,16 @@ def from_registry(record: Record) -> dict:
                        for key in factors.industry_factors(factors.industry_of(record.okved))],
             **typical, "sources": [{"id": "registry", "title": "Реестр ФНС", "url": record.url,
                                     "accessed": date.today().isoformat()}, catalog.source()]}
+
+
+def with_article(record: Record, known: dict) -> tuple[Record, dict]:
+    """Запись реестра со сферой из Википедии и сама статья. Код реестра важнее, если по нему видно, чем занимается
+    компания. Когда при этом статья о другой отрасли, она, скорее всего, об одноименной компании и не нужна."""
+    sphere = wiki.sphere(known) if known else ""
+    if wiki.clear(record.okved):
+        same = factors.industry_of(sphere) == factors.industry_of(record.okved)
+        return record, known if same else {}
+    return (replace(record, okved=sphere, activity="") if sphere else record), known
 
 
 def _check(url: str) -> None:
@@ -125,19 +140,29 @@ def find_site(name: str, inn: str, http: httpx.Client | None = None) -> tuple[st
     return url, sure
 
 
+def _home(http: httpx.Client, url: str) -> tuple[str, str]:
+    """Главная страница. Если сайт не ответил вовремя, он спрашивается еще раз."""
+    with suppress(httpx.TimeoutException):
+        return _page(http, url)
+    return _page(http, url)
+
+
 def site_text(url: str, http: httpx.Client | None = None) -> str:
     """Текст страниц о компании и о ее продукции, если ссылки на них есть и открываются, и главной страницы."""
     url = url.strip() if "://" in url else f"https://{url.strip()}"
     http = http or httpx.Client(headers=HEADERS, timeout=15)
     try:
-        html, url = _page(http, url)
+        html, url = _home(http, url)
         links = [*_links(html, url, ABOUT)[:1], *_links(html, url, OFFER)[:PAGES - 2]]
     except httpx.HTTPStatusError as error:
         raise SiteError(f"Сайт не отдает страницы программам (код {error.response.status_code}).") from error
     except (httpx.HTTPError, AttributeError) as error:
+        if "CERTIFICATE" in str(error):
+            raise SiteError("Сервис не доверяет сертификату сайта. Откройте сайт в браузере и вставьте текст о "
+                            "компании в форму.") from error
         raise SiteError("Сайт не открылся. Проверьте адрес.") from error
     pages = []
-    for link in dict.fromkeys(links):
+    for link in dict.fromkeys(links or [urljoin(url, path) for path in TYPICAL]):
         with suppress(httpx.HTTPError, SiteError):
             pages.append(_page(http, link)[0])
     texts = [(trafilatura.extract(page, favor_recall=True, include_comments=False) or "")[:PAGE_CHARS]
@@ -166,11 +191,11 @@ def _phrases(fact: dict) -> list[str]:
     return [phrase for phrase in dict.fromkeys(phrases) if 2 < len(phrase) < 40]
 
 
-def read_site(client, name: str, text: str) -> tuple[dict[str, list[dict]], int]:
-    """Факты из всего текста сайта: длинный текст модель читает по частям, повторы отбрасываются."""
+def read_site(client, name: str, text: str, source: str = "site") -> tuple[dict[str, list[dict]], int]:
+    """Факты из всего текста сайта или статьи: длинный текст модель читает по частям, повторы отбрасываются."""
     facts, dropped = {group: {} for group in GROUPS}, 0
     for start in range(0, len(text), PART):
-        found, wrong = _read_part(client, name, text[start:start + PART])
+        found, wrong = _read_part(client, name, text[start:start + PART], source)
         dropped += wrong
         for group in GROUPS:
             for fact in found[group]:
@@ -178,7 +203,7 @@ def read_site(client, name: str, text: str) -> tuple[dict[str, list[dict]], int]
     return {group: list(found.values()) for group, found in facts.items()}, dropped
 
 
-def _read_part(client, name: str, text: str) -> tuple[dict[str, list[dict]], int]:
+def _read_part(client, name: str, text: str, source: str) -> tuple[dict[str, list[dict]], int]:
     """Факты с сайта, у которых в тексте есть цитата или само название факта, и сколько фактов отброшено. Из длинного
     перечисления модель цитирует начало и свой пункт, пропуская середину, такая цитата дословной не бывает."""
     answer = parse_json(client.chat([{"role": "system", "content": PROMPT.read_text(encoding="utf-8")},
@@ -186,7 +211,7 @@ def _read_part(client, name: str, text: str) -> tuple[dict[str, list[dict]], int
     page, found, dropped = normalize(text), {}, 0
     for group in GROUPS:
         facts = [fact for fact in answer.get(group) or [] if isinstance(fact, dict) and fact.get("value")]
-        found[group] = [{"value": str(fact["value"]), "source": "site", "terms": _phrases(fact)} for fact in facts
+        found[group] = [{"value": str(fact["value"]), "source": source, "terms": _phrases(fact)} for fact in facts
                         if contains(page, normalize(str(fact.get("quote", "")).strip(" .,;:\"«»")))
                         or PhraseMatcher({"value": [str(fact["value"])]}).find(text)]
         dropped += len(facts) - len(found[group])
@@ -194,9 +219,12 @@ def _read_part(client, name: str, text: str) -> tuple[dict[str, list[dict]], int
 
 
 def split_places(markets: list[dict]) -> tuple[list[dict], list[str], list[str]]:
-    """Рынки без стран и регионов, страны и регионы. Для мест в профиле есть свои поля, и весят они меньше продукции."""
+    """Рынки без стран и регионов, страны и регионы. Для мест в профиле есть свои поля, и весят они меньше продукции.
+    Части света не нужны совсем: по слову «Азия» нашлись бы новости обо всем подряд."""
     rest, places = [], []
     for fact in markets:
+        if AREAS & {lemma(word) for word in fact["value"].split()}:
+            continue
         found = [key.split(":", 1) for key in text_factors(fact["value"]) if key.startswith(("country:", "region:"))]
         places += found
         rest += [] if found else [fact]

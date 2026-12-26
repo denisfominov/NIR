@@ -19,7 +19,8 @@
   <div class="field"><label for="name">Название</label><input id="name" required maxlength="100">
     <span class="note">Так, как компанию называют в новостях.</span></div>
   <div class="field"><label for="aliases">Другие названия</label><input id="aliases">
-    <span class="note">Через запятую: бренды, сокращения, английское написание.</span></div>
+    <span class="note">Через запятую: бренды, сокращения, английское написание, дочерние компании. Часть названий
+    подставлена из Викиданных, проданные компании уберите.</span></div>
   <div class="field"><label for="okved">Сфера деятельности</label><select id="okved" required></select>
     <span class="note">У холдинга в реестре бывает указано управление или аренда. Тогда выберите сферу сами, темы ниже
     сменятся вместе с ней.</span></div>
@@ -27,10 +28,13 @@
     <span class="note">Одно-два предложения. Их видит языковая модель, когда читает новости.</span></div>
   <div class="field"><label for="site">Сайт</label><div class="search">
       <input id="site" maxlength="200" placeholder="company.ru">
-      <button type="button" id="read">Дополнить с сайта</button></div>
-    <span class="note" id="site-note">Языковая модель прочитает до четырех страниц сайта и предложит факты. Факты,
-    которых нет в тексте сайта, сервис отбросит. Занимает две-три минуты.</span>
+      <button type="button" id="read">Дополнить из источников</button></div>
+    <span class="note" id="site-note">Языковая модель прочитает до четырех страниц сайта, статью в Википедии и годовой
+    отчет, если они есть, и предложит факты. Факты, которых нет в тексте, сервис отбросит. Занимает несколько минут.</span>
     <textarea id="text" rows="6" maxlength="20000" aria-label="Текст о компании с сайта" hidden></textarea></div>
+  <div class="field"><label for="report">Годовой отчет</label><input type="file" id="report" accept="application/pdf">
+    <span class="note" id="report-note">Файл PDF, если он есть. Сервис выберет страницы о продукции, сырье, покупателях и
+    рынках, модель прочитает их вместе с сайтом. Сам файл не сохраняется.</span></div>
   <div id="groups"></div>
   <div class="field"><span>Темы</span><div id="topics"></div>
     <span class="note">О чем еще важно знать компании: ставки, курсы, пошлины, цены на сырье.</span></div>

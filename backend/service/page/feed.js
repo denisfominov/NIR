@@ -27,7 +27,8 @@ const impacts = {}, notes = {};           // оценки влияния и со
 const key = n => `${$("company").value}/${n.id}`;
 const MARKS = {fresh: ["новые", n => n.fresh], useful: ["полезные", n => n.grade === "useful"],
                risk: ["риски", n => impacts[key(n)]?.kind === "risk"],
-               opportunity: ["возможности", n => impacts[key(n)]?.kind === "opportunity"]};
+               opportunity: ["возможности", n => impacts[key(n)]?.kind === "opportunity"],
+               events: ["без высказываний и встреч", n => !n.said]};
 let items = [], shown = [];               // новости ленты и те из них, что сейчас на странице
 let names = {}, weights = {}, health = {};  // названия фактов профиля, их веса после отметок, состояние сервиса
 let feedAt = "", searched = "", limit = PAGE, unfolded = new Set(), stale = false;
@@ -238,19 +239,25 @@ function render() {
   $("summary").innerHTML = `<button class="filter ${filtered ? "" : "on"}" data-group="all">все
     ${items.length}${items.found > items.length ? " (найдено " + items.found + ")" : ""}</button>` +
     Object.entries(LEVELS).map(([v, title]) => filter("level", v, title, count(n => n.level === v))).join("") +
-    Object.entries(MARKS).map(([v, [title, test]]) => filter("mark", v, title, count(test))).join("") +
+    // фильтр, под который подходит вся лента, ничего не меняет и не показывается
+    Object.entries(MARKS).map(([v, [title, test]]) => filter("mark", v, title, count(test) % items.length)).join("") +
     (state.fact ? `<button class="filter on" data-group="fact">${esc(names[state.fact])} – убрать</button>` : "") +
     (stale ? '<button class="link" data-group="reload">Пересчитать порядок с новыми отметками</button>' : "") +
     '<button class="link right" data-group="digest">Дайджест</button>';
   markProfile();
   const empty = items.length ? "Под выбранный фильтр новостей нет."
     : searched ? "По этому запросу за выбранный период новостей нет." : "За выбранный период подходящих новостей нет.";
-  $("feed").innerHTML = rows.slice(0, limit).map(row => row.id ? news(row) : `<div class="more">
+  // в спокойный день прямых новостей может не быть, и первые места занимают общие темы: об этом лучше сказать сразу
+  const quiet = list.length && !filtered && !searched && !items.some(n => n.level === "company" || n.level === "business");
+  const week = state.hours === "168" ? "" : '<button class="link" data-hours="168">Показать за неделю</button>';
+  $("feed").innerHTML = (quiet ? `<p class="more">Сервис не нашел за этот период новостей, в которых названы компания, ее
+    продукция или рынки. Ниже новости ее отрасли и общих тем, важных среди них может не быть. ${week}</p>` : "") +
+    (rows.slice(0, limit).map(row => row.id ? news(row) : `<div class="more">
       <button class="link" data-topic="${esc(row.topic)}">Еще
       ${row.topic === MARKET ? plural(row.hidden, "биржевая сводка", "биржевые сводки", "биржевых сводок")
         : `${plural(row.hidden, "новость", "новости", "новостей")} по теме «${esc(names[row.topic])}»`}</button></div>`).join("") +
     (rows.length > limit ? '<div class="more"><button data-topic="">Показать еще</button></div>' : "")
-    || `<p class="more">${empty}</p>`;
+    || `<p class="more">${empty}</p>`);
 }
 const refresh = () => { if (items.length) render(); };  // пока лента загружается, рисовать нечего
 
@@ -300,11 +307,12 @@ function impactHtml(n) {
   return `<div class="impact"><b class="${r.kind}">${KINDS[r.kind]}.</b> ${esc(r.effect)}
     ${r.action ? `<b>Что сделать:</b> ${esc(r.action)}` : ""}
     <div class="note">Основание: «${esc(r.quote)}». Текст написала языковая модель, цитата сверена с новостью.
-    </div></div>`;
+    Риск или возможность модель часто находит и в неважных новостях.</div></div>`;
 }
 
 $("feed").onclick = event => {
-  const button = event.target.closest("button"), {topic, grade} = button?.dataset ?? {};
+  const button = event.target.closest("button"), {topic, grade, hours} = button?.dataset ?? {};
+  if (hours) return press("hours", hours), load();
   if (topic) unfolded.add(topic);
   else if (topic === "") limit += PAGE;
   if (topic !== undefined) return refresh();

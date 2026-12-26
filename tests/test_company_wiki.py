@@ -1,8 +1,12 @@
 """Сведения о компании из Википедии: сфера деятельности, сайт, статья, проверка, что компания та."""
+import json
+
 import httpx
 import pytest
 
-from backend.company import wiki
+from backend.company import draft, registry, wiki
+from backend.service import companies
+from tests.test_feed_api import client  # noqa: F401 – client подключается как фикстура
 
 ABOUT = "«Полю́с» (англ. Polus, сокр. Пл) — российская сеть супермаркетов. Крупнейший акционер — фонд. Владеет заводом."
 PAGES = {1: {"index": 2, "title": "Полюс (компания)", "extract": ABOUT, "fullurl": "https://ru.wikipedia.org/wiki/1",
@@ -80,6 +84,15 @@ def test_silence_is_not_a_missing_article(monkeypatch):
     assert wiki.article("Полюс", refuses) == ""
 
 
+def test_draft_is_built_without_wikipedia(client, monkeypatch):  # noqa: F811
+    def silent(name):
+        raise wiki.WikiError("Википедия не ответила.")
+    monkeypatch.setattr(wiki, "card", silent)
+    monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ПОЛЮС"', "", True, "47.11"))
+    found = client.get("/api/draft/5904038293").json()
+    assert found["okved"] == "47.11" and found["hint"].startswith("Википедия не ответила")
+
+
 def test_hanging_wikipedia_does_not_hold_the_form(monkeypatch):
     """Каждый запрос ждет ответа пять секунд: после третьего сервис перестает спрашивать."""
     clock, asked = iter([0, 5, 11, 18]), []
@@ -102,3 +115,40 @@ def test_busy_search_is_asked_again(monkeypatch):
     busy = iter([httpx.Response(200, json={"error": {"code": "cirrussearch-too-busy-error"}})])
     http = httpx.Client(transport=httpx.MockTransport(lambda request: next(busy, None) or answer(request)))
     assert wiki.card("Полюс", http)["title"] == "Полюс (компания)"
+
+
+@pytest.mark.parametrize("okved, used, sphere", [("68.20.21", True, "47"), ("", True, "47"), ("47.11", True, "47.11"),
+                                                 ("62.01", False, "62.01")])
+def test_registry_code_is_kept_when_it_tells_the_business(http, okved, used, sphere):
+    """Одноименная ИТ-компания статью о торговой сети не получает."""
+    record, about = draft.with_article(registry.Record("1", "АО ПОЛЮС", "", True, okved), wiki.card("Полюс", http))
+    assert (record.okved, bool(about)) == (sphere, used)
+
+
+def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F811
+    known = {"title": "Полюс (компания)", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT,
+             "names": ["Polus"], "products": ["хлеб"], "spheres": ["розничная торговля"], "site": "https://p.example"}
+    monkeypatch.setattr(wiki, "card", lambda name: known)
+    monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ПОЛЮС"', "", True, "68.20"))
+    found = client.get("/api/draft/5904038293").json()
+    assert found["okved"] == "47" and found["description"] == "Российская сеть супермаркетов."
+    assert "68.20" in found["hint"] and found["site"] == "https://p.example"
+    assert "wiki" in {source["id"] for source in found["sources"]} and "Polus" in found["aliases"]
+    assert found["products"][0] == {"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}
+
+
+def test_facts_come_from_article_when_site_is_closed(client, monkeypatch):  # noqa: F811
+    class Model:
+        def chat(self, messages):
+            return json.dumps({"products": [{"value": "хлеб", "terms": [], "quote": "Продает хлеб"}]})
+
+    def refuse(url):
+        raise draft.SiteError("Сайт не открылся.")
+    monkeypatch.setattr(draft, "site_text", refuse)
+    monkeypatch.setattr(wiki, "article", lambda title: "Продает хлеб")
+    monkeypatch.setattr(companies, "make_client", lambda **settings: Model())
+    question = {"name": "Полюс", "site": "p.example", "article": "Полюс (компания)"}
+    found = client.post("/api/site", json=question).json()
+    assert found["facts"]["products"] == [{"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}]
+    assert found["sources"] == [] and found["problem"] == "Сайт не открылся."
+    assert client.post("/api/site", json=question | {"article": ""}).status_code == 502

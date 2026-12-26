@@ -29,7 +29,7 @@ def _full(word: str) -> list[str]:
     return [word]
 
 
-def _key(value: str) -> str:
+def key_of(value: str) -> str:
     """Одинаковый у разных форм, сокращений и порядка слов: «Подшипники» и «подшипник», «стройматериалы» и
     «материалы строительные». Слова с близким смыслом («резак» и «резец») остаются разными значениями."""
     return " ".join(sorted(part for word in lemmas(value) for part in _full(word)))
@@ -39,7 +39,7 @@ def known(group: str) -> set[str]:
     """Ключи значений группы, которые есть в справочнике."""
     facts = catalog.markets() if group == "markets" else \
         [fact for key in catalog.load()["fields"] for fact in catalog.options(key).get(group, [])]
-    return {_key(fact["value"]) for fact in facts}
+    return {key_of(fact["value"]) for fact in facts}
 
 
 def remember(facts: dict[str, list[dict]]) -> None:
@@ -48,9 +48,9 @@ def remember(facts: dict[str, list[dict]]) -> None:
     rows = []
     for group in FACT_GROUPS:
         old = known(group) if facts.get(group) else set()
-        rows += [(group, _key(fact["value"]), fact["value"], json.dumps(fact["terms"], ensure_ascii=False), now)
+        rows += [(group, key_of(fact["value"]), fact["value"], json.dumps(fact["terms"], ensure_ascii=False), now)
                  for fact in facts.get(group, [])
-                 if len(fact["value"]) <= LONGEST and _key(fact["value"]) and _key(fact["value"]) not in old]
+                 if len(fact["value"]) <= LONGEST and key_of(fact["value"]) and key_of(fact["value"]) not in old]
     with closing(feedback.connect()) as conn, conn:
         conn.executemany("INSERT OR IGNORE INTO ready_values VALUES (?, ?, ?, ?, ?)", rows)
 

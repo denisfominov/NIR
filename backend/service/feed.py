@@ -37,6 +37,16 @@ AROUND = 40                # знаков статьи до и после най
 MARKET = re.compile(r"индекс\w* (мосбирж|ртс|московской бирж|\w+ фондовой бирж)|^рынок акций|рынке акций|"
                     r"фондовые индексы|(российск|американск|европейск|азиатск)\w+ (фондов\w+ )?рын\w+ "
                     r"(акций|утром|не устоял|растерял|растет|снижается|закрыл|открыл|завершил)", re.IGNORECASE)
+# заголовок о том, что кто-то высказался или с кем-то встретился. Предложения и предупреждения ведомств сюда не входят:
+# за ними идут решения
+SAID = re.compile(r"\b(заяви|рассказа|прокомментирова|призва|отмети|назва|оцени|объясни|высказа|напомни|усомни|"
+                  r"спрогнозирова|поздрави|пообеща|посоветова|обсуди)(л|ла|ли)\b|"
+                  r"\b(считает|считают|прогнозирует|призывает)\b|"
+                  r"\b(встрети(лся|лась|лись)|посети(л|ла|ли)|обсудят|прове(л|ла|ли|дет|дут) (\w+ )?"
+                  r"(встреч|переговор|совещани)\w+|(примет|примут) участие|итоги (визит|встреч|переговор)\w*)\b|"
+                  r"^(эксперт|аналитик|экономист|политолог)\w* |"
+                  r"(?-i:^[А-ЯЁ][а-яё]+(-[А-ЯЁ][а-яё]+)?( [А-ЯЁ][а-яё]+)?: )",
+                  re.IGNORECASE)
 
 
 def plain(text: str) -> str:
@@ -130,7 +140,7 @@ def _news(item, score: float, why: list[dict], kinds: set[str], doubts=()) -> di
         place = "" if reason["fact"].startswith("geo:") else _place(reason["quote"], seen, item.get("body") or "")
         seen += "\n" + place
         news["why"].append({**reason, "reason": plain(reason["reason"]), "place": place})
-    news["market"] = _market(item["title"], why)
+    news["market"], news["said"] = _market(item["title"], why), bool(SAID.search(item["title"]))
     return news
 
 
@@ -260,10 +270,9 @@ def build(company, method: str, now: datetime, hours: int, query: str = "", job=
     return {"at": now.isoformat(), "found": len(news), "news": news}
 
 
-def guess_weights(company_id: str) -> dict[str, float]:
+def guess_weights(company) -> dict[str, float]:
     """Множитель фактов, которые сервис подставил по отрасли, а пользователь не подтвердил. В профилях эксперимента
     таких фактов нет."""
-    company = store.profiles().get(company_id)
     facts = [fact for group in FACT_GROUPS for fact in getattr(company, group)] if company else []
     return {f"term:{fact.value}": GUESS for fact in facts if fact.source == catalog.SOURCE}
 
@@ -272,7 +281,7 @@ def page(found: dict, company_id: str, k: int, taught: bool) -> dict:
     """Первые `k` новостей для страницы: с поправкой на отметки (`taught`), самими отметками и другими изданиями."""
     with closing(connect()) as conn, closing(feedback.connect()) as saved:
         weights = feedback.fact_weights(saved, company_id)
-        guesses = guess_weights(company_id)
+        guesses = guess_weights(store.profiles().get(company_id))
         both = weights | {fact: weight * weights.get(fact, 1.0) for fact, weight in guesses.items()}
         news = (by_feedback(found["news"], both) if taught else found["news"])[:k]
         _add_outlets(conn, news, found["at"])

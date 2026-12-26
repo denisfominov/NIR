@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import main
-from backend.company import store
+from backend.company import store, wiki
 from backend.company.schema import CompanyProfile
 from backend.config import get_settings
 from backend.eval import report
@@ -50,6 +50,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "load_profiles", lambda folder=None: from_files(folder) if folder else {"fert": COMPANY})
     monkeypatch.setattr(report, "RESULTS", tmp_path)
     monkeypatch.setattr(jobs, "WAIT", 0.0)
+    monkeypatch.setattr(wiki, "card", lambda name: {})        # тесты в сеть не ходят
     jobs.JOBS.clear()
     add_news([("a", "TASS", "Тестагро открыла завод", 2), ("b", "TASS", "Цены на фосфорные удобрения выросли", 5),
               ("c", "TASS", "Прогноз погоды", 1), ("d", "TASS", "Тестагро отчиталась", 24 * 10)])
@@ -106,6 +107,17 @@ def test_stock_market_digest_is_marked_unless_its_title_is_about_the_company():
     assert marked == [True, False, False]
     builders = [{"fact": "term:девелопмент жилья", "quote": "застройщиков"}]
     assert not feed._market("Индекс Мосбиржи, акции «Магнита» и бумаги застройщиков: дайджест", builders)
+
+
+@pytest.mark.parametrize("title, said", [
+    ("Силуанов: бюджет исполнен", True), ("Кремль оценил идею лимита трафика", True),
+    ("Аналитик не исключает роста", True), ("Путин провел совещание по транспорту", True),
+    ("Омбудсмены встретились на границе", True), ("Путин принял участие в запуске трассы", False),
+    ("СПФС: как работает система", False), ("В Госдуме предложили ограничить долю марок сетей", False),
+    ("«Магнит» открыл распределительный центр", False), ("Названа цена сделки", False)])
+def test_statements_are_told_from_events(title, said):
+    item = {"id": "s", "url": "", "source": "ТАСС", "published_at": "", "title": title}
+    assert feed._news(item, 1, [], set())["said"] is said
 
 
 def test_search_puts_news_linked_with_profile_first(client):

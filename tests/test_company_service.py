@@ -21,6 +21,11 @@ RECORD = registry.Record("5904038293", 'ООО "СТАНКОЗАВОД"', "Пе�
 SITE = "Завод выпускает токарные станки для машиностроения, поставляет их в Китай и верфям Пермского края. " * 3
 
 
+def profile_only(answer: dict) -> dict:
+    """Профиль без подсказок форме, их страница убирает перед сохранением."""
+    return {key: value for key, value in answer.items() if key not in ("article", "site", "hint")}
+
+
 def http(answer):
     return httpx.Client(transport=httpx.MockTransport(answer))
 
@@ -102,7 +107,7 @@ def test_region_from_registry(text, region):
 
 def test_draft_can_be_saved_and_gives_news(client, monkeypatch):  # noqa: F811
     monkeypatch.setattr(registry, "record", lambda inn: RECORD)
-    found = client.get(f"/api/draft/{RECORD.inn}").json()
+    found = profile_only(client.get(f"/api/draft/{RECORD.inn}").json())
     assert found["name"] == "Станкозавод" and "commodities:metals" in {topic["key"] for topic in found["topics"]}
     assert client.put(f"/api/company/{found['id']}", json=found).json() == {"id": "inn-5904038293"}
     assert {"id": "inn-5904038293", "name": "Станкозавод", "inn": "5904038293", "industry": "Металлы и добыча"} \
@@ -164,7 +169,29 @@ def test_facts_from_site(client, monkeypatch):  # noqa: F811
     assert [fact["terms"] for fact in found["facts"]["customers"]] == [["машиностроение"]]    # «завод» слишком общее
     assert [fact["value"] for fact in found["facts"]["markets"]] == ["судостроение"]
     assert found["countries"] == ["КИТАЙ"] and found["operating_regions"] == ["Пермский край"]
-    assert found["dropped"] == 2 and found["source"]["url"] == "https://zavod.example"
+    assert found["dropped"] == 2 and found["sources"][0]["url"] == "https://zavod.example"
+
+
+def test_one_phrase_belongs_to_one_fact():
+    """«Тарифы» искали бы три факта сразу, а «грузовые автомобили» уже есть в форме в единственном числе."""
+    def fact(value, *terms):
+        return {"value": value, "source": "site", "terms": [value, *terms]}
+    facts = {"products": [fact("сотовая связь", "тарифы"), fact("тарифы"), fact("роуминг", "тариф"),
+                          fact("грузовые автомобили")], "inputs": [fact("Роуминг")]}
+    assert companies.distinct(facts, ["грузовой автомобиль"]) == {
+        "products": [fact("сотовая связь", "тарифы"), fact("роуминг")], "inputs": []}
+
+
+def test_fact_from_two_sources_is_one_row():
+    site = {"value": "товары для дома", "source": "site", "terms": ["товары для дома"]}
+    article = {"value": "Товары для дома", "source": "wiki", "terms": ["Товары для дома", "посуда"]}
+    assert companies.distinct({"products": [site, article]}) == {
+        "products": [{**site, "terms": ["товары для дома", "посуда"]}]}
+
+
+@pytest.mark.parametrize("market", ["Азия", "страны СНГ", "рынки Европы"])
+def test_continents_are_not_markets(market):
+    assert draft.split_places([{"value": market, "source": "site", "terms": [market]}]) == ([], [], [])
 
 
 def test_text_can_be_pasted_when_site_refuses(client, monkeypatch):  # noqa: F811
@@ -176,6 +203,30 @@ def test_text_can_be_pasted_when_site_refuses(client, monkeypatch):  # noqa: F81
     answer = client.post("/api/site", json=question)
     assert answer.status_code == 502 and "код 403" in answer.json()["detail"]
     assert client.post("/api/site", json=question | {"text": SITE}).json()["facts"]["products"]
+
+
+def test_scripted_menu_and_slow_site_do_not_hide_the_text(monkeypatch):
+    """На главной нет ссылок, потому что меню рисует скрипт, и сайт отвечает только со второго раза."""
+    monkeypatch.setattr(draft, "_check", lambda url: None)
+    asked = []
+
+    def answer(request):
+        asked.append(request.url.path)
+        if len(asked) == 1:
+            raise httpx.ConnectTimeout("нет ответа")
+        if request.url.path == "/company/":
+            return httpx.Response(200, html=f"<html><body><article><p>{SITE}</p></article></body></html>")
+        return httpx.Response(200 if request.url.path == "/" else 404, html="<html><body><div></div></body></html>")
+    assert draft.site_text("zavod.example/", http(answer)).startswith("Завод выпускает токарные станки")
+
+
+def test_untrusted_certificate_is_explained(monkeypatch):
+    monkeypatch.setattr(draft, "_check", lambda url: None)
+
+    def refuse(request):
+        raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")
+    with pytest.raises(draft.SiteError, match="сертификату"):
+        draft.site_text("zavod.example", http(refuse))
 
 
 def test_site_text_reads_page_about_company(monkeypatch):
@@ -266,7 +317,7 @@ def test_catalog_covers_every_field_of_activity():
 def test_draft_is_filled_with_typical_facts(client, monkeypatch):  # noqa: F811
     monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ООО "СТАН"', "", True, "46.62",
                                                                         "Торговля оптовая станками"))
-    found = client.get("/api/draft/5904038293").json()
+    found = profile_only(client.get("/api/draft/5904038293").json())
     assert [fact["value"] for fact in found["products"]] == ["станки", "режущий инструмент"][:len(found["products"])]
     assert found["inputs"] and found["suppliers"] and {fact["source"] for fact in found["inputs"]} == {"industry"}
     found["sources"] = found["sources"][:1]            # выбранное из списка форма присылает без записи об источнике
@@ -319,7 +370,7 @@ def test_checko_gives_site_products_and_customers(client, monkeypatch):  # noqa:
     monkeypatch.setattr(checko, "CARDS", {})
     monkeypatch.setattr(checko, "httpx", SimpleNamespace(Client=lambda **settings: fake, HTTPError=httpx.HTTPError))
     monkeypatch.setattr(registry, "record", lambda inn: RECORD)
-    found = client.get(f"/api/draft/{RECORD.inn}").json()
+    found = profile_only(client.get(f"/api/draft/{RECORD.inn}").json())
     assert [fact["value"] for fact in found["products"]] == ["станки", "промышленные роботы"]
     assert [fact["value"] for fact in found["customers"]] == ["Верфь"]
     assert [fact["value"] for fact in found["inputs"]] == ["подшипники"]
@@ -355,7 +406,7 @@ def test_unconfirmed_facts_weigh_less(client):  # noqa: F811
         cid = client.put("/api/company/new", json=profile | {"inputs": [fact | {"source": source}]}).json()["id"]
         return client.get(f"/api/feed/{cid}").json()["news"][0]["score"]
     assert score("industry") < score("user")
-    assert not any(feed.guess_weights(company) for company in load.load_profiles())    # эксперимента это не касается
+    assert not any(map(feed.guess_weights, load.load_profiles().values()))    # эксперимента это не касается
 
 
 def test_new_values_from_site_appear_in_ready_lists(client, monkeypatch):  # noqa: F811
@@ -388,7 +439,7 @@ def test_ready_value_is_known_in_another_form_and_stays_removed(client):  # noqa
 
 
 def test_abbreviation_needs_a_word_after_it():
-    assert ready._key("сельхозтехника") == ready._key("сельскохозяйственная техника")
+    assert ready.key_of("сельхозтехника") == ready.key_of("сельскохозяйственная техника")
     assert [ready._full(word) for word in ("медведь", "госпиталь", "специалист")] == [["медведь"], ["госпиталь"],
                                                                                       ["специалист"]]
 

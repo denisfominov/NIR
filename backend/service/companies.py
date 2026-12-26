@@ -7,11 +7,11 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from backend import factors, vocabulary
-from backend.company import catalog, checko, draft, registry, store
+from backend.company import catalog, checko, document, draft, registry, store, wiki
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
@@ -144,10 +144,35 @@ def drop_common(facts: dict[str, list[dict]]) -> dict[str, list[dict]]:
     return {group: [fact for fact in found if fact["terms"]] for group, found in kept.items()}
 
 
+def distinct(facts: dict[str, list[dict]], known: list[str] = ()) -> dict[str, list[dict]]:
+    """Каждая фраза ищет один факт. То же значение в другой форме («грузовые автомобили» после «грузовой автомобиль») и
+    фраза, которая уже есть у другого факта или в `known`, убираются: на балл M3 они не влияют, но одно слово новости
+    стояло бы в основаниях несколькими фактами. Новые фразы того же факта из второго источника переходят к первому."""
+    seen, kept = {ready.key_of(phrase) for phrase in known}, {group: [] for group in facts}
+    for group, found in facts.items():
+        for fact in found:
+            terms = [term for term in fact["terms"] if ready.key_of(term) not in seen]
+            seen |= {ready.key_of(term) for term in terms}
+            same = next((old for old in kept[group] if ready.key_of(old["value"]) == ready.key_of(fact["value"])), None)
+            if same:
+                same["terms"] += terms
+            elif terms:
+                kept[group].append({**fact, "terms": terms})
+    return kept
+
+
 @router.get("/api/draft/{inn}")
 def new_company(inn: str):
-    """Черновик профиля по записи реестра, данным Чекко и справочнику отрасли. Он не сохраняется: пользователь
-    сначала видит его в форме."""
+    """Черновик профиля по записи реестра, данным Чекко, статье Википедии и справочнику отрасли. Он не сохраняется:
+    пользователь сначала видит его в форме. `article` и `site` – статья и адрес сайта, которые прочтет модель, `hint` –
+    что пользователю стоит проверить."""
+    found = gather(inn)
+    ready.remember({group: found[group] for group in FACT_GROUPS if group in found})
+    return found
+
+
+def gather(inn: str) -> dict:
+    """Черновик без записи в списки готовых значений: им пользуется и эксперимент (`backend/eval/drafts.py`)."""
     try:
         record = registry.record(inn)
     except registry.RegistryError as error:
@@ -157,13 +182,39 @@ def new_company(inn: str):
     known = checko.card(inn, record.okved)
     if not record.okved and known:
         record = replace(record, okved=known["okved"], activity=known["activity"])
+    listed = record.okved
+    try:
+        about, silent = wiki.card(registry.tidy(record.title)), ""
+    except wiki.WikiError as error:                   # черновик собирается из остальных источников
+        about, silent = {}, f"{error} Чтобы добавить описание, сферу и другие названия, откройте форму еще раз. "
+    record, about = draft.with_article(record, about)
     found, facts = draft.from_registry(record), known.get("facts", {})
+    if about:
+        found["description"] = wiki.first_sentence(about["about"]) or found["description"]
+        found["sources"].append(wiki.source(about))
+        common = usage(about.get("names", []))[1]
+        found["aliases"] += [name for name in about.get("names", []) if name not in common]
+        told = wiki.products(about)                   # подтвержденное стоит перед догадками по отрасли
+        found["products"] = told + [fact for fact in found.get("products", [])
+                                    if fact["value"].lower() not in {one["value"].lower() for one in told}]
     if any(facts.values()):                           # подтвержденное контрактами стоит вместо догадок по отрасли
         found["sources"].append(checko.source(inn))
         found |= {group: rows for group, rows in facts.items() if rows}
     kept = drop_common({group: found[group] for group in FACT_GROUPS if group in found})
-    ready.remember(kept)
-    return found | kept
+    return found | kept | {"article": about.get("title", ""), "site": about.get("site", ""),
+                           "hint": silent + _what_to_check(listed, record.okved, about)}
+
+
+def _what_to_check(listed: str, okved: str, about: dict) -> str:
+    """Подсказка над формой: откуда взята сфера деятельности и та ли компания в статье."""
+    hint = f"Описание взято из статьи Википедии «{about['title']}», проверьте, что она об этой компании. " if about \
+        else ""
+    if okved != listed:
+        code = f"стоит код {listed}, по нему" if listed else "нет кода ОКВЭД, поэтому"
+        return hint + f"В реестре {code} не видно, чем занимается компания. Сфера определена по Википедии."
+    if not wiki.clear(okved):
+        return hint + "По реестру не видно, чем занимается компания. Выберите сферу сами."
+    return hint
 
 
 @router.get("/api/find-site")
@@ -183,27 +234,61 @@ def typical_facts(okved: str = Query(max_length=12)):
 
 class Site(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    site: str = Field(min_length=4, max_length=200)
+    site: str = Field("", max_length=200)
+    article: str = Field("", max_length=200)             # название статьи Википедии о компании
     text: str = Field("", max_length=20_000)             # текст с сайта, если сам сервис открыть его не смог
+    report: str = Field("", max_length=20_000)           # страницы годового отчета, их выбирает /api/document
+    report_title: str = Field("", max_length=200)
+    known: list[str] = Field([], max_length=500)         # фразы, которые уже есть в форме
+
+
+@router.post("/api/document")
+def read_document(content: bytes = Body(media_type="application/pdf")):
+    """Страницы годового отчета, на которых сказано о продукции, сырье, покупателях и рынках. Файл не сохраняется."""
+    try:
+        text, pages, total = document.excerpt(content)
+    except document.DocumentError as error:
+        raise HTTPException(422, str(error)) from error
+    return {"text": text, "pages": pages, "total": total}
 
 
 @router.post("/api/site")
 def facts_from_site(body: Site):
-    """Факты для профиля с сайта компании, модель читает его две-три минуты. Слишком общие фразы убираются,
-    а с ними и факты, которые больше не по чему искать. Если сайт не прочитан, ответ 502."""
+    """Факты для профиля из годового отчета, с сайта компании и из статьи Википедии, модель читает их несколько минут.
+    Слишком общие фразы убираются, а с ними и факты, которые больше не по чему искать. Если читать нечего, ответ 502."""
+    found = read_sources(body)
+    ready.remember(found["facts"])
+    return found
+
+
+def read_sources(body: Site) -> dict:
+    """То же без записи в списки готовых значений."""
+    problem, text = "Укажите адрес сайта.", body.text.strip()[:draft.SITE_CHARS]
+    if not text and body.site.strip():
+        try:
+            text = draft.site_text(body.site)
+        except draft.SiteError as error:
+            problem = str(error)
+    texts = {document.SOURCE: body.report.strip(), "site": text,
+             wiki.SOURCE: wiki.article(body.article) if body.article else ""}
+    if not any(texts.values()):
+        raise HTTPException(502, problem)
+    facts, dropped = {group: [] for group in FACT_GROUPS}, 0
     try:
-        text = body.text.strip()[:draft.SITE_CHARS] or draft.site_text(body.site)
-        facts, dropped = draft.read_site(make_client(max_tokens=2500, timeout=600), body.name, text)
-    except draft.SiteError as error:
-        raise HTTPException(502, str(error)) from error
+        for source, text in texts.items():
+            found, wrong = draft.read_site(make_client(max_tokens=2500, timeout=600), body.name, text, source)
+            dropped += wrong
+            for group in FACT_GROUPS:
+                facts[group] += found[group]
     except LLMUnavailable as error:
         raise HTTPException(503, str(error)) from error
     facts["markets"], countries, regions = draft.split_places(facts["markets"])
-    kept = drop_common(facts)
-    ready.remember(kept)
+    kept = drop_common(distinct(facts, body.known))
     dropped += sum(len(facts[group]) - len(kept[group]) for group in facts)
     return {"facts": kept, "countries": countries, "operating_regions": regions, "dropped": dropped,
-            "source": draft.site_source(body.site)}
+            "sources": ([draft.site_source(body.site)] if texts["site"] and body.site.strip() else [])
+            + ([document.source(body.report_title)] if texts[document.SOURCE] else []),
+            "problem": "" if texts["site"] else problem}
 
 
 class Ready(BaseModel):
