@@ -88,6 +88,7 @@ class CompanyProfile(BaseModel):
     countries: list[str] = []
     customers: list[Fact] = []
     suppliers: list[Fact] = []
+    competitors: list[Fact] | None = None             # None – не указаны, сервис предложит их по виду деятельности
     topics: list[Topic] = []
     exclude: list[str] = []                           # новости с этими фразами сервис не показывает
     sources: list[Source] = Field(min_length=1)
@@ -123,7 +124,8 @@ class CompanyProfile(BaseModel):
         known = [source.id for source in self.sources]
         if len(set(known)) != len(known):
             raise ValueError("id источников повторяются")
-        cited = [item.source for group in (*FACT_GROUPS, "topics") for item in getattr(self, group)]
+        cited = [item.source for group in (*FACT_GROUPS, "competitors", "topics")
+                 for item in getattr(self, group) or []]
         missing = sorted(set(cited) - set(known))
         if missing:
             raise ValueError(f"ссылки на неизвестные источники: {', '.join(missing)}")

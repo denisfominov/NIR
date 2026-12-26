@@ -14,6 +14,7 @@
 
 import hashlib
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,46 +41,98 @@ RETRY_AFTER = (1, 3)   # секунд между повторами, если с
 class OffClient:
     model = "off"
 
-    def chat(self, messages: list[dict]) -> str:
+    def chat(self, messages: list[dict], options: str = "") -> str:
         raise LLMUnavailable(MODEL_OFF)
+
+    choose = chat
+
+    def known(self, messages: list[dict], options: str = "") -> None:
+        return None
 
 
 class HttpClient:
-    """OpenAI-совместимый сервер. Ответ просится в виде JSON-объекта."""
+    """OpenAI-совместимый сервер. Ответ просится в виде JSON-объекта. С `tick` он приходит по частям, и после каждой
+    части вызывается эта функция. Если она поднимет исключение, соединение закроется и сервер перестанет писать."""
 
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 180.0, seed: int = 0,
-                 transport: httpx.BaseTransport | None = None, max_tokens: int = 800):
+                 transport: httpx.BaseTransport | None = None, max_tokens: int = 800, tick=None):
         self.model = model
         self.seed = seed
         self.max_tokens = max_tokens
+        self.tick = tick
+        self.found: str | None = None                  # см. version
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         self.timeout = timeout
         self.http = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout,
                                  transport=transport)
 
-    def _post(self, body: dict) -> httpx.Response:
+    def version(self) -> str:
+        """Отпечаток весов и версия сервера Ollama. У другого сервера их не узнать, тогда пустая строка."""
+        if self.found is None:
+            root = str(self.http.base_url).rstrip("/").removesuffix("/v1")
+            try:
+                models = self.http.get(f"{root}/api/tags", timeout=5).raise_for_status().json()["models"]
+                digest = next(model["digest"] for model in models if model["name"] == self.model)
+                server = self.http.get(f"{root}/api/version", timeout=5).raise_for_status().json()["version"]
+                self.found = f"{digest[:12]}, ollama {server}"
+            except (httpx.HTTPError, ValueError, KeyError, StopIteration):
+                self.found = ""
+        return self.found
+
+    def _post(self, body: dict) -> dict:
+        response = self.http.post("/chat/completions", json=body)
+        response.raise_for_status()
+        return response.json()["choices"][0]
+
+    def _stream(self, body: dict) -> dict:
+        text = ""
+        with self.http.stream("POST", "/chat/completions", json=body | {"stream": True}) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                self.tick()
+                part = json.loads(line.removeprefix("data: ")) if line.startswith("data: {") else {}
+                if "error" in part:
+                    raise LLMUnavailable(f"Сервер языковой модели оборвал ответ: {part['error']}")
+                for choice in part.get("choices", []):
+                    text += choice["delta"].get("content") or ""
+        return {"message": {"content": text}}
+
+    def _again(self, send, body: dict) -> dict:
         """Запрос с повтором, если с сервером нет соединения: он мог перезапускаться. Ошибки самой модели не
         повторяются, при температуре 0 ответ был бы тем же."""
         for pause in RETRY_AFTER:
             try:
-                return self.http.post("/chat/completions", json=body)
+                return send(body)
             except httpx.ConnectError:
                 time.sleep(pause)
-        return self.http.post("/chat/completions", json=body)
+        return send(body)
 
     def chat(self, messages: list[dict]) -> str:
         # max_tokens обрывает зациклившийся ответ, обычный ответ в 2–3 раза короче
-        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed,
-                "max_tokens": self.max_tokens, "response_format": {"type": "json_object"}}
+        return self._answer(messages, max_tokens=self.max_tokens,
+                            response_format={"type": "json_object"})["message"]["content"]
+
+    def choose(self, messages: list[dict], options: str) -> str:
+        """Вероятности ответов одним знаком из `options`, JSON. Модель пишет один токен, поэтому отвечает в несколько
+        раз быстрее. Если сервер не передает вероятности, весь вес у выбранного знака."""
+        choice = self._answer(messages, max_tokens=1, logprobs=True, top_logprobs=20)
+        found = dict.fromkeys(options, 0.0)
+        tokens = ((choice.get("logprobs") or {}).get("content") or [{}])[0].get("top_logprobs")
+        for token in tokens or [{"token": choice["message"]["content"], "logprob": 0.0}]:
+            sign = token["token"].strip()
+            if sign in found:
+                found[sign] += math.exp(token["logprob"])
+        return json.dumps({sign: round(value, 4) for sign, value in found.items()})
+
+    def _answer(self, messages: list[dict], **settings) -> dict:
+        body = {"model": self.model, "messages": messages, "temperature": 0, "seed": self.seed, **settings}
         try:
-            response = self._post(body)
-            response.raise_for_status()
+            return self._again(self._stream if self.tick and body["max_tokens"] > 1 else self._post, body)
         except httpx.TimeoutException as error:
             raise LLMUnavailable(f"Языковая модель не ответила за {self.timeout / 60:.0f} мин. Возможно, она занята "
                                  "другим запросом, попробуйте позже.") from error
         except httpx.HTTPError as error:
             raise LLMUnavailable(f"Сервер языковой модели не отвечает: {error}") from error
-        return response.json()["choices"][0]["message"]["content"]
 
 
 class CachedClient:
@@ -90,35 +143,47 @@ class CachedClient:
         self.model = client.model
         self.conn = db.connect(path, db.CACHE)
 
-    def key(self, messages: list[dict]) -> str:
-        payload = json.dumps({"model": self.model, "messages": messages}, ensure_ascii=False, sort_keys=True)
+    def key(self, messages: list[dict], options: str = "") -> str:
+        asked = {"model": self.model, "messages": messages} | ({"options": options} if options else {})
+        payload = json.dumps(asked, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(payload.encode()).hexdigest()
 
+    def known(self, messages: list[dict], options: str = "") -> str | None:
+        """Готовый ответ из кэша, без обращения к модели."""
+        row = self.conn.execute("SELECT answer FROM answers WHERE key = ?", (self.key(messages, options),)).fetchone()
+        return row[0] if row else None
+
     def chat(self, messages: list[dict]) -> str:
-        key = self.key(messages)
-        row = self.conn.execute("SELECT answer FROM answers WHERE key = ?", (key,)).fetchone()
-        if row:
-            return row[0]
-        answer = self.client.chat(messages)
+        return self._cached(messages, "", self.client.chat)
+
+    def choose(self, messages: list[dict], options: str) -> str:
+        return self._cached(messages, options, lambda messages: self.client.choose(messages, options))
+
+    def _cached(self, messages: list[dict], options: str, ask) -> str:
+        answer = self.known(messages, options)
+        if answer is not None:
+            return answer
+        answer, version = ask(messages), getattr(self.client, "version", str)()
         # тот же вопрос мог прийти из другого запроса, пока модель отвечала: первый ответ остается. `with` закрывает
         # транзакцию и при ошибке, иначе открытая транзакция держит блокировку и другие процессы получают
         # «database is locked»
         with self.conn:
-            self.conn.execute("INSERT OR IGNORE INTO answers VALUES (?, ?, ?, ?)",
-                              (key, self.model, answer, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            self.conn.execute("INSERT OR IGNORE INTO answers VALUES (?, ?, ?, ?, ?)",
+                              (self.key(messages, options), self.model, answer,
+                               datetime.now(timezone.utc).isoformat(timespec="seconds"), version))
         return answer
 
 
-def make_client(settings=None, model: str = "", max_tokens: int = 800, timeout: float = 180.0):
+def make_client(settings=None, model: str = "", max_tokens: int = 800, timeout: float = 180.0, tick=None):
     """Клиент по настройкам. С `off` методы на модели не запускаются, остальные работают как раньше. `model`
-    заменяет модель из настроек (так создается судья для разметки)."""
+    заменяет модель из настроек (так создается судья для разметки), `tick` описан в `HttpClient`."""
     settings = settings or get_settings()
     if settings.llm_backend == "off":
         return OffClient()
     if settings.llm_backend != "openai":
         raise ValueError(f"неизвестный LLM_BACKEND={settings.llm_backend!r}, ожидается off или openai")
     client = HttpClient(settings.llm_base_url, model or settings.llm_model, settings.llm_api_key, timeout,
-                        max_tokens=max_tokens)
+                        max_tokens=max_tokens, tick=tick)
     return CachedClient(client, settings.llm_cache_path)
 
 

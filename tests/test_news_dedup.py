@@ -1,3 +1,4 @@
+from backend.news import dedup
 from backend.news.dedup import group_duplicates
 
 
@@ -55,3 +56,15 @@ def test_urls():
         item("d", "banki", "Four", url="https://banki.example/news/?id=2"),
     ]
     assert groups_of(items) == [["a", "b"], ["c"], ["d"]]
+
+
+def test_every_close_pair_is_found_in_any_block(monkeypatch):
+    # 40 записей об одном событии раз в 6 часов: пара есть у каждых двух, между которыми не больше 72 часов
+    items = [item(f"n{i}", f"s{i}", "Earthquake hit Tibet",
+                  published=f"2026-10-{1 + i // 4:02}T{i % 4 * 6:02}:00:00+00:00") for i in range(40)][::-1]
+    every = {(a, b) for a in range(40) for b in range(a + 1, 40) if b - a <= 12}
+    for block in (1, 7, 500):
+        monkeypatch.setattr(dedup, "BLOCK", block)
+        assert set(dedup.similar_pairs(items, dedup.vectors(items), 0.4)) == every
+    items[3] = {**items[3], "published_at": None, "fetched_at": None}         # без времени – пара с любой записью
+    assert set(dedup.similar_pairs(items, dedup.vectors(items), 0.4)) >= {(3, b) for b in range(4, 40)}

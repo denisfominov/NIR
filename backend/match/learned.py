@@ -41,8 +41,10 @@ C_GRID = np.logspace(-3, 2, 11)
 FOLDS = 5
 
 
-def features(company: CompanyProfile, items, now: datetime, embedder=None) -> np.ndarray:
-    """Матрица признаков новостей окна для одной компании."""
+def features(company: CompanyProfile, items, now: datetime, embedder=None, chosen=None) -> np.ndarray:
+    """Матрица признаков новостей окна для одной компании. `chosen` – номера новостей, если нужны не все: балл BM25
+    зависит от всего окна, а векторы считаются только для них."""
+    chosen = range(len(items)) if chosen is None else chosen
     matcher = matcher_for(company)
     texts = [news_text(item) for item in items]
     index = index_of(tuple(texts))
@@ -50,12 +52,13 @@ def features(company: CompanyProfile, items, now: datetime, embedder=None) -> np
     bm25 = np.array([index.score(query, i) for i in range(len(items))])
     bm25 = bm25 / bm25.max() if len(items) and bm25.max() > 0 else bm25
     dense = np.zeros(len(items))
-    if embedder is not None and items:
+    if embedder is not None and chosen:
         center = unit(embedder.embed([profile_text(company)])[0])
-        vectors = embedder.embed([text[:NEWS_CHARS] for text in texts])
-        dense = np.array([float(unit(vector) @ center) for vector in vectors])
+        vectors = embedder.embed([texts[i][:NEWS_CHARS] for i in chosen])
+        dense[list(chosen)] = [float(unit(vector) @ center) for vector in vectors]
     rows = []
-    for i, item in enumerate(items):
+    for i in chosen:
+        item = items[i]
         evidence = matcher.evidence(item)
         found = {e.kind for e in evidence}
         in_title = {e.kind for e in evidence if e.in_title}
@@ -63,7 +66,7 @@ def features(company: CompanyProfile, items, now: datetime, embedder=None) -> np
         age = max((now - datetime.fromisoformat(item["published_at"])).total_seconds() / 3600, 0.0)
         rows.append([*(kind in found for kind in KINDS), *(kind in in_title for kind in KINDS), FOREIGN in doubts,
                      INCIDENT in doubts, math.log1p(age), bm25[i], dense[i], math.log(item.get("group_size") or 1)])
-    return np.asarray(rows, dtype=float).reshape(len(items), len(FEATURES))
+    return np.asarray(rows, dtype=float).reshape(len(chosen), len(FEATURES))
 
 
 @dataclass

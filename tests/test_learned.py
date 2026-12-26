@@ -3,6 +3,7 @@ import pytest
 
 from backend.eval import m5
 from backend.match import learned
+from tests.test_dense import Words
 from tests.test_run import COMPANY, at, raw
 
 
@@ -16,6 +17,15 @@ def test_features_describe_profile_evidence_age_and_sources():
     assert row["возраст, ч (log)"] == pytest.approx(np.log1p(24))
     assert row["число лент (log)"] == pytest.approx(np.log(3))
     assert X[1, :10].sum() == 0
+
+
+def test_features_of_chosen_news_need_only_their_vectors():
+    items = [{**raw(name, title, 16), "group_size": 1} for name, title in
+             [("a", "Тестагро открыла цех"), ("b", "Прогноз погоды"), ("c", "Сталь подорожала")]]
+    words = Words()
+    chosen = learned.features(COMPANY, items, at(17), words, [2, 0])
+    assert (chosen == learned.features(COMPANY, items, at(17), Words())[[2, 0]]).all()
+    assert len(words.texts) == 3 and not any("погоды" in text for text in words.texts)      # профиль и две новости
 
 
 def synthetic(seed=0):

@@ -29,6 +29,30 @@ SOURCES = [
     {"id": "et", "name": "Economic Times", "url": "https://economictimes.indiatimes.com/rssfeedsdefault.cms",
      "country": "IN"},
 ]
+# ведомства и отраслевые издания добавлены 24.12.2026 для сервиса, в срезах эксперимента новостей из них нет
+INDUSTRY = [
+    {"id": "minpromtorg", "name": "Minpromtorg", "url": "https://minpromtorg.gov.ru/rss", "country": "RU",
+     "official": True},
+    {"id": "minenergo", "name": "Minenergo", "url": "https://minenergo.gov.ru/rss/", "country": "RU",
+     "official": True},
+    {"id": "soyuzmash", "name": "SoyuzMash", "url": "https://soyuzmash.ru/rss/", "country": "RU"},
+    {"id": "sdelanounas", "name": "Sdelano u nas", "url": "https://sdelanounas.ru/index/rss/", "country": "RU"},
+    {"id": "dprom", "name": "Dprom.online", "url": "https://dprom.online/feed/", "country": "RU"},
+    {"id": "stroygaz", "name": "Stroygaz", "url": "https://stroygaz.ru/rss/", "country": "RU"},
+    {"id": "pharmvestnik", "name": "Pharmvestnik", "url": "https://pharmvestnik.ru/rss.xml", "country": "RU"},
+    {"id": "vademec", "name": "Vademecum", "url": "https://vademec.ru/rss/", "country": "RU"},
+    {"id": "cnews", "name": "CNews", "url": "https://www.cnews.ru/inc/rss/news.xml", "country": "RU"},
+    {"id": "comnews", "name": "ComNews", "url": "https://www.comnews.ru/rss", "country": "RU"},
+    {"id": "antimalware", "name": "Anti-Malware", "url": "https://www.anti-malware.ru/news/feed", "country": "RU"},
+    {"id": "aviation21", "name": "Aviation21", "url": "https://aviation21.ru/feed/", "country": "RU"},
+    {"id": "paluba", "name": "Paluba.Media", "url": "https://paluba.media/feed", "country": "RU"},
+    {"id": "seanews", "name": "SeaNews", "url": "https://seanews.ru/feed/", "country": "RU"},
+    {"id": "agbz", "name": "AgBZ", "url": "https://agbz.ru/rss/", "country": "RU"},
+    {"id": "specagro", "name": "Specagro", "url": "https://specagro.ru/rss.xml", "country": "RU"},
+    {"id": "dairynews", "name": "DairyNews", "url": "https://dairynews.today/rss/", "country": "RU"},
+    {"id": "newretail", "name": "New Retail", "url": "https://new-retail.ru/rss/", "country": "RU"},
+]
+SOURCES += INDUSTRY
 
 # ленты на английском: их заголовки и анонсы переводятся на русский (`backend/news/translate.py`)
 ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et"}
@@ -38,7 +62,24 @@ TITLES = {"cbr": "Банк России", "interfax": "Интерфакс", "tas
           "vedomosti": "Ведомости", "rbc": "РБК", "rg": "Российская газета", "izvestia": "Известия", "finam": "Финам",
           "banki": "Банки.ру", "retail": "Retail.ru", "lenta": "Лента.ру", "gazeta": "Газета.ру", "kursiv": "Курсив",
           "belta": "БелТА", "gazetauz": "Газета.уз", "eu_council": "Совет ЕС", "bbc": "BBC", "cnbc": "CNBC",
-          "oilprice": "OilPrice", "scmp": "South China Morning Post", "cgtn": "CGTN", "et": "Economic Times"}
+          "oilprice": "OilPrice", "scmp": "South China Morning Post", "cgtn": "CGTN", "et": "Economic Times",
+          "minpromtorg": "Минпромторг", "minenergo": "Минэнерго",
+          "soyuzmash": "СоюзМаш", "sdelanounas": "Сделано у нас", "dprom": "Добывающая промышленность",
+          "stroygaz": "Строительная газета", "pharmvestnik": "Фармацевтический вестник", "vademec": "Vademecum",
+          "cnews": "CNews", "comnews": "ComNews", "antimalware": "Anti-Malware", "aviation21": "Авиация России",
+          "paluba": "Paluba.Media", "seanews": "SeaNews", "agbz": "Аграрный бизнес", "specagro": "Спецагро",
+          "dairynews": "DairyNews", "newretail": "New Retail"}
+
+
+COUNTRIES = {"RU": "Россия", "KZ": "Казахстан", "BY": "Беларусь", "UZ": "Узбекистан", "EU": "Евросоюз",
+             "GB": "Великобритания", "US": "США", "HK": "Гонконг", "CN": "Китай", "IN": "Индия"}
+
+
+def origin(item) -> str:
+    """Издание и его страна в скобках, для вопроса модели. О событиях у себя дома издание пишет «совет директоров
+    сохранил ставку» и страну не называет."""
+    known = [TITLES.get(item.get("source_id")), COUNTRIES.get(item.get("country"))]
+    return f" ({', '.join(filter(None, known))})" if any(known) else ""
 
 
 def safe_url(url: str) -> str:

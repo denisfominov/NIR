@@ -94,17 +94,20 @@ def health():
 
 @app.get("/api/sources")
 def sources():
-    """Откуда берутся новости: сколько новых записей дала каждая лента за сутки, когда вышла последняя и ответила ли
-    лента при последнем сборе."""
+    """Откуда берутся новости: сколько новых записей дала каждая лента за сутки, когда вышла последняя, ответила ли
+    лента при последнем сборе и за какие часы последних суток новости могли пропасть (`gaps`)."""
     day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     with closing(connect()) as conn:
         found = {row[0]: row[1:] for row in conn.execute(
             "SELECT source_id, MAX(COALESCE(published_at, fetched_at)), SUM(COALESCE(published_at, fetched_at) >= ?) "
             "FROM news_items GROUP BY source_id", (day,))}
         run = conn.execute("SELECT errors FROM collect_runs WHERE sources_ok > 0 ORDER BY id DESC LIMIT 1").fetchone()
+        gaps = [json.loads(row[0]) for row in conn.execute(
+            "SELECT gaps FROM collect_runs WHERE started_at >= ? AND gaps != '{}' ORDER BY id", (day,))]
     failed = json.loads(run["errors"]) if run else {}
     rows = [{"name": TITLES[source["id"]], "last": found.get(source["id"], ("", 0))[0],
-             "day": found.get(source["id"], ("", 0))[1], "error": failed.get(source["id"], "")} for source in SOURCES]
+             "day": found.get(source["id"], ("", 0))[1], "error": failed.get(source["id"], ""),
+             "gaps": [gap[source["id"]] for gap in gaps if source["id"] in gap]} for source in SOURCES]
     return sorted(rows, key=lambda row: -row["day"])
 
 

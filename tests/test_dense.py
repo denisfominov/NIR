@@ -42,9 +42,26 @@ def test_cache_keeps_vectors_between_runs(tmp_path):
     words = Words()
     first = CachedEmbedder(words, tmp_path / "cache.db").embed(["прокат", "прокат", "сталь"])
     assert words.texts == ["прокат", "сталь"]
-    again = CachedEmbedder(words, tmp_path / "cache.db").embed(["сталь", "прокат"])
-    assert words.texts == ["прокат", "сталь"]
+    embedder = CachedEmbedder(words, tmp_path / "cache.db")
+    assert [vector is None for vector in embedder.known(["цех", "сталь"])] == [True, False]
+    again = embedder.embed(["сталь", "прокат"])
+    assert words.texts == ["прокат", "сталь"]             # готовые векторы модель заново не считает
     assert np.array_equal(again[1], first[0])
+
+
+def test_threads_do_not_repeat_each_others_work(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.match.dense.BATCH", 1)
+    other = CachedEmbedder(Words(), tmp_path / "cache.db")
+
+    class Interrupted(Words):
+        def embed(self, texts):
+            if not self.texts:                            # пока считается первая партия, другой поток посчитал вторую
+                other.embed(["сталь"])
+            return super().embed(texts)
+
+    words = Interrupted()
+    assert len(CachedEmbedder(words, tmp_path / "cache.db").embed(["прокат", "сталь", "цех"])) == 3
+    assert words.texts == ["прокат", "цех"]
 
 
 def test_http_embedder_and_settings():

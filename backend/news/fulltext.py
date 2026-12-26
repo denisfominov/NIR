@@ -11,7 +11,9 @@
 
 Страницы не скачиваются:
 - у зарубежных лент: текст пришлось бы переводить моделью целиком, переводятся только заголовок и анонс;
-- у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403.
+- у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403;
+- у фотогалерей РБК: их закрывает robots.txt. Остальные страницы статей он разрешает у всех изданий (проверка 24.12.2026
+  по 80 последним ссылкам каждого), а паузы, о которых просят издания, соблюдаются (`SLOW`).
 
 Если у главной записи группы повторов текста нет (например, это ТАСС), берется текст другой записи той же группы.
 """
@@ -33,6 +35,8 @@ from backend.news.store import connect, utc_now
 NO_PAGE = {"tass", "finam", "eu_council"}
 LEAD_CHARS = 1500
 PAUSE_SECONDS = 0.3
+# robots.txt этих изданий просит паузу от 1 до 30 секунд, а новостей у них до 30 в день: за один сбор скачивается одна
+SLOW = {"stroygaz.ru", "pharmvestnik.ru", "www.comnews.ru", "aviation21.ru"}
 USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per article)"
 
 
@@ -44,7 +48,7 @@ def pending(conn, since: str = "") -> list[dict]:
     rows = conn.execute(
         f"SELECT i.id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
         f"WHERE (b.item_id IS NULL OR (b.status IN (0, 429) OR b.status >= 500) AND b.fetched_at < ?) "
-        f"AND i.body = '' AND i.url != '' "
+        f"AND i.body = '' AND i.url != '' AND i.url NOT LIKE '%rbc.ru/photoslider/%' "
         f"AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
         f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
         (hour_ago, *skip, since)).fetchall()
@@ -84,7 +88,9 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
     записывается, см. `pending`."""
     by_site = {}
     for item in pending(conn, since):
-        by_site.setdefault(urlsplit(item["url"]).netloc, []).append(item)
+        site = urlsplit(item["url"]).netloc
+        if site not in SLOW or site not in by_site:
+            by_site.setdefault(site, []).append(item)
     done = found = 0
     with ThreadPoolExecutor(max(len(by_site), 1)) as pool:
         for batch in zip_longest(*by_site.values()):
@@ -110,16 +116,15 @@ def apply(conn, items: list[dict]) -> list[dict]:
     need = [item for item in items if not item.get("body") and item.get("source_id") not in ENGLISH]
     own, by_group = {}, {}
     for start in range(0, len(need), 500):
-        chunk = need[start:start + 500]
-        marks = ", ".join("?" * len(chunk))
-        own.update(conn.execute(
-            f"SELECT item_id, text FROM bodies WHERE text != '' AND item_id IN ({marks})",
-            [item["id"] for item in chunk]).fetchall())
-        groups = [item.get("group_id") or "" for item in chunk]
-        # самый длинный текст группы
+        chunk = [item["id"] for item in need[start:start + 500]]
+        own.update(conn.execute(f"SELECT item_id, text FROM bodies WHERE text != '' AND item_id IN "
+                                f"({', '.join('?' * len(chunk))})", chunk).fetchall())
+    groups = [item["group_id"] for item in need if item.get("group_id") and item["id"] not in own]
+    for start in range(0, len(groups), 500):
+        chunk = groups[start:start + 500]                 # самый длинный текст группы записывается последним
         by_group.update(conn.execute(
-            f"SELECT i.group_id, b.text FROM bodies b JOIN news_items i ON i.id = b.item_id "
-            f"WHERE b.text != '' AND i.group_id IN ({marks}) ORDER BY LENGTH(b.text)", groups).fetchall())
+            f"SELECT i.group_id, b.text FROM bodies b JOIN news_items i ON i.id = b.item_id WHERE b.text != '' AND "
+            f"i.group_id IN ({', '.join('?' * len(chunk))}) ORDER BY LENGTH(b.text)", chunk).fetchall())
     need_ids = {item["id"] for item in need}
     result = []
     for item in items:

@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timedelta, timezone
 
 from backend.news import collect, fulltext
@@ -34,7 +35,7 @@ def test_failed_collection_is_logged_and_loop_goes_on(tmp_path):
     assert runs(conn) == [(0, 0, '{"run": "failed"}'), (1, 1, "{}")]
 
 
-def test_feed_that_refused_rests_for_half_an_hour(tmp_path):
+def test_feed_that_refused_misses_one_collection(tmp_path):
     conn, asked = connect(tmp_path / "news.db"), []
 
     def fetch(sources):
@@ -44,11 +45,22 @@ def test_feed_that_refused_rests_for_half_an_hour(tmp_path):
         return [], failed
 
     now = datetime.now(timezone.utc)
-    for minutes in (0, 10, 20, 40):                  # пропуск не считается новым отказом и не продлевает отдых
+    for minutes in (0, 10, 20):                      # пропуск не считается новым отказом и не продлевает отдых
         collect.collect_feeds(conn, fetch, now + timedelta(minutes=minutes))
-    assert asked == [len(SOURCES), len(SOURCES) - 1, len(SOURCES) - 1, len(SOURCES)]
+    assert asked == [len(SOURCES), len(SOURCES) - 1, len(SOURCES)]
     assert [errors for *_, errors in runs(conn)][:2] == ['{"izvestia": "HTTP 429"}',
                                                          '{"izvestia": "пропуск после HTTP 429"}']
+
+
+def test_period_that_the_feed_no_longer_keeps_is_logged(tmp_path):
+    """Лента хранит две записи. Пока одна из них известна или новых меньше, ничего не потеряно."""
+    conn, day = connect(tmp_path / "news.db"), datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=1)
+    at = [(day + timedelta(hours=hour)).isoformat() for hour in range(6)]
+    for first, second in ((0, 1), (1, 2), (4, 5)):
+        news = [raw(f"n{n}", "tass", f"Новость номер {n}") | {"published_at": at[n]} for n in (first, second)]
+        collect.collect_feeds(conn, fetch=feed(*news))
+    gaps = [json.loads(row[0]) for row in conn.execute("SELECT gaps FROM collect_runs ORDER BY id")]
+    assert gaps == [{}, {}, {"tass": [at[2], at[4]]}]
 
 
 def test_collection_adds_pages_and_skips_translation_without_model(tmp_path, monkeypatch):

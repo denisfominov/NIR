@@ -1,4 +1,4 @@
-from backend.match.text import PhraseMatcher, ambiguous
+from backend.match.text import PhraseMatcher, ambiguous, inside
 
 
 def test_common_word_names_count_only_as_proper_names():
@@ -16,3 +16,11 @@ def test_site_address_is_not_a_company_name():
     matcher = PhraseMatcher({"name": ["Лента"]}, strict=["Лента"])
     assert matcher.find("Об этом пишет «Лента.ру»") == {}
     assert matcher.find("Сеть «Лента» открыла гипермаркет") == {"name": ["лента"]}
+
+
+def test_phrase_inside_a_sentence_keeps_names():
+    assert inside("Ставка останется высокой") == "ставка останется высокой" and inside("В 2027 году") == "в 2027 году"
+    for text in ("ЦБ снизит ставку", "Россия введет пошлины", "X5 откроет магазины", "2027 год", ""):
+        assert inside(text) == text
+    assert inside("Лента откроет магазины") == "лента откроет магазины"
+    assert inside("Лента откроет магазины", name="Лента") == "Лента откроет магазины"

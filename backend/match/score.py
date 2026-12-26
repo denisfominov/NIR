@@ -3,7 +3,8 @@
 Профиль дает признаки пяти видов, у каждого свой вес:
 
 - `name` – компания названа (название или другое имя из `aliases`);
-- `term` – фраза из продуктов, сырья, рынков, покупателей или поставщиков компании;
+- `term` – фраза из продуктов, сырья, рынков, покупателей или поставщиков компании, в сервисе еще конкурент (в профилях
+  эксперимента конкурентов нет);
 - `topic` – тема, к которой компания чувствительна по профилю;
 - `industry` – подотрасль компании по ОКВЭД (авиация, розница, сталь), а если ее нет в словаре – отрасль;
 - `geo` – регион работы или страна сбыта.
@@ -85,7 +86,9 @@ class CompanyMatcher:
         self.names = PhraseMatcher({"name": names}, strict=[name for name in names if ambiguous(name)])
         facts = [fact for group in (company.products, company.inputs, company.markets, company.customers,
                                     company.suppliers) for fact in group]
-        self.terms = PhraseMatcher({f"term:{fact.value}": fact.terms for fact in facts if fact.terms})
+        rivals = {f"rival:{fact.value}": fact.terms for fact in company.competitors or []}
+        self.terms = PhraseMatcher({f"term:{fact.value}": fact.terms for fact in facts if fact.terms} | rivals,
+                                   strict=[name for names in rivals.values() for name in names if ambiguous(name)])
         self.factor_kinds: dict[str, str] = {topic.key: "topic" for topic in company.topics}
         fields = [factors.field_of(code, narrow) for code in [company.okved, *company.okved_extra]]
         self.factor_kinds.update({key: "industry" for key in fields if key})
@@ -106,6 +109,10 @@ class CompanyMatcher:
             if kind:
                 found.append(Evidence(kind, key, hits, key in title_factors))
         return found
+
+    def rivals(self, item) -> list[str]:
+        """Конкуренты, названные в новости."""
+        return [key.removeprefix("rival:") for key in self.terms.find(news_text(item)) if key.startswith("rival:")]
 
     def doubts(self, item, named: bool) -> list[str]:
         """Почему новость с признаками профиля может быть не о делах компании. Если компания названа, сомнений нет.

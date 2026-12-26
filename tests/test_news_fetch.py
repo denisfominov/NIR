@@ -27,6 +27,11 @@ def test_parse_items():
     assert a["id"] != b["id"]
 
 
+def test_feed_without_entries_is_a_failure():
+    status = fetch_source(SOURCE, get=lambda url: b'<rss version="2.0"><channel><title>X</title></channel></rss>')[1]
+    assert not status["ok"] and status["error"] == "empty feed"
+
+
 def test_failed_source_does_not_stop_others():
     def get(url):
         if "bad" in url:

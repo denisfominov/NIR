@@ -15,7 +15,9 @@ LOCK_TIMEOUT = 60  # секунд ждать, пока в базу пишет д
 CACHE = ["""
 CREATE TABLE IF NOT EXISTS answers (key TEXT PRIMARY KEY, model TEXT, answer TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS embeddings (key TEXT PRIMARY KEY, model TEXT, vector BLOB);
-"""]
+""",
+         # отпечаток весов и версия сервера: под тем же именем модели могут оказаться новые веса
+         "ALTER TABLE answers ADD COLUMN version TEXT;"]
 
 
 class NewerDatabase(RuntimeError):

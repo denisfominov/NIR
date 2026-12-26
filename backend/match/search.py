@@ -38,8 +38,10 @@ def _best_sentence(item, asked: set[str], forms: dict[str, str]) -> str:
     return max(SENTENCE.split(news_text(item)), key=matched)
 
 
-def search(items, query: str) -> list[tuple[dict, float, str]]:
-    """Подходящие новости: сама новость, балл BM25 (слова заголовка считаются дважды) и предложение с запросом."""
+def search(items, query: str, any_word: int = 0) -> list[tuple[dict, float, str]]:
+    """Подходящие новости: сама новость, балл BM25 (слова заголовка считаются дважды) и предложение с запросом. С
+    `any_word` подходит новость хотя бы с одним словом, и берется столько новостей с лучшим баллом: вопрос целиком в
+    новостях не повторяется."""
     forms: dict[str, str] = {}
     for word in words(query.replace("ё", "е")):
         if is_content(word) and word not in forms:
@@ -49,5 +51,8 @@ def search(items, query: str) -> list[tuple[dict, float, str]]:
         return []
     documents = [_tokens(f"{item['title']}\n{news_text(item)}", forms) for item in items]
     index, terms = BM25(documents), [*sorted(asked) * SURE, *(word + "?" for word in sorted(asked))]
-    return [(items[i], index.score(terms, i), _best_sentence(items[i], asked, forms))
-            for i, document in enumerate(documents) if asked <= {word.rstrip("?") for word in document}]
+    found = [(i, index.score(terms, i)) for i, document in enumerate(documents)
+             if (any(document) if any_word else asked <= {word.rstrip("?") for word in document})]
+    if any_word:
+        found = sorted(found, key=lambda pair: -pair[1])[:any_word]
+    return [(items[i], score, _best_sentence(items[i], asked, forms)) for i, score in found]

@@ -63,7 +63,9 @@ CREATE TABLE IF NOT EXISTS collect_runs (
     sources_failed INTEGER NOT NULL,
     errors TEXT NOT NULL
 );
-"""]
+""",
+              # промежутки, новости которых могли пропасть, см. collect.missed
+              "ALTER TABLE collect_runs ADD COLUMN gaps TEXT NOT NULL DEFAULT '{}'"]
 
 ITEM_FIELDS = ["id", "source_id", "source", "country", "official", "url", "title", "summary", "body", "has_text",
                "published_at", "fetched_at"]

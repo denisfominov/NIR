@@ -57,6 +57,16 @@ def test_fetches_only_needed_pages_once(tmp_path):
     assert fulltext.pending(conn) == []
 
 
+def test_publisher_that_asks_for_pauses_gives_one_page_per_collection(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw(i, "stroygaz", f"Новость {i}", url=f"https://stroygaz.ru/{i}") for i in "ab"] +
+               [raw(i, "rbc", f"Галерея {i}", url=f"https://www.rbc.ru/photoslider/{i}") for i in "cd"])
+    assert len(fulltext.pending(conn)) == 2                # фотогалереи robots.txt закрывает
+    for left in (1, 0):
+        fulltext.fetch_bodies(conn, fake_http({}), pause=0)
+        assert len(fulltext.pending(conn)) == left
+
+
 def test_page_written_by_another_process_is_not_an_error(tmp_path, monkeypatch):
     conn = connect(tmp_path / "news.db")
     save_items(conn, [raw("a", "kommersant", "Северсталь подняла цены"), raw("b", "vedomosti", "Закрытая")])

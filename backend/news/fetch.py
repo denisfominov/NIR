@@ -45,8 +45,8 @@ def _published(entry):
 
 def parse_feed(source, content, fetched_at):
     feed = feedparser.parse(content)
-    if feed.bozo and not feed.entries:
-        raise RuntimeError("not a valid RSS feed")
+    if not feed.entries:                                  # лента всегда хранит последние записи, пустой она не бывает
+        raise RuntimeError("not a valid RSS feed" if feed.bozo else "empty feed")
     items = []
     for entry in feed.entries:
         url = entry.get("link")

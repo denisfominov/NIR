@@ -68,7 +68,8 @@ class CachedEmbedder:
     def key(self, text: str) -> str:
         return hashlib.sha256(f"{self.model}\n{text}".encode()).hexdigest()
 
-    def embed(self, texts: list[str]) -> list[np.ndarray]:
+    def known(self, texts: list[str]) -> list[np.ndarray | None]:
+        """Готовые векторы, без обращения к модели. None – вектора еще нет."""
         keys = [self.key(text) for text in texts]
         missing = [key for key in dict.fromkeys(keys) if key not in self.memory]
         for start in range(0, len(missing), 500):
@@ -76,10 +77,18 @@ class CachedEmbedder:
             rows = self.conn.execute(
                 f"SELECT key, vector FROM embeddings WHERE key IN ({', '.join('?' * len(chunk))})", chunk)
             self.memory.update({key: np.frombuffer(blob, dtype=np.float32) for key, blob in rows})
+        return [self.memory.get(key) for key in keys]
+
+    def embed(self, texts: list[str]) -> list[np.ndarray]:
+        self.known(texts)
+        keys = [self.key(text) for text in texts]
         todo = {key: text for key, text in zip(keys, texts) if key not in self.memory}
         pending = list(todo.items())
         for start in range(0, len(pending), BATCH):
-            batch = pending[start:start + BATCH]
+            self.known([text for _, text in pending[start:start + BATCH]])      # вектор мог посчитать другой поток
+            batch = [(key, text) for key, text in pending[start:start + BATCH] if key not in self.memory]
+            if not batch:
+                continue
             vectors = self.embedder.embed([text for _, text in batch])
             with self.conn:
                 self.conn.executemany("INSERT OR REPLACE INTO embeddings VALUES (?, ?, ?)",

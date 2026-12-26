@@ -58,14 +58,22 @@ def vectors(items):
 
 def similar_pairs(items, matrix, threshold):
     """{(a, b): близость} для пар новостей a < b, похожих по тексту и вышедших не дальше `WINDOW` друг от друга.
-    Сравнивается каждая пара, время O(N²), но в памяти одновременно только `BLOCK` строк матрицы близости."""
-    columns, pairs = matrix.T.tocsr(), {}      # строки единичной длины, поэтому косинус – скалярное произведение
+    Новости перебираются по времени, и каждая сравнивается только с вышедшими за `WINDOW` после нее. В памяти
+    одновременно лежит `BLOCK` столбцов матрицы близости."""
+    times = [_time(item) for item in items]
+    order = sorted(range(len(items)), key=lambda i: (times[i] is not None, times[i], i) if times[i] else (False, 0, i))
+    stamps = np.array([times[i].timestamp() if times[i] else -np.inf for i in order])
+    rows, pairs = matrix[order], {}            # строки единичной длины, поэтому косинус – скалярное произведение
     for start in range(0, len(items), BLOCK):
-        similarity = safe_sparse_dot(matrix[start:start + BLOCK], columns, dense_output=True)
-        for row, b in np.argwhere(similarity >= threshold):
-            a = start + int(row)
-            if a < b and _close_in_time(items[a], items[b]):
-                pairs[a, int(b)] = similarity[row, b]
+        block = rows[start:start + BLOCK]
+        last = stamps[start + block.shape[0] - 1]                    # новость без времени сравнивается со всеми
+        end = np.searchsorted(stamps, last + WINDOW.total_seconds(), "right") if stamps[start] > -np.inf else len(items)
+        similarity = safe_sparse_dot(rows[start:end], block.T.tocsr(), dense_output=True)
+        for later, first in np.argwhere(similarity >= threshold):
+            if later > first:
+                a, b = sorted((order[start + int(first)], order[start + int(later)]))
+                if _close_in_time(items[a], items[b]):
+                    pairs[a, b] = similarity[later, first]
     return pairs
 
 

@@ -44,6 +44,14 @@ def ambiguous(name: str) -> bool:
     return parsed.is_known and not PROPER_TAGS & set(re.split(r"[ ,]", str(parsed.tag)))
 
 
+def inside(text: str, name: str = "") -> str:
+    """Фраза для середины предложения: с большой буквы она остается, только если начинается с имени или сокращения.
+    `name` – компания, название которой может быть обычным словом: «Лента», «Магнит»."""
+    first = WORD.match(text)
+    common = first and (len(first[0]) == 1 or first[0][1:].islower()) and ambiguous(first[0])
+    return text[:1].lower() + text[1:] if common and lemma(first[0].lower()) not in lemmas(name) else text
+
+
 def looks_proper(text: str, start: int, end: int) -> bool:
     """Слово text[start:end] написано как имя собственное."""
     word = text[start:end]
