@@ -61,11 +61,23 @@ def _link(paragraph, text: str, url: str) -> None:
     paragraph._p.append(link)
 
 
-def to_docx(digest: Digest) -> bytes:
+def _blank(title: str):
+    """Пустой документ. В шаблоне python-docx заголовок синий и другим шрифтом, автор – «python-docx», а год создания –
+    2013: дайджест пересылают, поэтому все это заменяется."""
     document = Document()
-    document.styles["Normal"].font.name = "Arial"
-    document.styles["Normal"].font.size = Pt(11)
-    document.add_heading(f"Новости для компании {digest.company}", level=1)
+    for name, size in (("Normal", 11), ("Heading 1", 14)):
+        style = document.styles[name]
+        style.element.get_or_add_rPr().get_or_add_rFonts().attrib.clear()        # шрифт темы важнее указанного в стиле
+        style.font.name, style.font.size, style.font.color.rgb = "Arial", Pt(size), RGBColor(0, 0, 0)
+    about = document.core_properties
+    about.title, about.author, about.comments = title, "", ""
+    about.created = about.modified = datetime.now(timezone.utc)
+    document.add_heading(title, level=1)
+    return document
+
+
+def to_docx(digest: Digest) -> bytes:
+    document = _blank(f"Новости для компании {digest.company}")
     document.add_paragraph(f"{digest.period}. Новостей: {len(digest.entries)}.")
     for number, entry in enumerate(digest.entries, 1):
         title = document.add_paragraph(f"{number}. ")
@@ -91,3 +103,5 @@ def to_docx(digest: Digest) -> bytes:
     buffer = BytesIO()
     document.save(buffer)
     return buffer.getvalue()
+
+

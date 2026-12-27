@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     # вторая модель размечает те же пары, чтобы проверить, зависит ли порядок методов от судьи
     second_judge_model: str = "qwen2.5:14b-instruct"
     llm_api_key: str = ""
+    # после каждого сбора модель заранее читает новости всех компаний, см. backend/service/ahead.py
+    read_ahead: bool = True
     llm_cache_path: Path = REPO_ROOT / "llm_cache.db"
     # модель эмбеддингов для M2 на том же сервере, пустая строка – M2 выключен, см. backend/match/dense.py
     embed_model: str = ""

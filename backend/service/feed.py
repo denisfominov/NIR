@@ -32,6 +32,7 @@ from backend.service import feedback, training
 LEVELS = {"name": "company", "term": "business"}
 LONGEST = 50               # больше новостей страница не просит
 GUESS = 0.5                # вес типичного для отрасли факта, который пользователь не подтвердил
+LOOSE = 10                 # сколько новостей с частью слов запроса показать, если всех слов нет ни в одной
 AROUND = 40                # знаков статьи до и после найденной фразы
 # заголовок биржевой сводки: индекс или рынок акций в целом. Компания бывает в ней лишь в списке подорожавших бумаг
 MARKET = re.compile(r"индекс\w* (мосбирж|ртс|московской бирж|\w+ фондовой бирж)|^рынок акций|рынке акций|"
@@ -79,6 +80,8 @@ def _reason(evidence) -> str:
     """Признак M3 человеческими словами."""
     if evidence.kind == "name":
         return "названа компания"
+    if evidence.key.startswith("rival:"):
+        return "конкурент " + evidence.key.removeprefix("rival:")
     if evidence.kind == "term":
         return evidence.key.removeprefix("term:")
     if evidence.kind == "topic":
@@ -90,7 +93,7 @@ def _reason(evidence) -> str:
 
 
 def _fact_key(evidence) -> str:
-    """Ключ факта профиля для признака M3: `term:<факт>`, `topic:<тема>`, `geo:<место>`."""
+    """Ключ факта профиля для признака M3: `term:<факт>`, `rival:<конкурент>`, `topic:<тема>`, `geo:<место>`."""
     if evidence.kind in ("name", "industry"):
         return evidence.kind
     if evidence.kind == "topic":
@@ -98,6 +101,12 @@ def _fact_key(evidence) -> str:
     if evidence.kind == "geo":
         return "geo:" + evidence.key.split(":", 1)[1].lower()
     return evidence.key
+
+
+def _kind(fact: str) -> str:
+    """Вид признака по ключу факта. Конкурент весит столько же, сколько продукция и рынки."""
+    kind = fact.split(":")[0]
+    return "term" if kind == "rival" else kind
 
 
 def link_keys(company) -> dict[str, str]:
@@ -147,7 +156,7 @@ def _news(item, score: float, why: list[dict], kinds: set[str], doubts=()) -> di
 def _market(title: str, why: list[dict]) -> bool:
     """Биржевая сводка, которую страница сворачивает. Если ее заголовок о компании или ее рынке, она остается в ленте.
     События в других странах не сворачиваются: урожай в Китае важен производителю удобрений."""
-    direct = any(r["fact"].split(":")[0] in LEVELS and r["quote"].lower() in title.lower() for r in why)
+    direct = any(_kind(r["fact"]) in LEVELS and r["quote"] and r["quote"].lower() in title.lower() for r in why)
     return bool(MARKET.search(title)) and not direct
 
 
@@ -166,10 +175,11 @@ def by_profile(company, items, now: datetime, job=None) -> list[dict]:
     return [_matched(by_id[match.news_id], match) for match in rank(company, items, now, k=len(items))]
 
 
-def by_query(company, items, now: datetime, query: str) -> list[dict]:
+def by_query(company, items, now: datetime, query: str, any_word: int = 0) -> list[dict]:
     """Новости, найденные по словам. Балл – совпадение с запросом, умноженное на свежесть и на (1 + сумма весов
-    признаков M3): из новостей, одинаково подходящих к запросу, выше та, что связана с компанией."""
-    found = search(items, query)
+    признаков M3): из новостей, одинаково подходящих к запросу, выше та, что связана с компанией. С `any_word`
+    берется столько новостей, где есть хотя бы одно слово запроса."""
+    found = search(items, query, any_word)
     matches = {match.news_id: match for match in rank(company, [item for item, *_ in found], now, k=len(found))}
     news = []
     for item, similarity, sentence in found:
@@ -237,7 +247,7 @@ def by_feedback(news: list[dict], weights: dict[str, float]) -> list[dict]:
     """Порядок с поправкой на отметки: балл новости умножается на средний множитель ее фактов, где каждый факт взят с
     весом своего вида признака из M3. Без отметок порядок не меняется."""
     def correction(entry) -> float:
-        facts = {why["fact"]: getattr(Weights(), why["fact"].split(":")[0]) for why in entry["why"]}
+        facts = {why["fact"]: getattr(Weights(), _kind(why["fact"])) for why in entry["why"]}
         return sum(weight * weights.get(fact, 1.0) for fact, weight in facts.items()) / sum(facts.values())
     if not weights:
         return news
@@ -258,23 +268,39 @@ def _add_outlets(conn, news: list[dict], now: str) -> None:
         n["saved_at"] = min((row["saved_at"] for row in rows), default="")
 
 
-def build(company, method: str, now: datetime, hours: int, query: str = "", job=None) -> dict:
-    """Все новости ленты по порядку на момент `now`. Он возвращается вместе с новостями: по нему отметка пользователя
-    запоминает, какое окно новостей было на экране. Новости со словами-исключениями находит только поиск."""
+def window(company, now: datetime, hours: int, exclude: bool = True) -> list[dict]:
+    """Новости за `hours` часов до `now` без тех, где есть слова-исключения из профиля."""
     with closing(connect()) as conn:
         items = load_window(conn, now - timedelta(hours=hours), now)
-    if company.exclude and not query:
-        unwanted = PhraseMatcher({"exclude": company.exclude})
-        items = [item for item in items if not unwanted.find(news_text(item))]
-    news = by_query(company, items, now, query) if query else METHODS[method](company, items, now, job)
-    return {"at": now.isoformat(), "found": len(news), "news": news}
+    if not company.exclude or not exclude:
+        return items
+    unwanted = PhraseMatcher({"exclude": company.exclude})
+    return [item for item in items if not unwanted.find(news_text(item))]
+
+
+def build(company, method: str, now: datetime, hours: int, query: str = "", job=None) -> dict:
+    """Все новости ленты по порядку на момент `now`. Он возвращается вместе с новостями: по нему отметка пользователя
+    запоминает, какое окно новостей было на экране. Новости со словами-исключениями находит только поиск. `loose` –
+    всех слов запроса нет ни в одной новости, показаны новости с частью слов."""
+    items, loose = window(company, now, hours, exclude=not query), False
+    if query:
+        news = by_query(company, items, now, query)
+        if not news:
+            news = by_query(company, items, now, query, LOOSE)
+            loose = bool(news)
+    else:
+        news = METHODS[method](company, items, now, job)
+    return {"at": now.isoformat(), "found": len(news), "news": news, "loose": loose}
 
 
 def guess_weights(company) -> dict[str, float]:
     """Множитель фактов, которые сервис подставил по отрасли, а пользователь не подтвердил. В профилях эксперимента
     таких фактов нет."""
-    facts = [fact for group in FACT_GROUPS for fact in getattr(company, group)] if company else []
-    return {f"term:{fact.value}": GUESS for fact in facts if fact.source == catalog.SOURCE}
+    if company is None:
+        return {}
+    facts = [("term", fact) for group in FACT_GROUPS for fact in getattr(company, group)]
+    facts += [("rival", fact) for fact in company.competitors or []]
+    return {f"{kind}:{fact.value}": GUESS for kind, fact in facts if fact.source == catalog.SOURCE}
 
 
 def page(found: dict, company_id: str, k: int, taught: bool) -> dict:

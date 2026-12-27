@@ -11,6 +11,7 @@
 
 import json
 import threading
+import time
 from contextlib import asynccontextmanager, closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -29,11 +30,13 @@ from backend.match import impact
 from backend.news import fulltext, translate
 from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
-from backend.service import companies, digest, feed, feedback, icons, jobs, training
+from backend.service import ahead, companies, digest, feed, feedback, icons, jobs, shown, training
 from backend.service.companies import company_or_404
 
 PAGES = Path(__file__).parent / "service" / "page"
 FRESH = 600                # секунд: лента «на сейчас» в M4 и M5 считается заново не чаще, чем собираются новости
+KEEP, MOST = 30, 8         # сколько секунд хранить собранную ленту и сколько лент
+KEPT: dict[tuple, tuple[float, dict]] = {}
 
 
 def _warm_up() -> None:
@@ -63,6 +66,20 @@ def _moment(at: datetime | None) -> datetime:
     return at.astimezone(timezone.utc) if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
+def _collected(company, hours: int, at: datetime | None = None, query: str = "", keep: float | None = None) -> dict:
+    """Лента по профилю или поиск, собранные не раньше чем полминуты (`keep` секунд) назад. Пока модель читает
+    новости, страница спрашивает о ленте каждые 1,5–3 с, а меняются за это время только ответы модели и отметки, их
+    добавляет `feed.page`. После сбора новостей и правки профиля лента собирается сразу."""
+    key = (company.id, hash(company.model_dump_json()), hours, at, query, ahead.last_collected())
+    made, found = KEPT.get(key, (0.0, None))
+    if found is None or time.monotonic() - made > (KEEP if keep is None else keep):
+        found = feed.build(company, "profile", _moment(at), hours, query)
+        if len(KEPT) >= MOST:
+            KEPT.clear()
+        KEPT[key] = time.monotonic(), found
+    return found
+
+
 def _model_available() -> bool:
     """Сервер отвечает, и модель из настроек на нем есть."""
     settings = get_settings()
@@ -79,8 +96,8 @@ def _model_available() -> bool:
 
 @app.get("/api/health")
 def health():
-    """Состояние сервиса для страницы: когда последний раз собирались новости, сколько их за сутки, доступна ли
-    языковая модель, сколько отметок поставлено и сколько из них M5 еще не учла (`untaught`)."""
+    """Состояние сервиса: когда последний раз собирались новости, сколько их за сутки, доступна ли языковая модель и
+    занята ли она лентами пользователя, сколько отметок поставлено и сколько из них M5 еще не учла (`untaught`)."""
     with closing(connect()) as conn:
         last = conn.execute("SELECT MAX(finished_at) FROM collect_runs WHERE sources_ok > 0").fetchone()[0]
         day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
@@ -89,7 +106,7 @@ def health():
     with closing(feedback.connect()) as saved:
         marks = feedback.marks(saved)
     return {"status": "ok", "last_collected": last, "news_last_day": fresh, "model": _model_available(),
-            "marks": len(marks), "untaught": training.untaught(marks)}
+            "busy": jobs.busy(), "marks": len(marks), "untaught": training.untaught(marks)}
 
 
 @app.get("/api/sources")
@@ -115,7 +132,7 @@ def sources():
 def new_in_feed(company_id: str, since: datetime):
     """Сколько новостей ленты «По профилю» за три дня попало в базу после `since` и заголовок самой важной."""
     company = company_or_404(company_id)
-    shown = feed.page(feed.build(company, "profile", _moment(None), hours=72), company_id, feed.LONGEST, taught=True)
+    shown = feed.page(_collected(company, hours=72), company_id, feed.LONGEST, taught=True)
     new = [news["title"] for news in shown["news"] if news["saved_at"] > _moment(since).isoformat()]
     return {"new": len(new), "title": new[0] if new else ""}
 
@@ -131,7 +148,7 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(72
     if method not in feed.METHODS:
         raise HTTPException(400, "method – profile, links или learned")
     if query or method == "profile":
-        found = feed.build(company, method, now, hours, query)
+        found = _collected(company, hours, at, query)
     else:
         if method == "links" and get_settings().llm_backend == "off":
             raise HTTPException(503, MODEL_OFF)
@@ -196,6 +213,30 @@ def clear_marks(company_id: str):
     with closing(feedback.connect()) as saved:
         feedback.clear(saved, company_id)
     return {"weights": {}}
+
+
+class ShownNews(BaseModel):
+    id: str
+    action: Literal["seen", "opened"]
+    place: int
+    score: float
+    context: float | None
+
+
+class Shown(BaseModel):
+    company_id: str
+    method: Literal["profile", "links", "learned"]
+    at: datetime
+    hours: int
+    news: list[ShownNews] = Field(max_length=500)
+
+
+@app.post("/api/shown", status_code=204)
+def save_shown(body: Shown):
+    """Какие новости ленты были на экране и какие открыли. На порядок не влияет, см. backend/service/shown.py."""
+    company_or_404(body.company_id)
+    with closing(feedback.connect()) as saved:
+        shown.save(saved, body.company_id, body.method, body.at, body.hours, [news.model_dump() for news in body.news])
 
 
 @app.get("/api/train")

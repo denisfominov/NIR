@@ -3,12 +3,15 @@ import os
 import pickle
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from types import SimpleNamespace
 
 import httpx
 import numpy as np
 import pytest
+from docx import Document
 from fastapi.testclient import TestClient
 
 from backend import main
@@ -20,7 +23,7 @@ from backend.match.score import Evidence
 from backend.news import collect
 from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
-from backend.service import feed, jobs, training
+from backend.service import feed, feedback, jobs, shown, training
 
 COMPANY = CompanyProfile.model_validate({
     "id": "fert", "name": "Тестагро", "size": "large", "okved": "20.15", "region": "Москва",
@@ -50,6 +53,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "load_profiles", lambda folder=None: from_files(folder) if folder else {"fert": COMPANY})
     monkeypatch.setattr(report, "RESULTS", tmp_path)
     monkeypatch.setattr(jobs, "WAIT", 0.0)
+    monkeypatch.setattr(main, "KEEP", -1)                     # тесты меняют новости и сразу смотрят ленту
     monkeypatch.setattr(wiki, "card", lambda name: {})        # тесты в сеть не ходят
     jobs.JOBS.clear()
     add_news([("a", "TASS", "Тестагро открыла завод", 2), ("b", "TASS", "Цены на фосфорные удобрения выросли", 5),
@@ -89,6 +93,25 @@ def test_reason_shows_the_place_in_the_article():
     assert "Премии" not in place and len(place) < 2 * feed.AROUND + 20
     assert feed._place("премии", "Премии вырастут", body) == ""          # слово видно в заголовке
     assert feed._place("станок", "Кому положена премия", body) == ""     # в статье такой формы нет
+
+
+def test_feed_is_not_collected_again_at_every_poll(client, monkeypatch):
+    """Полминуты лента берется из памяти, но отметки видны сразу, а после сбора новостей она собирается заново."""
+    built = []
+    monkeypatch.setattr(feed, "build", lambda *args, build=feed.build: built.append(args) or build(*args))
+    monkeypatch.setattr(main, "KEEP", 30)
+    monkeypatch.setattr(main, "KEPT", {})
+    before = client.get("/api/feed/fert").json()
+    client.post("/api/feedback", json={"company_id": "fert", "news_id": "b", "grade": "useless",
+                                       "facts": ["term:фосфорные удобрения"]})
+    after = client.get("/api/feed/fert").json()
+    assert len(built) == 1 and [n["grade"] for n in after["news"]] == ["", "useless"]
+    assert after["news"][1]["score"] < before["news"][1]["score"] and after["at"] == before["at"]
+    assert client.get("/api/feed/fert", params={"hours": 24}).json()["at"] != before["at"]
+    with connect() as conn:
+        conn.execute("INSERT INTO collect_runs (started_at, finished_at, fetched, new_items, sources_ok, "
+                     "sources_failed, errors) VALUES ('1', '2', 1, 1, 1, 0, '{}')")
+    assert client.get("/api/feed/fert").json()["at"] != before["at"] and len(built) == 3
 
 
 def test_feed_tells_why_the_score_is_lower(client):
@@ -142,6 +165,16 @@ def test_search_finds_every_form_of_a_word(client):
     assert {n["why"][0]["quote"] for n in found} == {"Сталь подорожала", "Производство стали выросло"}
     assert ids(client, q="производство стали") == ["e"] and ids(client, q="самолет") == ["f"]
     assert ids(client, q="судно") == ["i"]                   # форма есть и у слова «суд», ее значение не проверяется
+
+
+def test_search_shows_news_with_part_of_the_words_when_none_has_all(client):
+    add_news([("e", "TASS", "В Калугу привезли станки с ЧПУ", 1), ("f", "TASS", "Рынок станков вырос", 2)])
+    exact = client.get("/api/feed/fert", params={"q": "станки ЧПУ"}).json()
+    assert [n["id"] for n in exact["news"]] == ["e"] and exact["loose"] is False
+    part = client.get("/api/feed/fert", params={"q": "токарные станки"}).json()
+    assert {n["id"] for n in part["news"]} == {"e", "f"} and part["loose"] is True
+    nothing = client.get("/api/feed/fert", params={"q": "космодром"}).json()
+    assert nothing["news"] == [] and nothing["loose"] is False
 
 
 def test_news_lists_other_outlets_and_time_it_was_saved(client):
@@ -207,6 +240,25 @@ def mark(client, news_id, grade, facts=()):
     return client.post("/api/feedback", json=body)
 
 
+def test_shown_news_are_logged_and_counted_by_place(client):
+    news = [{"id": "a", "action": "seen", "place": 1, "score": 5.5, "context": 2.4},
+            {"id": "a", "action": "opened", "place": 1, "score": 5.5, "context": 2.4},
+            {"id": "b", "action": "seen", "place": 12, "score": 1, "context": None},
+            {"id": "c", "action": "seen", "place": 0, "score": 1, "context": 0.01}]       # свернутая, места у нее нет
+    body = {"company_id": "fert", "method": "profile", "at": "2026-12-15T21:00:00Z", "hours": 72, "news": news}
+    for _ in range(2):                                                      # повтор той же записи не считается
+        assert client.post("/api/shown", json=body).status_code == 204
+    mark(client, "a", "useful")
+
+    def counts():
+        with closing(feedback.connect()) as saved:
+            return [row[2:-2].split(" | ")[1:] for row in shown.summary(saved)[2:]]
+
+    assert counts() == [list(row) for row in ("11100", "00000", "10000", "00000")]
+    client.delete("/api/feedback/fert")
+    assert counts() == [list("00000")] * 4
+
+
 def grades(client):
     return [news["grade"] for news in client.get("/api/feed/fert").json()["news"]]
 
@@ -251,7 +303,10 @@ def test_digest_is_word_file(client):
          "published_at": "2026-12-17T10:00:00+00:00", "reasons": ["названа компания"],
          "impact": {"kind": "opportunity", "effect": "Больше выпуск.", "action": ""}}]}
     response = client.post("/api/digest.docx", json=body)
-    assert response.status_code == 200 and response.content[:2] == b"PK"   # docx – это zip-архив
+    assert response.status_code == 200
+    document = Document(BytesIO(response.content))
+    assert document.paragraphs[0].text == document.core_properties.title == "Новости для компании Тестагро"
+    assert document.core_properties.author == document.core_properties.comments == ""      # в шаблоне – «python-docx»
     body["entries"][0]["title"] = "Заголовок\x0b с управляющим символом"
     assert client.post("/api/digest.docx", json=body).status_code == 200
     body["entries"][0]["published_at"] = "вчера"

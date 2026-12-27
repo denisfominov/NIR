@@ -63,7 +63,7 @@ def feedback_data(db: Path | None = None, embedder=None) -> tuple[np.ndarray, np
             rows = [i for i, item in enumerate(window) if item["id"] in grades]
             if cid not in companies or not rows:
                 continue
-            X.append(np.repeat(learned.features(companies[cid], window, at, embedder)[rows], 2, axis=0))
+            X.append(np.repeat(learned.features(companies[cid], window, at, embedder, rows), 2, axis=0))
             y += [important for i in rows for important in ROWS[grades[window[i]["id"]]]]
             groups += [cid] * 2 * len(rows)
     if not X:

@@ -322,6 +322,20 @@ def test_user_profiles_are_next_to_the_news_database(client, tmp_path):  # noqa:
     assert store.folder() == get_settings().news_db_path.with_name("companies") == tmp_path / "companies"
 
 
+def test_competitors_come_from_the_catalog_until_the_user_names_them(client):  # noqa: F811
+    known = [fact["value"] for fact in catalog.competitors(["28.41"], ["Пумори"])]
+    assert "Станкомашкомплекс" in known and "Пумори" not in known       # сама компания себе не конкурент
+    assert catalog.competitors(["99.99"], ["Тестагро"]) == []
+    page = client.get("/api/company/fert").json()
+    first = page["competitors"][0]
+    assert first["key"].startswith("rival:") and store.load_profiles()["fert"].competitors is None
+    add_news([("r", "TASS", f"{first['text']} запустил новый цех", 1)])
+    found = {n["id"]: n for n in client.get("/api/feed/fert").json()["news"]}
+    assert found["r"]["why"][0]["reason"] == f"конкурент {first['text']}" and found["r"]["level"] == "business"
+    client.put("/api/company/fert", json=page["profile"] | {"competitors": []})       # пользователь убрал всех
+    assert "r" not in ids(client) and client.get("/api/company/fert").json()["competitors"] == []
+
+
 def test_competitors_are_not_guessed_when_only_a_wide_sphere_is_known():
     """Код 23 – первый у сферы «Строительство»: застройщику доставались конкуренты цементных заводов."""
     assert catalog.competitors(["23"], ["Самолет"]) == []

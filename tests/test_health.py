@@ -19,7 +19,7 @@ def empty(tmp_path, monkeypatch):
 def test_health_on_empty_database(empty):
     health = TestClient(main.app).get("/api/health").json()
     assert health["status"] == "ok" and health["last_collected"] is None and health["news_last_day"] == 0
-    assert health["model"] is False and health["marks"] == 0
+    assert health["model"] is False and health["busy"] is False and health["marks"] == 0
 
 
 def test_server_builds_one_feed_at_start(empty, monkeypatch):

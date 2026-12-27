@@ -21,10 +21,11 @@ class Cancelled(Exception):
 
 
 class Job:
-    """Один расчет. `work` получает его первым аргументом, пишет в `total` объем работы и вызывает `step`."""
+    """Один расчет. `work` получает его первым аргументом, пишет в `total` объем работы, в `label`, чем она занята, и
+    вызывает `step`."""
 
     def __init__(self, work):
-        self.done = self.total = 0
+        self.done, self.total, self.label = 0, 0, ""
         self.result, self.error, self.cancelled, self.finished = None, "", False, None
         self.polled = time.monotonic()
         self.work, self.ready = work, threading.Event()
@@ -62,6 +63,12 @@ def _work() -> None:
 threading.Thread(target=_work, daemon=True).start()
 
 
+def busy() -> bool:
+    """Идет или ждет очереди хотя бы один расчет."""
+    with LOCK:
+        return any(job.finished is None for job in JOBS.values())
+
+
 def ahead(job: Job) -> int:
     """Сколько расчетов выполнится раньше этого, вместе с идущим."""
     with LOCK:
@@ -69,9 +76,9 @@ def ahead(job: Job) -> int:
     return waiting.index(job) if job in waiting else 0
 
 
-def poll(key: tuple, work, max_age: float = math.inf) -> Job:
+def poll(key: tuple, work, max_age: float = math.inf, wait: float | None = None) -> Job:
     """Расчет с этим ключом: идущий, готовый не дольше `max_age` секунд назад или новый. Ошибка отдается один раз,
-    следующий запрос считает заново."""
+    следующий запрос считает заново. `wait` – сколько секунд ждать результата, обычно `WAIT`."""
     with LOCK:
         job = JOBS.get(key)
         old = job is not None and job.finished is not None and time.monotonic() - job.finished > max_age
@@ -82,7 +89,7 @@ def poll(key: tuple, work, max_age: float = math.inf) -> Job:
             job = JOBS[key] = Job(work)
             QUEUE.put(job)
         job.polled = time.monotonic()
-    job.ready.wait(WAIT)
+    job.ready.wait(WAIT if wait is None else wait)
     if job.error:
         JOBS.pop(key, None)
     return job

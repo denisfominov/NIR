@@ -29,7 +29,13 @@ MIGRATIONS = ["""CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT
             hours INTEGER, created_at TEXT, PRIMARY KEY (company_id, news_id))""",
               # готовые значения формы профиля, см. ready.py. `key` – значение в начальной форме
               """CREATE TABLE ready_values (part TEXT, key TEXT, value TEXT, terms TEXT, created_at TEXT,
-            PRIMARY KEY (part, key))"""]
+            PRIMARY KEY (part, key))""",
+              # недавно открытые ленты, см. ahead.py
+              "CREATE TABLE opened (company_id TEXT PRIMARY KEY, hours INTEGER, at TEXT)",
+              # журнал показов, см. shown.py
+              """CREATE TABLE shown (company_id TEXT, news_id TEXT, action TEXT, method TEXT, at TEXT, hours INTEGER,
+            place INTEGER, score REAL, context REAL, version TEXT, created_at TEXT,
+            PRIMARY KEY (company_id, news_id, action, method, at))"""]
 
 
 def connect(path=None) -> sqlite3.Connection:
@@ -50,9 +56,10 @@ def save(conn, company_id: str, news_id: str, grade: str, facts: list[str], at: 
 
 
 def clear(conn, company_id: str) -> None:
-    """Снимает все отметки компании, веса фактов возвращаются к исходным."""
+    """Снимает все отметки компании, веса фактов возвращаются к исходным. Журнал ее показов тоже удаляется."""
     with conn:
         conn.execute("DELETE FROM marks WHERE company_id = ?", (company_id,))
+        conn.execute("DELETE FROM shown WHERE company_id = ?", (company_id,))
 
 
 def marks(conn, company_id: str = "") -> list[sqlite3.Row]:
