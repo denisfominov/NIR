@@ -1,7 +1,8 @@
 :root { --ink: #1b1d1f; --muted: #666c72; --line: #d3d7da; --soft: #f0f3f4; --accent: #0b5870; --risk: #a12a1c;
         --good: #2b6a33; }
 * { box-sizing: border-box; }
-body { margin: 0; font: 15px/1.45 "PT Sans", "Segoe UI", Arial, sans-serif; color: var(--ink); background: #fff; }
+body { margin: 0; font: 15px/1.45 "PT Sans", "Segoe UI", Arial, sans-serif; color: var(--ink); background: #fff;
+  overflow-anchor: none; }   /* место на экране при обновлении ленты держит steady в feed.js */
 a { color: var(--accent); }
 h1 { font-size: 24px; line-height: 1.2; margin: 0 0 6px; }
 h2 { font-size: 17px; margin: 28px 0 6px; }
@@ -33,7 +34,7 @@ header nav { margin-left: auto; display: flex; gap: 20px; align-items: center; }
                      border-bottom: 1px solid var(--line); }
 .rows th { font-weight: normal; color: var(--muted); width: 36%; }
 .rows a { margin-right: 14px; white-space: nowrap; }
-#sources th { width: auto; }
+#sources th, .examples th { width: auto; }
 dt { font-weight: bold; margin-top: 12px; }
 dd { margin: 2px 0 0; }
 
@@ -98,8 +99,16 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
 .grade button { padding: 1px 8px; font-size: 13px; margin-left: -1px; }
 .grade button.on { background: var(--ink); border-color: var(--ink); color: #fff; }
 .impact { margin: 0 0 8px; max-width: 70ch; }
-.impact .risk { color: var(--risk); }
-.impact .opportunity { color: var(--good); }
+.impact p { margin: 0 0 6px; }
+.risk { color: var(--risk); }
+.opportunity { color: var(--good); }
+
+/* итог разбора влияния: слева выигрыш, справа потери */
+#overview:not(:empty) { padding: 14px 0 6px; border-bottom: 1px solid var(--line); }
+.sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0 30px; }
+.sides h3 { font-size: 15px; margin: 0 0 4px; }
+.sides ol { margin: 0 0 10px; padding-left: 18px; }
+.sides li { margin-bottom: 4px; }
 .more { padding: 10px 0 10px 40px; border-bottom: 1px solid var(--line); }
 
 /* форма профиля */

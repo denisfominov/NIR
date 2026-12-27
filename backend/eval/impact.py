@@ -1,12 +1,12 @@
-"""Отличает ли модель новости с последствиями для компании от фона. Пишет `results/impact.md`.
+"""Отличает ли разбор влияния важные новости от остальных. Пишет `results/impact.md`.
 
-    uv run python -m backend.eval.impact                # нужна языковая модель, около часа
+    uv run python -m backend.eval.impact                # нужна языковая модель, до двух часов
 
-Сервис по нажатию спрашивает модель, что новость значит для компании: риск, возможность или фон
-(`backend/match/impact.py`). Здесь проверяется, можно ли спрашивать ее обо всех новостях ленты заранее. Для этого
-риски и возможности должны встречаться среди важных новостей намного чаще, чем среди остальных. Пары берутся только из
-dev: все важные по оценке судьи, случайные неважные из первых десяток M3 и M4 и вся выборка, оцененная человеком.
-Границы приемки записаны в журнал (`data/labels/README.md`) до запуска, промпт по этим парам не подбирается.
+В режиме «Разбор влияния» модель продумывает, на чем компания выиграет и на чем потеряет, и ставит силу влияния от 0 до
+3 (`backend/match/impact.py`). Правильность самого рассуждения здесь не проверяется, только то, что заметное влияние
+(сила 2 или 3) модель находит у важных новостей намного чаще, чем у остальных. Пары берутся только из dev: все важные
+по оценке судьи, случайные неважные из первых десяток M3 и M4 и вся выборка, оцененная человеком. Границы приемки
+записаны в журнал (`data/labels/README.md`) до запуска.
 """
 
 import argparse
@@ -23,8 +23,9 @@ from backend.news.store import connect
 
 SET = "dev"
 UNIMPORTANT = 150
-CAUGHT, NOISE = 0.70, 0.35                            # доля рисков и возможностей: у важных не ниже, у прочих не выше
-SIGNAL = ("risk", "opportunity")
+CAUGHT, NOISE = 0.70, 0.35                            # доля новостей с заметным влиянием: у важных, у остальных
+NOTICEABLE = 2                                        # сила, с которой влияние считается заметным
+KINDS = {"opportunity": "выигрыш", "risk": "потери", "both": "и то и другое", "none": "влияния нет"}
 
 
 def choose(seed: str = "impact") -> list[tuple[str, str, int]]:
@@ -44,31 +45,33 @@ def by_human() -> list[tuple[str, str, int]]:
             for news, grade in labels.read_labels(path).items()]
 
 
-def assess(pairs, client, conn) -> dict[tuple[str, str], str]:
-    """Что ответила модель о каждой паре. Ответ без подтвержденной цитаты – «без цитаты»."""
+def assess(pairs, client, conn) -> dict[tuple[str, str], tuple[str, int]]:
+    """Что модель ответила о каждой паре: вид и сила влияния."""
     companies = load_profiles()
-    found: dict[tuple[str, str], str] = {}
+    found: dict[tuple[str, str], tuple[str, int]] = {}
     for number, (company, news) in enumerate(pairs, 1):
         item = judge.load_news(conn, news)
         if item:
-            found[company, news] = impact.assess(client, companies[company], item).get("kind", "без цитаты")
+            answer = impact.ask(client, companies[company], item)
+            found[company, news] = answer["kind"], answer["strength"]
         if number % 20 == 0:
             print(f"{number} из {len(pairs)}", flush=True)
     return found
 
 
-def share(kinds: list[str]) -> float:
-    return sum(kind in SIGNAL for kind in kinds) / len(kinds) if kinds else 0.0
+def share(answers: list[tuple[str, int]]) -> float:
+    """Доля новостей с заметным влиянием."""
+    return sum(strength >= NOTICEABLE for _, strength in answers) / len(answers) if answers else 0.0
 
 
 def table(pairs, found) -> list[str]:
-    lines = ["| Оценка | пар | риск | возможность | фон | без цитаты | доля рисков и возможностей |",
-             "|---|---|---|---|---|---|---|"]
+    lines = [f"| Оценка | пар | {' | '.join(KINDS.values())} | доля с заметным влиянием |", "|---" * 7 + "|"]
     for grade in sorted({grade for *_, grade in pairs}):
-        kinds = [found[company, news] for company, news, known in pairs if known == grade and (company, news) in found]
-        count = Counter(kinds)
-        lines.append(f"| {grade} | {len(kinds)} | {count['risk']} | {count['opportunity']} | {count['info']} | "
-                     f"{count['без цитаты']} | {share(kinds):.0%} |")
+        answers = [found[company, news] for company, news, known in pairs
+                   if known == grade and (company, news) in found]
+        count = Counter(kind for kind, _ in answers)
+        lines.append(f"| {grade} | {len(answers)} | {' | '.join(str(count[kind]) for kind in KINDS)} | "
+                     f"{share(answers):.0%} |")
     return lines
 
 
@@ -79,15 +82,15 @@ def main():
     pairs = list(dict.fromkeys((company, news) for company, news, _ in judged + human))
     with closing(connect()) as conn:
         found = assess(pairs, make_client(), conn)
-    kinds = {part: [found[company, news] for company, news, grade in judged
-                    if (grade >= RELEVANT_FROM) == part and (company, news) in found] for part in (True, False)}
-    caught, noise = share(kinds[True]), share(kinds[False])
+    answers = {part: [found[company, news] for company, news, grade in judged
+                      if (grade >= RELEVANT_FROM) == part and (company, news) in found] for part in (True, False)}
+    caught, noise = share(answers[True]), share(answers[False])
     passed = caught >= CAUGHT and noise <= NOISE
-    text = ["# Последствия новости для компании: риск, возможность или фон", "",
-            f"Срез {SET}, промпт `{impact.PROMPT_VERSION}`. Записано до запуска: оценивать всю ленту заранее "
-            f"можно, если риском или возможностью названы не меньше {CAUGHT:.0%} важных новостей и не больше "
-            f"{NOISE:.0%} неважных.",
-            "", f"Важные: {caught:.0%} из {len(kinds[True])}, неважные: {noise:.0%} из {len(kinds[False])}. "
+    text = ["# Разбор влияния: находит ли модель последствия у важных новостей чаще, чем у остальных", "",
+            f"Срез {SET}, промпт `{impact.PROMPT_VERSION}`. Записано до запуска: по силе влияния можно судить о "
+            f"важности новости, если влияние заметно (сила {NOTICEABLE} или 3) не меньше чем у {CAUGHT:.0%} важных "
+            f"новостей и не больше чем у {NOISE:.0%} неважных.",
+            "", f"Важные: {caught:.0%} из {len(answers[True])}, неважные: {noise:.0%} из {len(answers[False])}. "
             f"Граница {'пройдена' if passed else 'не пройдена'}.", "",
             "## По оценкам судьи", "", *table(judged, found), "",
             "Неважные новости взяты случайно из первых десяток M3 и M4, поэтому таблица говорит о ленте, которую видит "

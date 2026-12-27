@@ -1,39 +1,45 @@
-"""Лента компании для страницы: порядок трех методов, поправка на отметки, поиск и причины, почему новость показана.
+"""Лента компании для страницы: отбор и порядок новостей, поправка на отметки, поиск и причины, почему новость показана.
 
 У новости есть уровень связи `level` (названа компания, затронуты ее продукты и рынки или только отрасль и темы) и
-причины `why`. Ключ факта в причине общий для M3 и M4: по нему страница считает, сколько новостей дал каждый факт
-профиля, фильтрует ленту, а отметки пользователя меняют вес факта (`by_feedback`). Если фразы нет в заголовке и
-анонсе, причина содержит фрагмент статьи с ней (`place`). M4 и M5 получают `job`: их первый расчет идет минуты
-(модель читает новости, считаются векторы), поэтому он работает в фоне и сообщает прогресс, см.
-`backend/service/jobs.py`.
+причины `why`. По ключу факта в причине страница считает, сколько новостей дал каждый факт профиля, фильтрует ленту, а
+отметки пользователя меняют вес факта (`by_feedback`). Если фразы нет в заголовке и анонсе, причина содержит фрагмент
+статьи с ней (`place`). К новостям, найденным по словам (M3), добавляются близкие к профилю по смыслу
+(`backend/service/meaning.py`), их показ разрешает только модель. M5 получает `job`: первый расчет идет до минуты,
+поэтому он работает в фоне и сообщает прогресс, см. `backend/service/jobs.py`.
 """
 
 import pickle
 import re
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timedelta
 
 from backend import factors, vocabulary
 from backend.company import catalog, store
 from backend.company.schema import FACT_GROUPS
-from backend.llm.client import make_client
-from backend.match import dense, learned
-from backend.match.links import GROUPS, SERVICE_DEPTH, LinkRanker, profile_facts
+from backend.match import ask, dense, learned
+from backend.match.context import ALIEN, DEPTH, NEUTRAL
 from backend.match.score import Weights, freshness, rank
 from backend.match.search import search
 from backend.match.tags import news_text
-from backend.match.text import PhraseMatcher
+from backend.match.text import PhraseMatcher, lemmas
 from backend.news.sources import TITLES, safe_url
 from backend.news.store import connect, members
 from backend.news.window import load_window
-from backend.service import feedback, training
+from backend.service import check, feedback, meaning, training
 
 # уровень связи по самому прямому признаку
 LEVELS = {"name": "company", "term": "business"}
-LONGEST = 50               # больше новостей страница не просит
+LONGEST = 200              # больше новостей страница не просит
 GUESS = 0.5                # вес типичного для отрасли факта, который пользователь не подтвердил
+NEAR = 1.0                 # балл новости, найденной по смыслу: половина веса фразы профиля
+NOTICED = 1.0              # такая новость показывается, если модель видит связь не слабее этой
+CAP = 2.0                  # во сколько раз, как считает страница, проверка может поднять балл непроверенной новости
+EVENT = 1.5                # с этого балла связи новость – событие для компании, а не фон, о ней приходит уведомление
+FUSED, RANK = 30, 60       # сколько первых новостей каждого списка учитывает поиск по вопросу и сглаживание места
 LOOSE = 10                 # сколько новостей с частью слов запроса показать, если всех слов нет ни в одной
 AROUND = 40                # знаков статьи до и после найденной фразы
+TOGETHER = 2               # новостей одной общей темы страница показывает подряд, остальные сворачивает
 # заголовок биржевой сводки: индекс или рынок акций в целом. Компания бывает в ней лишь в списке подорожавших бумаг
 MARKET = re.compile(r"индекс\w* (мосбирж|ртс|московской бирж|\w+ фондовой бирж)|^рынок акций|рынке акций|"
                     r"фондовые индексы|(российск|американск|европейск|азиатск)\w+ (фондов\w+ )?рын\w+ "
@@ -48,6 +54,11 @@ SAID = re.compile(r"\b(заяви|рассказа|прокомментиров�
                   r"^(эксперт|аналитик|экономист|политолог)\w* |"
                   r"(?-i:^[А-ЯЁ][а-яё]+(-[А-ЯЁ][а-яё]+)?( [А-ЯЁ][а-яё]+)?: )",
                   re.IGNORECASE)
+
+# похожие новости ленты: общих слов в заголовках не меньше трех и не меньше 60% более короткого
+COMMON, SHARE = 3, 0.6
+FILLER = set("в во и на с со о об от до из к ко за по у для не что как а но или же это при под его их быть свой "
+             "который еще более год россия российский рф".split())
 
 
 def plain(text: str) -> str:
@@ -109,16 +120,6 @@ def _kind(fact: str) -> str:
     return "term" if kind == "rival" else kind
 
 
-def link_keys(company) -> dict[str, str]:
-    """Те же ключи по номерам фактов, которые возвращает модель в M4 (`p1`, `t2`, `g1`)."""
-    keys = {"n1": "name", "o1": "industry"}
-    for group, (prefix, _) in GROUPS.items():
-        keys.update({f"{prefix}{n}": f"term:{fact.value}" for n, fact in enumerate(getattr(company, group), 1)})
-    keys.update({f"t{n}": f"topic:{topic.key}" for n, topic in enumerate(company.topics, 1)})
-    keys.update({f"g{n}": f"geo:{place.lower()}" for n, place in enumerate(places(company), 1)})
-    return keys
-
-
 def _short(text: str, size: int = 300) -> str:
     """Начало текста до целого слова."""
     return text if len(text) <= size else text[:size].rsplit(" ", 1)[0].rstrip(" ,.;:–-") + "…"
@@ -175,6 +176,23 @@ def by_profile(company, items, now: datetime, job=None) -> list[dict]:
     return [_matched(by_id[match.news_id], match) for match in rank(company, items, now, k=len(items))]
 
 
+def by_meaning(company, items, now: datetime, words: list[dict]) -> list[dict]:
+    """Близкие к фактам профиля новости, которых нет среди первых `DEPTH` найденных по словам (`words`). У части из них
+    слова профиля тоже есть, но дали слишком мало баллов: тогда причины дополняются, а балл берется больший. У остальных
+    цитировать нечего."""
+    by_id, worded = {item["id"]: item for item in items}, {entry["id"]: entry for entry in words}
+    found = []
+    for news_id, fact in meaning.near(company, items, {entry["id"] for entry in words[:DEPTH]}).items():
+        item, reason = by_id[news_id], {"reason": fact, "quote": "", "fact": f"term:{fact}"}
+        entry = _news(item, NEAR * freshness(item["published_at"], now, Weights().half_life_hours), [reason], {"term"})
+        if other := worded.get(news_id):
+            new = entry["why"] if reason["fact"] not in {why["fact"] for why in other["why"]} else []
+            level = other["level"] if other["level"] == "company" else entry["level"]
+            entry = {**other, "level": level, "score": max(entry["score"], other["score"]), "why": other["why"] + new}
+        found.append(entry)
+    return found
+
+
 def by_query(company, items, now: datetime, query: str, any_word: int = 0) -> list[dict]:
     """Новости, найденные по словам. Балл – совпадение с запросом, умноженное на свежесть и на (1 + сумма весов
     признаков M3): из новостей, одинаково подходящих к запросу, выше та, что связана с компанией. С `any_word`
@@ -190,37 +208,26 @@ def by_query(company, items, now: datetime, query: str, any_word: int = 0) -> li
     return sorted(news, key=lambda entry: (entry["score"], entry["published_at"]), reverse=True)
 
 
-class Reader(LinkRanker):
-    """M4, который сообщает расчету, сколько новостей прочитает модель и сколько уже прочитала."""
-
-    def __init__(self, client, job):
-        super().__init__(client, depth=SERVICE_DEPTH, refined=True)
-        self.job = job
-
-    def candidates(self, company, items, now: datetime) -> list:
-        found = super().candidates(company, items, now)
-        self.job.total = len(found)
-        return found
-
-    def judge(self, company, item, now: datetime):
-        judged = super().judge(company, item, now)
-        self.job.step()
-        return judged
+def is_question(query: str) -> bool:
+    return query.rstrip().endswith("?")
 
 
-def by_links(company, items, now: datetime, job) -> list[dict]:
-    """Причины подписаны так же, как в M3. Пояснение модели остается только у продукции, сырья и рынков: связь с ними
-    бывает неочевидной, а у остальных фактов хватает цитаты."""
-    facts = {fact.id: fact.text for fact in profile_facts(company)}
-    facts.update({"n1": "названа компания", "o1": "отрасль: " + _lower(factors.industry_label(company.industry) or ""),
-                  **{f"t{n}": _topic(topic.key) for n, topic in enumerate(company.topics, 1)},
-                  **{f"g{n}": f"география: {place}" for n, place in enumerate(places(company), 1)}})
-    keys, by_id = link_keys(company), {item["id"]: item for item in items}
-    return [_news(by_id[j.news_id], j.score,
-                  [{"reason": facts[link.fact], "quote": link.quote, "fact": keys[link.fact],
-                    "why": plain(link.why) if link.kind == "term" else ""} for link in j.links],
-                  {link.kind for link in j.links}, j.doubts)
-            for j in Reader(make_client(), job).rank(company, items, now, k=len(items))]
+def by_question(company, items, now: datetime, question: str) -> list[dict]:
+    """Новости, по которым модель ответит на вопрос. Вопрос редко повторяет слова новостей, поэтому складываются места
+    новости в трех списках: по словам вопроса, по близости к нему и по профилю компании (reciprocal rank fusion)."""
+    by_id = {item["id"]: item for item in items}
+    matches = {match.news_id: match for match in rank(company, items, now, k=len(items))}
+    words = {item["id"]: sentence for item, _, sentence in search(items, question, any_word=FUSED)}
+    scores: Counter = Counter()
+    for order in (words, meaning.closest([question], items, FUSED), matches):
+        for place, news_id in enumerate(list(order)[:FUSED]):
+            scores[news_id] += 1 / (RANK + place)
+    news = []
+    for news_id, score in scores.most_common(ask.NEWS):
+        entry = _matched(by_id[news_id], matches.get(news_id), score)
+        entry["why"].insert(0, {"reason": "вопрос", "quote": words.get(news_id, "")[:200], "fact": "query"})
+        news.append(entry)
+    return news
 
 
 def by_learned(company, items, now: datetime, job) -> list[dict]:
@@ -230,7 +237,7 @@ def by_learned(company, items, now: datetime, job) -> list[dict]:
     model, embedder = pickle.loads(training.current_model().read_bytes())["training"].model, dense.make_embedder()
     if embedder is not None:                              # векторы новых новостей: партиями, чтобы был виден прогресс
         texts = [news_text(item)[:dense.NEWS_CHARS] for item in items]
-        job.total = len(texts)
+        job.total, job.label = len(texts), "Готовлю новости к сравнению"
         for start in range(0, len(texts), dense.BATCH):
             embedder.embed(texts[start:start + dense.BATCH])
             job.step(len(texts[start:start + dense.BATCH]))
@@ -240,7 +247,7 @@ def by_learned(company, items, now: datetime, job) -> list[dict]:
     return [_matched(items[i], matches.get(items[i]["id"]), float(scores[i])) for i in order]
 
 
-METHODS = {"profile": by_profile, "links": by_links, "learned": by_learned}
+METHODS = {"profile": by_profile, "learned": by_learned}
 
 
 def by_feedback(news: list[dict], weights: dict[str, float]) -> list[dict]:
@@ -252,6 +259,12 @@ def by_feedback(news: list[dict], weights: dict[str, float]) -> list[dict]:
     if not weights:
         return news
     news = [{**entry, "score": round(entry["score"] * correction(entry), 2)} for entry in news]
+    return sorted(news, key=lambda entry: entry["score"], reverse=True)
+
+
+def by_context(news: list[dict], scores: dict[str, float]) -> list[dict]:
+    """Порядок по произведению балла новости и балла ее связи с компанией (`scores`)."""
+    news = [{**entry, "score": round(entry["score"] * scores.get(entry["id"], NEUTRAL), 2)} for entry in news]
     return sorted(news, key=lambda entry: entry["score"], reverse=True)
 
 
@@ -284,13 +297,103 @@ def build(company, method: str, now: datetime, hours: int, query: str = "", job=
     всех слов запроса нет ни в одной новости, показаны новости с частью слов."""
     items, loose = window(company, now, hours, exclude=not query), False
     if query:
-        news = by_query(company, items, now, query)
-        if not news:
+        news = (by_question if is_question(query) else by_query)(company, items, now, query)
+        if not news and not is_question(query):
             news = by_query(company, items, now, query, LOOSE)
             loose = bool(news)
     else:
         news = METHODS[method](company, items, now, job)
-    return {"at": now.isoformat(), "found": len(news), "news": news, "loose": loose}
+    near = [] if query or method != "profile" else by_meaning(company, items, now, news)
+    return {"at": now.isoformat(), "found": len(news), "news": news, "near": near, "loose": loose}
+
+
+def similar(news: list[dict]) -> dict[str, str]:
+    """{новость: похожая на нее новость выше}. Повторы одного сообщения склеены еще при сборе, а здесь собираются
+    новости, которые написаны по-разному: принятие пакета санкций и его подробности, курс доллара за соседние дни."""
+    leads, under = [], {}
+    for entry in news:
+        if entry["market"] or entry.get("unrelated"):     # их страница и так сворачивает
+            continue
+        words = {word for word in lemmas(entry["title"]) if len(word) > 1 and word not in FILLER}
+        for lead, known in leads:
+            common = len(words & known)
+            if common >= COMMON and common >= SHARE * min(len(words), len(known)):
+                under[entry["id"]] = lead
+                break
+        else:
+            leads.append((entry["id"], words))
+    return under
+
+
+def common_topics(news: list[dict]) -> dict[str, str]:
+    """{новость: тема} для новостей, связанных с компанией только общими темами. Страница показывает две первые
+    новости темы, иначе все первое место занимает, например, ключевая ставка. Если тем несколько, берется та, что
+    встречается чаще."""
+    found = {}
+    for entry in news:
+        facts = [why["fact"] for why in entry["why"]]
+        if entry["level"] == "industry" and all(fact.startswith(("topic:", "geo:")) for fact in facts):
+            found[entry["id"]] = [fact for fact in facts if fact.startswith("topic:")]
+    counts = Counter(topic for topics in found.values() for topic in topics)
+    return {news_id: max(topics, key=counts.get) for news_id, topics in found.items() if topics}
+
+
+def visible(news: list[dict], count: int) -> list[str]:
+    """Первые `count` новостей, которые страница показывает, не сворачивая: их разбирает модель."""
+    seen, found = Counter(), []
+    for entry in news:
+        if entry["market"] or entry["unrelated"] or entry["context"] is None or entry["under"]:
+            continue
+        seen[entry["topic"]] += 1
+        if not entry["topic"] or seen[entry["topic"]] <= TOGETHER:
+            found.append(entry["id"])
+    return found[:count]
+
+
+def candidates(found: dict, weights: dict[str, float], depth: int) -> tuple[list[dict], list[dict], list[str]]:
+    """Новости, найденные по словам, и близкие по смыслу, все с поправкой `weights`, и номера тех, что проверяет модель:
+    `depth` первых и все близкие по смыслу, начиная с самых высоких баллов. Биржевые сводки не проверяются."""
+    news = by_feedback(found["news"], weights)
+    first = [n for n in news if not n["market"]][:depth]
+    chosen = {n["id"] for n in first}
+    near = by_feedback([n for n in found.get("near", ()) if n["id"] not in chosen and not n["market"]], weights) \
+        if first else []
+    return news, near, [n["id"] for n in sorted(first + near, key=lambda n: -n["score"])]
+
+
+def checked(news: list[dict], near: list[dict], first: list[str], scores: dict[str, float]) -> list[dict]:
+    """Новости проверенной ленты: из `first` и биржевые сводки. Найденная по смыслу остается, если модель видит связь,
+    даже когда в ней есть и слова профиля: по словам она в `first` не вошла."""
+    words = set(first) - {n["id"] for n in near}
+    return [n for n in news if n["market"] or n["id"] in words] + [n for n in near
+                                                                  if scores.get(n["id"], 0) >= NOTICED]
+
+
+def settle(news: list[dict], waiting: float, cap: float) -> None:
+    """Отмечает новости, места которых уже не изменятся (`settled`): страница показывает их сразу, пока модель читает
+    остальные. `waiting` – самый большой балл среди непроверенных, `cap` – во сколько раз проверка может его поднять."""
+    for entry in news:
+        entry["settled"] = not waiting or not entry["market"] and entry["context"] is not None \
+            and entry["score"] >= cap * waiting
+
+
+def arrange(news: list[dict], near: list[dict], first: list[str], scores: dict[str, float], taught: bool = True,
+            cap: float = CAP) -> list[dict]:
+    """Порядок ленты и пометки новостей по ответам модели `scores`. `context` – балл связи (None, если модель новость не
+    читала), `unrelated` – связи нет, `settled` – место уже не изменится, `under` – похожая новость выше, `topic` –
+    общая тема. Балл новости умножается на балл связи от 0 до 3, но больше чем вдвое растет редко, поэтому по умолчанию
+    `cap` равен 2. Как это сказывается на первой десятке, считает `backend/eval/depth.py`. Порядок M5 (`taught=False`)
+    от ответов не зависит: новость на месте, когда проверены все, кто выше."""
+    unread = set(first) - set(scores)
+    waiting = max((n["score"] for n in [*news, *near] if n["id"] in unread), default=0)
+    news = checked(news, near, first, scores) if first else news
+    news = [{**n, "context": scores.get(n["id"])} for n in (by_context(news, scores) if taught else news)]
+    for n in news:
+        n["unrelated"] = n["context"] is not None and n["context"] < ALIEN
+    settle(news, waiting, cap if taught else 1)
+    under = similar(news)
+    topics = common_topics([n for n in news if not (n["market"] or n["unrelated"] or n["id"] in under)])
+    return [{**n, "under": under.get(n["id"], ""), "topic": topics.get(n["id"], "")} for n in news]
 
 
 def guess_weights(company) -> dict[str, float]:
@@ -303,15 +406,24 @@ def guess_weights(company) -> dict[str, float]:
     return {f"{kind}:{fact.value}": GUESS for kind, fact in facts if fact.source == catalog.SOURCE}
 
 
-def page(found: dict, company_id: str, k: int, taught: bool) -> dict:
-    """Первые `k` новостей для страницы: с поправкой на отметки (`taught`), самими отметками и другими изданиями."""
+def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> dict:
+    """Первые `k` новостей для страницы: с поправкой порядка (`taught`), отметками и другими изданиями. С `depth` в
+    ленте остаются столько первых новостей, найденные по смыслу и биржевые сводки, пометки новостей описаны в `arrange`.
+    `first` – новости для проверки, `unread` – еще не проверенные."""
     with closing(connect()) as conn, closing(feedback.connect()) as saved:
         weights = feedback.fact_weights(saved, company_id)
-        guesses = guess_weights(store.profiles().get(company_id))
+        company = store.profiles().get(company_id)
+        guesses = guess_weights(company)
         both = weights | {fact: weight * weights.get(fact, 1.0) for fact, weight in guesses.items()}
-        news = (by_feedback(found["news"], both) if taught else found["news"])[:k]
-        _add_outlets(conn, news, found["at"])
+        news, near, first = candidates(found, both if taught else {}, depth if company else 0)
         grades = {}                                       # главная запись группы повторов со временем может смениться
         for mark in feedback.marks(saved, company_id):
             grades.update(dict.fromkeys(members(conn, mark["news_id"]), mark["grade"]))
-    return {**found, "news": [{**n, "grade": grades.get(n["id"], "")} for n in news], "weights": weights}
+        scores = check.scores(conn, company, first) if first else {}
+        unread = [news_id for news_id in first if news_id not in scores]
+        for news_id in set(scores) & {news_id for news_id, grade in grades.items() if grade != "useless"}:
+            scores[news_id] = max(scores[news_id], NEUTRAL)     # пользователь видит связь, которой не нашла модель
+        news = [{**n, "grade": grades.get(n["id"], "")} for n in arrange(news, near, first, scores, taught)[:k]]
+        _add_outlets(conn, news, found["at"])
+    return {"at": found["at"], "found": found["found"], "news": news, "weights": weights, "first": first,
+            "unread": unread, "loose": found.get("loose", False)}

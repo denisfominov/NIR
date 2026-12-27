@@ -23,13 +23,13 @@
   <main>
     <div class="tabs" id="method">
       <button data-v="profile">По профилю</button>
-      <button data-v="links">С чтением новостей</button>
+      <button data-v="impact">Разбор влияния</button>
       <button data-v="learned">По отметкам</button>
     </div>
     <p id="about"></p>
     <div class="tools">
-      <input type="search" id="q" maxlength="200" aria-label="Поиск"
-             placeholder="Поиск в новостях за период">
+      <input type="search" id="q" maxlength="200" aria-label="Поиск или вопрос"
+             placeholder="Слова для поиска или вопрос со знаком «?»">
       <span class="choice" id="hours"><button data-v="24">сутки</button><button data-v="72">3 дня</button><button
         data-v="168">неделя</button></span>
       <span class="choice" id="order"><button data-v="score">сначала важные</button><button
@@ -41,11 +41,12 @@
     <p class="note" id="progress"></p>
     <div class="summary" id="summary"></div>
     <div class="panel" id="panel" hidden>
-      <button id="assess">Оценить влияние всех показанных</button>
+      <button id="assess">Разобрать влияние всех показанных</button>
       <button id="copy">Копировать</button>
       <button id="word">Скачать в Word</button>
       <span class="note" id="panel-note"></span>
     </div>
+    <div id="overview"></div>
     <div id="feed"></div>
   </main>
 </div>

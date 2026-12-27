@@ -19,11 +19,13 @@ from backend.company import store, wiki
 from backend.company.schema import CompanyProfile
 from backend.config import get_settings
 from backend.eval import report
+from backend.llm.client import CachedClient
+from backend.match import ask, context, impact
 from backend.match.score import Evidence
 from backend.news import collect
 from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
-from backend.service import feed, feedback, jobs, shown, training
+from backend.service import ahead, check, feed, feedback, jobs, meaning, shown, training
 
 COMPANY = CompanyProfile.model_validate({
     "id": "fert", "name": "Тестагро", "size": "large", "okved": "20.15", "region": "Москва",
@@ -155,6 +157,14 @@ def test_search_puts_news_linked_with_profile_first(client):
     assert ids(client, q="цена", k=1) == ["b"] and ids(client, q="на") == [] and ids(client, q="цена", hours=2) == ["e"]
 
 
+def test_search_says_where_the_news_stands_in_the_feed(client):
+    def where(query, **params):
+        return [n.get("where") for n in client.get("/api/feed/fert", params={"q": query, **params}).json()["news"]]
+    assert where("цены") == ["В ленте на 2 месте"] and where("завод") == ["В ленте на 1 месте"]
+    assert where("погода") == ["В ленте нет: слов профиля в новости нет"]
+    assert where("погода", method="learned") == [None]        # порядок M5 считается отдельно, его здесь нет
+
+
 def test_search_finds_every_form_of_a_word(client):
     add_news([("e", "TASS", "Производство стали выросло", 1), ("f", "TASS", "Самолёты готовы к полётам", 2),
               ("g", "TASS", "Заводы стали искать замену. Сталь подорожала", 3),
@@ -188,7 +198,7 @@ def test_news_lists_other_outlets_and_time_it_was_saved(client):
 def test_feed_errors(client):
     assert client.get("/api/feed/none").status_code == 404
     assert client.get("/api/feed/fert", params={"method": "magic"}).status_code == 400
-    assert client.get("/api/feed/fert", params={"method": "links"}).status_code == 503
+    assert client.get("/api/feed/fert", params={"method": "impact"}).status_code == 503       # модель выключена
 
 
 def test_feed_at_past_date_sees_only_older_news(client):
@@ -204,13 +214,6 @@ def test_company_profile(client):
     assert profile["geo"] == [{"text": "Москва", "key": "geo:москва"}]
 
 
-def test_model_facts_have_profile_keys(client):
-    profile = client.get("/api/company/fert").json()
-    known = {tag["key"] for group in ("products", "inputs", "markets", "customers", "suppliers", "topics", "geo")
-             for tag in profile[group]}
-    assert set(feed.link_keys(COMPANY).values()) == known | {"name", "industry"}
-
-
 class Answer:
     model = "fake"
 
@@ -222,16 +225,13 @@ class Answer:
         return self.text
 
 
-def test_impact_needs_quote_from_news(client, monkeypatch):
-    good = '{"kind": "opportunity", "effect": "Больше выпуск.", "quote": "открыла завод", "action": "Оценить объем."}'
-    monkeypatch.setattr(main, "make_client", lambda: Answer(good))
-    assert client.get("/api/impact/fert/a").json()["kind"] == "opportunity"
-    other_form = good.replace("открыла завод", "открыли заводы")
-    monkeypatch.setattr(main, "make_client", lambda: Answer(other_form))
-    assert client.get("/api/impact/fert/a").json()["quote"] == "открыла завод"      # показывается текст новости
-    made_up = good.replace("открыла завод", "закрыла завод")
-    monkeypatch.setattr(main, "make_client", lambda: Answer(made_up))
-    assert "цитатой" in client.get("/api/impact/fert/a").json()["error"]
+def test_impact_of_one_news(client, monkeypatch):
+    answer = {"sense": "Ещё один завод", "strength": 2, "term": "месяцы", "type": "производство", "check": "объем",
+              "gain": {"fact": "p1", "how": "Вырастет выпуск", "if": "завод загрузят", "quote": "открыла завод"}}
+    monkeypatch.setattr(main, "make_client", lambda: Answer(json.dumps(answer, ensure_ascii=False)))
+    found = client.get("/api/impact/fert/a").json()
+    assert found["kind"] == "opportunity" and found["sense"] == "Еще один завод" and found["loss"] is None
+    assert found["gain"]["fact"] == "продукт: фосфорные удобрения"
     assert client.get("/api/impact/fert/none").status_code == 404
 
 
@@ -301,7 +301,7 @@ def test_digest_is_word_file(client):
     body = {"company": "Тестагро", "period": "Лента за 3 дня", "entries": [
         {"title": "Тестагро открыла завод", "url": "https://tass.example/a", "source": "ТАСС",
          "published_at": "2026-12-17T10:00:00+00:00", "reasons": ["названа компания"],
-         "impact": {"kind": "opportunity", "effect": "Больше выпуск.", "action": ""}}]}
+         "impact": {"kind": "Возможность", "lines": [["Выигрыш.", "Вырастет выпуск."], ["Проверить:", "объем"]]}}]}
     response = client.post("/api/digest.docx", json=body)
     assert response.status_code == 200
     document = Document(BytesIO(response.content))
@@ -321,84 +321,364 @@ def test_input_limits_and_unsafe_links(client):
     assert feed.safe_url("javascript:alert(1)") == "" and feed.safe_url("https://tass.ru/a") == "https://tass.ru/a"
 
 
-class Links:
-    """Модель для M4: связывает с компанией каждую новость, где она названа. Как и кэш ответов (соединение SQLite),
-    работает только в том потоке, где создана."""
+class Reading:
+    """Модель сервиса: о компании те новости, где она названа, и каждая из них обещает выигрыш. Как и кэш ответов
+    (соединение SQLite), работает только в том потоке, где создана."""
     model = "fake"
 
     def __init__(self):
         self.thread = threading.get_ident()
 
-    def chat(self, messages):
+    def found(self, messages):
         if threading.get_ident() != self.thread:
             raise RuntimeError("клиент создан в другом потоке")
-        found = "Тестагро" in messages[1]["content"].split("Новость:")[1]
-        links = [{"fact": "n1", "quote": "Тестагро", "why": "названа"},
-                 {"fact": "p1", "quote": "Тестагро", "why": "ее удобрения"}] if found else []
-        return json.dumps({"links": links}, ensure_ascii=False)
+        return "Тестагро" in messages[1]["content"].split("\n\nНовость")[1]
+
+    def choose(self, messages, options):
+        return json.dumps({"2": 1.0} if self.found(messages) else {"0": 1.0})
+
+    def chat(self, messages):
+        assert self.found(messages)                       # постороннюю новость модель не разбирает
+        gain = {"fact": "p1", "how": "Вырастет выпуск удобрений", "quote": "Тестагро"}
+        return json.dumps({"sense": "Новый завод", "gain": gain, "strength": 2, "type": "производство"},
+                          ensure_ascii=False)
 
 
 def wait(client, **params):
-    """Лента из фонового расчета: первый ответ – 202 с прогрессом, потом готовая лента."""
+    """Лента, когда закончены все фоновые расчеты: обучение, проверка новостей и разбор влияния."""
     for _ in range(100):
         response = client.get("/api/feed/fert", params=params)
-        if response.status_code != 202:
+        body = response.json()
+        running = [part for part in ("checked", "studied") if (body.get(part) or {}).get("running")]
+        if response.status_code != 202 and not running:
             return response
-        assert response.json()["pending"] and response.json()["total"] in (0, 2)     # кандидаты – a и b
         time.sleep(0.05)
     raise AssertionError("лента не построилась")
 
 
 @pytest.fixture
-def model(client, monkeypatch):
+def model(client, monkeypatch, tmp_path):
     """Языковая модель включена, `model(клиент)` задает, кто отвечает."""
     monkeypatch.setenv("LLM_BACKEND", "openai")
     monkeypatch.setenv("EMBED_MODEL", "")
     get_settings.cache_clear()
-    return lambda make: monkeypatch.setattr(feed, "make_client", make)
+
+    def answers(make):
+        monkeypatch.setattr(check, "make_client", lambda **settings: CachedClient(make(), tmp_path / "answers.db"))
+    return answers
 
 
-def test_links_feed_is_computed_in_background(client, model):
-    model(Links)
-    response = wait(client, method="links")
-    news = response.json()["news"]
-    assert [n["id"] for n in news] == ["a"]
-    name, product = news[0]["why"]
-    assert name == {"reason": "названа компания", "quote": "тестагро", "why": "", "fact": "name", "place": ""}
-    assert product["why"] == "ее удобрения" and product["fact"].startswith("term:")
+def test_impact_feed_studies_news_that_passed_the_check(client, model):
+    model(Reading)
+    body = wait(client, method="impact").json()
+    assert body["checked"] == {"done": 2, "total": 2, "running": False}
+    assert body["studied"] == {"done": 1, "total": 1, "waiting": [], "running": False}
+    about, alien = body["news"]
+    assert about["id"] == "a" and about["impact"]["kind"] == "opportunity" and about["impact"]["strength"] == 2
+    assert alien["unrelated"] and "impact" not in alien
+    # в ленте «По профилю» тех же разборов нет
+    assert "studied" not in (plain := wait(client).json()) and "impact" not in plain["news"][0]
 
 
-def test_abandoned_links_feed_stops_and_starts_again(client, model, monkeypatch):
-    class Closing(Links):
+def test_places_are_settled_when_the_rest_cannot_rise_above():
+    def entry(score, context=2.0, market=False):
+        return {"score": score, "context": context, "market": market}
+    news = [entry(9.0), entry(6.0), entry(5.9), entry(7.0, context=None), entry(8.0, market=True)]
+    feed.settle(news, 3.0, cap=2)                         # непроверенная с баллом 3 поднимется самое большее до 6
+    assert [n["settled"] for n in news] == [True, True, False, False, False]
+    feed.settle(news, 7.0, cap=1)                         # M5: на месте те, кто выше первой непроверенной
+    assert [n["settled"] for n in news] == [True, False, False, False, False]
+    feed.settle(news, 0, cap=2)                           # проверены все
+    assert all(n["settled"] for n in news)
+
+
+def test_study_starts_with_ten_news_or_with_five_after_forty_answers():
+    ids = [f"n{place}" for place in range(12)]
+    assert impact.ready_part(ids, 15) == ids[:10] and impact.ready_part(ids[:9], 39) == []
+    assert impact.ready_part(ids[:9], 40) == ids[:5] and impact.ready_part(ids[:4], 90) == []
+
+
+def test_first_news_are_studied_before_the_rest_are_checked(client, model, monkeypatch):
+    calls, gate = [], threading.Event()
+
+    class Slow(Reading):
+        def choose(self, messages, options):
+            calls.append("проверка")
+            if len(calls) > 1:
+                assert gate.wait(5)                       # вторая новость проверяется, пока страница не спросит снова
+            return super().choose(messages, options)
+
         def chat(self, messages):
-            monkeypatch.setattr(jobs, "ABANDONED", -1)    # страницу «закрыли», пока модель читала первую новость
+            calls.append("разбор")
             return super().chat(messages)
 
+    add_news([("e", "TASS", "Цены на фосфорные удобрения упали", 30),
+              ("f", "TASS", "Рынок ждет фосфорные удобрения", 40)])
+    monkeypatch.setattr(impact, "SOON", 1)
+    model(Slow)
+    first = client.get("/api/feed/fert", params={"method": "impact"}).json()
+    assert first["studied"] == {"done": 0, "total": 20, "waiting": [], "running": False} and first["checked"]["running"]
+    while not calls:
+        time.sleep(0.01)
+    while not (body := client.get("/api/feed/fert", params={"method": "impact"}).json())["studied"]["running"]:
+        time.sleep(0.01)
+    assert body["studied"]["waiting"] == ["a"] and body["checked"] == {"done": 1, "total": 4, "running": True}
+    assert [n["id"] for n in body["news"] if n["settled"]] == ["a"]
+    gate.set()
+    wait(client, method="impact")
+    assert calls == ["проверка", "проверка", "разбор", "проверка", "проверка"]
+
+
+def test_abandoned_reading_stops_and_starts_again(client, model, monkeypatch):
+    class Closing(Reading):
+        def choose(self, messages, options):
+            monkeypatch.setattr(jobs, "ABANDONED", -1)    # страницу «закрыли», пока модель читала первую новость
+            return super().choose(messages, options)
+
     model(Closing)
-    client.get("/api/feed/fert", params={"method": "links"})
+    client.get("/api/feed/fert")
     job = next(iter(jobs.JOBS.values()))
     job.ready.wait(5)
     assert job.cancelled and job.done == 1                # модель прочитала одну новость из двух
     skipped = jobs.poll(("закрыли до начала",), lambda job: 1)
     assert skipped.ready.wait(5) and skipped.cancelled
     monkeypatch.setattr(jobs, "ABANDONED", 90)
-    model(Links)
-    assert wait(client, method="links").status_code == 200
+    model(Reading)
+    assert wait(client).json()["checked"]["done"] == 2
+
+
+def test_news_are_read_ahead_for_opened_feeds(client, model):
+    model(Reading)
+    assert ahead.recent() == []
+    wait(client, method="impact", hours=24)
+    [(company, hours)] = ahead.recent()
+    assert (company.id, hours) == ("fert", 24)
+    wait(client, at="2026-12-10T00:00")                   # лента на прошлую дату новых новостей не ждет
+    assert len(ahead.recent()) == 1
+    assert ahead.check_feed(company, 24, Reading()) == 0 and ahead.study_feed(company, 24, Reading()) == 0
+    add_news([("e", "TASS", "Тестагро строит порт", 1)])
+    assert ahead.check_feed(company, 24, Reading()) == 1
+
+
+def test_first_visible_news_are_studied():
+    """Свернутые новости модель не разбирает: похожие, посторонние, сводки и третью новость одной общей темы."""
+    def entry(news_id, topic="", **other):
+        why = [{"fact": f"topic:{topic}"}] if topic else [{"fact": "term:сталь"}]
+        return {"id": news_id, "why": why, "level": "industry" if topic else "business", "market": False,
+                "unrelated": False, "context": 2.0, "under": "", **other}
+    news = [entry("r1", "key_rate"), entry("r2", "key_rate"), entry("steel"), entry("same", under="steel"),
+            entry("r3", "key_rate"), entry("alien", unrelated=True), entry("unread", context=None),
+            entry("index", market=True), entry("last")]
+    topics = feed.common_topics(news)
+    assert topics == dict.fromkeys(("r1", "r2", "r3"), "topic:key_rate")
+    news = [{**one, "topic": topics.get(one["id"], "")} for one in news]
+    assert feed.visible(news, 20) == ["r1", "r2", "steel", "last"] and feed.visible(news, 2) == ["r1", "r2"]
+
+
+class Embedder:
+    """Близость по смыслу: новости о погоде и удобрениях «похожи», остальные нет."""
+
+    def __init__(self):
+        self.memory, self.asked = {}, []
+
+    def known(self, texts):
+        return [self.memory.get(text) for text in texts]
+
+    def embed(self, texts):
+        self.asked += texts
+        for text in texts:
+            near = "погод" in text.lower() or "удобрени" in text.lower()
+            self.memory[text] = np.array([1.0, 0.1] if near else [0.0, 1.0], dtype=np.float32)
+        return self.known(texts)
+
+
+class Agrees(Reading):
+    def choose(self, messages, options):
+        return json.dumps({"2": 1.0})
+
+
+@pytest.mark.parametrize("reader, shown", [(Agrees, True), (Reading, False)])
+def test_news_close_in_meaning_are_shown_if_the_model_agrees(client, model, monkeypatch, reader, shown):
+    embedder = Embedder()
+    monkeypatch.setattr(meaning, "_embedder", lambda: embedder)
+    model(reader)
+    assert "c" not in [n["id"] for n in wait(client).json()["news"]]        # векторов новостей еще нет
+    assert ahead.index() == 3 and ahead.index() == 0      # считаются один раз
+    weather = [n for n in wait(client).json()["news"] if n["id"] == "c"]
+    assert bool(weather) == shown
+    if shown:
+        assert weather[0]["why"] == [{"reason": "фосфорные удобрения", "quote": "", "place": "",
+                                      "fact": "term:фосфорные удобрения"}]
+        assert weather[0]["level"] == "business" and not weather[0]["market"]
+
+
+@pytest.mark.parametrize("reader, shown", [(Agrees, ["a", "b", "c"]), (Reading, ["a"])])
+def test_news_found_by_words_and_by_meaning_is_shown_once(client, model, monkeypatch, reader, shown):
+    """Новость об удобрениях близка и по смыслу, а по словам в проверяемые не вошла. Она не повторяется, не
+    сворачивается под саму себя и без связи с компанией не показывается."""
+    embedder = Embedder()
+    monkeypatch.setattr(meaning, "_embedder", lambda: embedder)
+    monkeypatch.setattr(feed, "DEPTH", 1)
+    monkeypatch.setattr(context, "DEPTH", 1)
+    ahead.index()
+    model(reader)
+    news = {n["id"]: n for n in wait(client).json()["news"]}
+    assert sorted(news) == shown and len(wait(client).json()["news"]) == len(shown)
+    assert not any(n["under"] or n["unrelated"] for n in news.values())
+    if "b" in shown:
+        reasons = [(why["quote"], why["fact"]) for why in news["b"]["why"]]
+        assert ("фосфорные удобрения", "term:фосфорные удобрения") in reasons and ("", reasons[0][1]) not in reasons
+
+
+def test_marks_change_news_found_by_meaning():
+    def entry(news_id, score, market=False):
+        return {"id": news_id, "score": score, "market": market, "why": [{"fact": "term:удобрения"}]}
+    found = {"news": [entry("a", 3.0)], "near": [entry("b", 1.0), entry("index", 1.0, market=True)]}
+    news, near, first = feed.candidates(found, {"term:удобрения": 0.5}, 5)
+    assert [(n["id"], n["score"]) for n in news + near] == [("a", 1.5), ("b", 0.5)] and first == ["a", "b"]
+
+
+def test_vectors_are_prepared_for_the_longest_opened_feed(client, monkeypatch):
+    embedder = Embedder()
+    monkeypatch.setattr(meaning, "_embedder", lambda: embedder)
+    add_news([("old", "TASS", "Старая новость", 100)])
+    assert ahead.index() == 3                             # обычный период – трое суток
+    ahead.opened("fert", 168)
+    assert ahead.index() == 1
+
+
+def test_other_feeds_are_checked_after_opened_ones(client, monkeypatch):
+    other, done = COMPANY.model_copy(update={"id": "other"}), []
+    monkeypatch.setattr(store, "load_profiles", lambda folder=None: {} if folder else {"fert": COMPANY, "other": other})
+    monkeypatch.setattr(ahead, "index", lambda: done.append("векторы"))
+    monkeypatch.setattr(ahead, "check_feed", lambda company, hours, _: done.append(("проверка", company.id, hours)))
+    monkeypatch.setattr(ahead, "study_feed", lambda company, hours, _: done.append(("разбор", company.id, hours)))
+    ahead.opened("other", 24)
+    assert ahead.read_all(None, ahead.last_collected())
+    assert done == ["векторы", ("проверка", "other", 24), ("разбор", "other", 24), ("проверка", "fert", 72)]
+    done.clear()
+    assert not ahead.read_all(None, "прежний сбор") and ("проверка", "fert", 72) not in done
+
+
+def test_unrelated_news_are_folded_after_the_model_reads_them(client, model):
+    model(Reading)
+    first = client.get("/api/feed/fert").json()           # лента открывается сразу, модель читает в фоне
+    assert first["checked"] == {"done": 0, "total": 2, "running": True}
+    assert not any(n["unrelated"] for n in first["news"])
+    for _ in range(100):
+        shown = client.get("/api/feed/fert").json()
+        if shown["checked"]["done"] == 2:
+            break
+        time.sleep(0.02)
+    assert shown["checked"] == {"done": 2, "total": 2, "running": False}
+    assert {n["id"]: (n["context"], n["unrelated"]) for n in shown["news"]} == {"a": (2.0, False), "b": (0.0, True)}
+    assert shown["news"][0]["score"] == pytest.approx(2 * first["news"][0]["score"], abs=0.02)
+    since = {"since": "2026-01-01T00:00:00+00:00"}
+    new = client.get("/api/feed/fert/new", params=since).json()
+    assert new["new"] == 1 and [event["title"] for event in new["events"]] == ["Тестагро открыла завод"]
+    assert client.get("/api/feed/fert/new", params={"since": new["last"]}).json()["events"] == []
+    add_news([("n", "TASS", "Тестагро строит порт", 1)])  # модель ее еще не читала: о соседних сообщать рано
+    assert client.get("/api/feed/fert/new", params=since).json()["events"] == []
+    wait(client)
+    assert len(client.get("/api/feed/fert/new", params=since).json()["events"]) == 2
+    with connect() as conn:
+        conn.execute("DELETE FROM news_items WHERE id = 'n'")
+    mark(client, "b", "medium")                           # отметка пользователя важнее ответа модели
+    assert not any(n["unrelated"] for n in client.get("/api/feed/fert").json()["news"])
+    assert client.get("/api/feed/fert", params={"q": "урожай"}).json()["checked"] is None
+
+
+def test_order_depends_on_context():
+    news = [{"id": "a", "score": 3.0}, {"id": "b", "score": 2.0}, {"id": "c", "score": 1.0}]
+    ordered = feed.by_context(news, {"a": 0.1, "c": 2.5})
+    assert [(n["id"], n["score"]) for n in ordered] == [("c", 2.5), ("b", 2.0), ("a", 0.3)]  # b еще не проверена
+
+
+def test_only_first_news_are_checked(client, model, monkeypatch):
+    model(Reading)
+    monkeypatch.setattr(context, "DEPTH", 1)
+    body = client.get("/api/feed/fert").json()
+    assert body["checked"]["total"] == 1 and [n["id"] for n in body["news"]] == ["a"] and body["found"] == 2
+
+
+def test_check_stops_when_the_model_fails(client, model):
+    model(Broken)
+    assert client.get("/api/feed/fert").json()["checked"]["running"]
+    time.sleep(0.1)
+    assert client.get("/api/feed/fert").json()["checked"] == {"done": 0, "total": 2, "running": False}
+
+
+def test_check_gives_way_to_the_user(client, model):
+    release = threading.Event()
+
+    class Slow(Reading):
+        def choose(self, messages, options):
+            release.wait(5)
+            return super().choose(messages, options)
+
+    model(Slow)
+    client.get("/api/feed/fert")
+    check_job = next(iter(jobs.JOBS.values()))
+    asked = jobs.poll(("пользователь",), lambda job: "готово", wait=0)
+    release.set()
+    assert asked.ready.wait(5) and asked.result == "готово"
+    assert check_job.cancelled and check_job.done == 1    # прочитана одна новость, остальные дочитает следующий запрос
+
+
+def test_unfinished_answer_is_dropped_only_when_its_page_is_closed(client, monkeypatch):
+    monkeypatch.setattr(check, "make_client", lambda tick: tick)
+    job, release = jobs.Job(lambda job: None), threading.Event()
+    tick = check.client_for(job)
+    try:
+        jobs.poll(("идет",), lambda job: release.wait(5), wait=0.1)
+        job.polled = time.monotonic() - check.LEFT - 1
+        tick()                                            # страницу закрыли, но модель больше никому не нужна
+        jobs.poll(("ждет",), lambda job: None, wait=0)
+        with pytest.raises(jobs.Cancelled):
+            tick()
+        job.polled = time.monotonic()
+        tick()                                            # страница открыта: ответ дописывается
+    finally:
+        release.set()
+
+
+def test_reading_ahead_starts_the_broken_answer_again(monkeypatch):
+    asked, news = [], [{"id": "a"}, {"id": "b"}]
+
+    def ask(client, company, item):
+        asked.append(item["id"])
+        if len(asked) == 2:                               # пользователь открыл ленту, пока писался второй ответ
+            raise jobs.Cancelled
+    ahead.read(None, COMPANY, news, ask)
+    assert asked == ["a", "b", "a", "b"]                  # первый ответ во второй раз берется из кэша
+
+
+def test_reading_ahead_waits_for_the_user(client, model):
+    model(Reading)
+    release, asked = threading.Event(), []
+
+    class Watched(Reading):
+        def choose(self, messages, options):
+            asked.append(jobs.busy())
+            return super().choose(messages, options)
+
+    job = jobs.poll(("пользователь",), lambda job: release.wait(5))
+    thread = threading.Thread(target=lambda: ahead.check_feed(COMPANY, 24, Watched()))
+    thread.start()
+    time.sleep(0.2)
+    assert asked == [] and job.finished is None
+    release.set()
+    thread.join(5)
+    assert asked and not any(asked)
 
 
 class Broken:
     model = "fake"
 
-    def chat(self, messages):
+    def chat(self, messages, options=""):
         raise RuntimeError("сбой")
 
-
-def test_links_feed_reports_error_from_thread(client, model):
-    model(Broken)
-    response = wait(client, method="links")
-    assert response.status_code == 503 and "сбой" in response.json()["detail"]
-    model(Links)                                          # ошибка показана один раз, следующий запрос считает заново
-    assert wait(client, method="links").status_code == 200
+    choose = chat
 
 
 class Model:
@@ -408,9 +688,26 @@ class Model:
         return np.column_stack([1 - X[:, 0], X[:, 0]])
 
 
+class Spoiled:
+    def predict_proba(self, X):
+        raise RuntimeError("сбой")
+
+
+def save_m5(folder, model):
+    (folder / "m5.pkl").write_bytes(pickle.dumps({"training": SimpleNamespace(model=model)}))
+
+
+def test_error_from_thread_is_shown_once(client, tmp_path):
+    save_m5(tmp_path, Spoiled())
+    response = wait(client, method="learned")
+    assert response.status_code == 503 and "сбой" in response.json()["detail"]
+    save_m5(tmp_path, Model())                            # следующий запрос считает заново
+    assert wait(client, method="learned").status_code == 200
+
+
 def test_learned_feed(client, tmp_path):
     assert client.get("/api/feed/fert", params={"method": "learned"}).status_code == 503
-    (tmp_path / "m5.pkl").write_bytes(pickle.dumps({"training": SimpleNamespace(model=Model())}))
+    save_m5(tmp_path, Model())
     news = wait(client, method="learned", k=2).json()["news"]
     assert news[0]["id"] == "a" and news[0]["level"] == "company"
 
@@ -424,9 +721,9 @@ def test_unwanted_words_hide_news_except_in_search(client, monkeypatch):
 def test_news_saved_since_last_visit_are_counted(client):
     ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
     found = client.get("/api/feed/fert/new", params={"since": ago}).json()
-    assert found == {"new": 2, "title": "Тестагро открыла завод"}
+    assert found == {"new": 2, "title": "Тестагро открыла завод", "name": "Тестагро", "last": "", "events": []}
     ahead = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
-    assert client.get("/api/feed/fert/new", params={"since": ahead}).json() == {"new": 0, "title": ""}
+    assert client.get("/api/feed/fert/new", params={"since": ahead}).json()["new"] == 0
     assert client.get("/api/feed/no/new", params={"since": ago}).status_code == 404
 
 
@@ -505,6 +802,21 @@ def test_reason_text_on_page():
     assert feed.plain("Ключевая ставка и стоимость заёмных денег") == "Ключевая ставка и стоимость заемных денег"
 
 
+def test_similar_news_go_under_the_first(client):
+    add_news([("x", "TASS", "ЕС принял 22-й пакет санкций против Тестагро", 3),
+              ("y", "RBC", "22-й пакет санкций: ЕС продлевает запреты для Тестагро и лишает ее кредитов", 4),
+              ("z", "RBC", "Тестагро и санкции: прогноз аналитика", 5)])
+    under = {n["id"]: n["under"] for n in client.get("/api/feed/fert").json()["news"]}
+    assert under == {"a": "", "b": "", "x": "", "y": "x", "z": ""}
+
+
+def test_market_reports_do_not_hide_other_news():
+    report = {"id": "m", "title": "Индекс Мосбиржи вырос после решения по ставке", "market": True}
+    other = {"id": "n", "title": "Мосбиржи индекс вырос: решение по ставке", "market": False}
+    assert feed.similar([report, other]) == {}
+    assert feed.similar([{**report, "market": False}, other]) == {"n": "m"}
+
+
 def test_jobs_wait_for_each_other(monkeypatch):
     monkeypatch.setattr(jobs, "WAIT", 0)
     jobs.JOBS.clear()
@@ -535,3 +847,43 @@ def test_extreme_dates_and_characters_are_not_server_errors(client):
 def test_country_names_keep_small_words():
     names = ["БОСНИЯ И ГЕРЦЕГОВИНА", "КОТ Д'ИВУАР", "ЮЖНАЯ КОРЕЯ", "США"]
     assert [feed.country(name) for name in names] == ["Босния и Герцеговина", "Кот д'Ивуар", "Южная Корея", "США"]
+
+
+def test_question_is_answered_from_found_news(client, model, monkeypatch):
+    class Answering(Reading):
+        def chat(self, messages):
+            text = messages[1]["content"]
+            assert text.endswith("Вопрос: Что с ценами на удобрения?") and "Цены на фосфорные удобрения выросли" in text
+            number = 1 + text.split("Новости:\n")[1].split("\n\n").index(
+                next(part for part in text.split("Новости:\n")[1].split("\n\n") if "Цены на фосфорные" in part))
+            points = [{"text": "Цены выросли", "news": number, "quote": "цены на фосфорные удобрения"},
+                      {"text": "Цены выросли на 15%", "news": number, "quote": "цены на фосфорные удобрения"},
+                      {"text": "Экспорт запрещен", "news": number, "quote": "экспорт запрещен"},
+                      {"text": "Склады пусты", "news": 40, "quote": "склады"}]
+            return json.dumps({"points": points, "missing": "Насколько выросли"}, ensure_ascii=False)
+
+    model(Answering)
+    for _ in range(100):
+        body = client.get("/api/feed/fert", params={"q": "Что с ценами на удобрения?"}).json()
+        if not body["answer"]["running"]:
+            break
+        time.sleep(0.02)
+    # число не из новости, чужая цитата и несуществующая новость не показываются
+    assert [(p["text"], p["news"]) for p in body["answer"]["points"]] == [("Цены выросли", "b")]
+    assert body["answer"]["dropped"] == 3 and body["answer"]["missing"] == "насколько выросли"
+    assert body["news"][0]["id"] == "b" and body["news"][0]["why"][0]["fact"] == "query"
+    assert "answer" not in client.get("/api/feed/fert", params={"q": "удобрения"}).json()
+
+
+@pytest.mark.parametrize("text, shown", [("18 декабря 2026 года ставка снижена до 14%", 1),
+                                         ("Ставка снижена 17 декабря", 0), ("Ставка снижена на 18%", 0)])
+def test_answer_may_name_only_the_day_of_the_news(text, shown):
+    item = {"id": "a", "title": "Ключевая ставка снижена до 14%", "summary": "", "body": "",
+            "published_at": "2026-12-18T10:30:00+00:00"}
+    reply = json.dumps({"points": [{"text": text, "news": 1, "quote": "ставка снижена"}]}, ensure_ascii=False)
+    assert len(ask.checked(reply, "Когда снизили ставку?", [item])["points"]) == shown
+
+
+def test_question_without_the_model_is_a_search(client):
+    body = client.get("/api/feed/fert", params={"q": "цены на удобрения?"}).json()
+    assert "answer" not in body and body["news"][0]["id"] == "b"

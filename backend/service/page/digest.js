@@ -1,15 +1,23 @@
 // Дайджест: показанные новости можно скопировать с форматированием или скачать в Word.
 import {$, esc, send, short, time} from "./common.js";
 
-export const KINDS = {risk: "Риск", opportunity: "Возможность", info: "К сведению"};
-const START = "В дайджест попадают новости, которые сейчас видны в ленте, кроме отмеченных «неважно», вместе с уже " +
-  "полученными оценками влияния.";
+export const KINDS = {opportunity: "Возможность", risk: "Риск", both: "Возможность и риск", none: "Последствий не найдено"};
+const START = "В дайджест попадают новости, которые сейчас видны в ленте, кроме отмеченных «неважно», вместе с готовыми " +
+  "разборами влияния.";
+
+// предложение с условием и точкой: модель ставит их по-разному
+export const ended = (text, condition = "") => (text.replace(/[\s.]+$/, "") +
+  (condition ? ", если " + condition.replace(/[\s.]+$/, "") : "") + ".").replace(/^./, first => first.toUpperCase());
+// разбор строками «подпись, текст», одинаково для письма, мессенджера и Word
+const lines = r => [["Выигрыш.", r.gain], ["Потери.", r.loss]].filter(([, side]) => side)
+  .map(([title, side]) => [title, ended(side.how, side.if)]).concat(r.check ? [["Проверить:", r.check]] : []);
 
 // `feed` – что взять из ленты: новости, оценку влияния новости, запрос новой оценки, номер ленты, название и период
 export function digestActions(feed) {
   const say = text => { $("panel-note").textContent = text; };
   const digest = () => ({...feed.title(), entries: feed.news().map(n => ({title: n.title, url: n.url, source: n.source,
-    published_at: n.published_at, reasons: n.why.map(w => short(w.reason)), impact: feed.impact(n) || null}))});
+    published_at: n.published_at, reasons: n.why.map(w => short(w.reason)),
+    impact: feed.impact(n) ? {kind: KINDS[feed.impact(n).kind], lines: lines(feed.impact(n))} : null}))});
   say(START);
 
   $("copy").onclick = async () => {
@@ -44,12 +52,12 @@ export function digestActions(feed) {
     $("assess").disabled = true;
     for (const [i, n] of todo.entries()) {  // по одной: локальная модель все равно отвечает на запросы по очереди
       if (request !== feed.request()) break;  // открыли другую ленту
-      say(`Оценено ${i} из ${todo.length}, около 10 секунд на новость…`);
+      say(`Разобрано ${i} из ${todo.length}, 20–40 секунд на новость…`);
       if (!await feed.ask(n)) failed++;
     }
     $("assess").disabled = false;
-    if (request === feed.request()) say(`Оценено новостей: ${todo.length - failed} из ${todo.length}` +
-      `${failed ? ", причина отказа указана под новостью" : ""}. Оценки войдут в дайджест.`);
+    if (request === feed.request()) say(`Разобрано новостей: ${todo.length - failed} из ${todo.length}` +
+      `${failed ? ", причина отказа указана под новостью" : ""}. Разборы войдут в дайджест.`);
   };
 }
 
@@ -57,14 +65,14 @@ function toHtml(d) {
   const title = e => e.url ? `<a href="${esc(e.url)}">${esc(e.title)}</a>` : esc(e.title);
   const entry = (e, i) => `<p><b>${i + 1}. ${title(e)}</b><br>
     <small>${esc(e.source)}, ${time(e.published_at)}. Связь: ${esc(e.reasons.join(", "))}</small>
-    ${e.impact ? `<br><b>${KINDS[e.impact.kind]}.</b> ${esc(e.impact.effect)}
-      ${e.impact.action ? ` <b>Что сделать:</b> ${esc(e.impact.action)}` : ""}` : ""}</p>`;
+    ${e.impact ? `<br><b>${e.impact.kind}</b>${e.impact.lines.map(([title, text]) =>
+      `<br><b>${title}</b> ${esc(text)}`).join("")}` : ""}</p>`;
   return `<h3>Новости для компании ${esc(d.company)}</h3><p>${esc(d.period)}</p>${d.entries.map(entry).join("")}`;
 }
 
 // то же без форматирования: для мессенджеров
 function toText(d) {
-  const impact = i => `${KINDS[i.kind]}. ${i.effect}${i.action ? " Что сделать: " + i.action : ""}`;
+  const impact = i => [i.kind, ...i.lines.map(line => line.join(" "))].join("\n");
   const entry = (e, i) => [`${i + 1}. ${e.title}`,
     `${e.source}, ${time(e.published_at)}. Связь: ${e.reasons.join(", ")}`, e.impact && impact(e.impact), e.url]
     .filter(Boolean).join("\n");

@@ -1,5 +1,6 @@
 // Начальная страница: недавно открытые компании, список по отраслям и поиск новой компании в реестре ФНС.
 import {$, api, esc, plural} from "./common.js";
+import "./notify.js";                                // уведомления приходят и с этой страницы
 
 const {ok, body: companies} = await api("/api/companies");
 if (!ok) $("companies").textContent = companies.detail;

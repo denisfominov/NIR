@@ -3,7 +3,8 @@
 export const $ = id => document.getElementById(id);
 const ESCAPE = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"};
 export const esc = text => String(text ?? "").replace(/[&<>"]/g, sign => ESCAPE[sign]);
-export const short = text => text.length > 70 ? text.slice(0, 66).replace(/[\s,]+\S*$/, "") + "…" : text;
+export const short = (text, size = 70) =>
+  text.length > size ? text.slice(0, size - 4).replace(/[\s,]+\S*$/, "") + "…" : text;
 export const pause = ms => new Promise(done => setTimeout(done, ms));
 export const send = (body, method = "POST") =>
   ({method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});

@@ -1,4 +1,4 @@
-"""Дайджест ленты в Word: заголовок, издание и дата, связь с компанией и, если пользователь ее запросил, оценка влияния.
+"""Дайджест ленты в Word: заголовок, издание и дата, связь с компанией и разбор влияния, если он готов.
 
 Содержимое собирает страница из того, что пользователь видит в ленте (с ее фильтром и сортировкой), сервер только
 оформляет документ. Тот же текст страница копирует в буфер обмена как HTML, чтобы вставить в письмо или в Word.
@@ -15,17 +15,14 @@ from docx.oxml.ns import qn
 from docx.shared import Pt, RGBColor
 from pydantic import AfterValidator, BaseModel, Field
 
-KINDS = {"risk": "Риск", "opportunity": "Возможность", "info": "К сведению"}
-
 # управляющие символы изредка приходят в заголовках лент, документ Word с ними не открывается
 BROKEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 Text = Annotated[str, AfterValidator(lambda text: BROKEN.sub("", text))]
 
 
 class Impact(BaseModel):
-    kind: Text
-    effect: Text
-    action: Text = ""
+    kind: Text                                           # «Возможность», «Риск», «Возможность и риск»
+    lines: list[tuple[Text, Text]] = Field([], max_length=5)      # подпись и текст: «Выигрыш.», «Потери.», «Проверить:»
 
 
 class Entry(BaseModel):
@@ -91,17 +88,14 @@ def to_docx(digest: Digest) -> bytes:
         meta.font.size, meta.font.color.rgb = Pt(9), RGBColor(0x66, 0x6C, 0x72)
         if entry.impact:
             text = document.add_paragraph()
-            text.add_run(f"{KINDS.get(entry.impact.kind, entry.impact.kind)}. ").bold = True
-            text.add_run(entry.impact.effect)
-            if entry.impact.action:
-                text.add_run(" Что сделать: ").bold = True
-                text.add_run(entry.impact.action)
+            text.add_run(f"{entry.impact.kind}.").bold = True
+            for label, line in entry.impact.lines:
+                text.add_run(f"\n{label} ").bold = True
+                text.add_run(line)
     if any(entry.impact for entry in digest.entries):
-        note = document.add_paragraph().add_run("Оценки влияния написаны языковой моделью, цитаты в их основании "
-                                                "сверены с новостями.")
+        note = document.add_paragraph().add_run("Разборы влияния написаны языковой моделью: это предположения, которые "
+                                                "нужно проверить.")
         note.font.size = Pt(9)
     buffer = BytesIO()
     document.save(buffer)
     return buffer.getvalue()
-
-

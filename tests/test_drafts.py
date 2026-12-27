@@ -73,15 +73,15 @@ def test_chosen_sphere_adds_its_facts_and_keeps_the_found():
 
 
 def test_answer_is_kept_for_every_pair(monkeypatch):
-    """Настоящие профили, новость и модель подставные. Вывод без цитаты из новости считается отдельно."""
+    """Настоящие профили, новость и модель подставные. Вывод без цитаты из новости влиянием не считается."""
     monkeypatch.setattr(impact.judge, "load_news", lambda conn, news: {"id": news, "title": "Подорожал сахар"})
-    answers = iter(['{"kind": "risk", "effect": "Затраты вырастут.", "quote": "Подорожал сахар", "action": ""}',
-                    '{"kind": "risk", "effect": "Затраты вырастут.", "quote": "Подорожала мука", "action": ""}'])
+    answer = '{"strength": 2, "loss": {"fact": "p1", "how": "Затраты вырастут", "quote": "Подорожал сахар"}}'
+    answers = iter([answer, answer.replace("ал сахар", "ала мука")])
     model = SimpleNamespace(chat=lambda messages: next(answers))
     found = impact.assess([("magnit", "a"), ("lenta", "b")], model, None)
-    assert found == {("magnit", "a"): "risk", ("lenta", "b"): "без цитаты"}
+    assert found == {("magnit", "a"): ("risk", 2), ("lenta", "b"): ("none", 0)}
 
 
-@pytest.mark.parametrize("kinds, expected", [([], 0), (["risk", "info"], 0.5), (["без цитаты"], 0)])
-def test_only_risk_and_opportunity_are_signals(kinds, expected):
-    assert impact.share(kinds) == expected
+@pytest.mark.parametrize("answers, expected", [([], 0), ([("risk", 2), ("none", 0)], 0.5), ([("both", 1)], 0)])
+def test_only_noticeable_influence_counts(answers, expected):
+    assert impact.share(answers) == expected

@@ -1,41 +1,105 @@
-"""Что новость означает для компании: риск, возможность или фон, с пояснением и советом аналитику.
+"""Чем событие из новости обернется для компании: на чем она может заработать и где потерять.
 
-Это функция сервиса, а не метод ранжирования: порядок ленты от нее не зависит, и nDCG ее не измеряет. Модель
-вызывается только по запросу пользователя для одной новости. Вывод должен опираться на цитату из новости, она
-проверяется так же, как в M4 (`backend/match/quotes.py`). Если цитаты в тексте нет, пояснение не показывается.
+Проверка контекста (`backend/match/context.py`) одной цифрой отвечает, касается ли новость компании. Здесь модель
+продумывает последствия: в каком смысле в новости стоят слова из профиля, как компания на событии выиграет и как
+потеряет, при каком условии, насколько сильно и когда, что проверить аналитику. Она же называет вид события.
+
+Рассуждение код проверить не может, но отбрасывает то, что ни на чем не основано. Вариант принимается, если факт с таким
+номером есть в профиле, цитата есть в новости, а в пояснении нет чисел, которых нет ни в новости, ни в профиле. Если не
+осталось ни одного варианта, новость считается не влияющей на компанию, какую бы силу ни поставила модель.
+
+Чем для компании обернется изменение курса рубля, решает правило по профилю (`backend/match/ruble.py`).
 """
 
+import re
 from pathlib import Path
 
 from backend.company.schema import CompanyProfile
 from backend.llm.client import parse_json
+from backend.match import ruble
 from backend.match.links import news_text, profile_facts
-from backend.match.quotes import contains, in_form, normalize
+from backend.match.quotes import confirmed, numbers, tidy
+from backend.match.text import inside
+from backend.news.sources import origin
 
-PROMPT_VERSION = "impact_v1"
-PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
-KINDS = {"risk", "opportunity", "info"}
+PROMPT_VERSION = "impact_v2"
+PROMPT = (Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md").read_text(encoding="utf-8")
+FIRST = 20                 # сколько первых новостей ленты разбирает модель
+# первые десять разбираются, не дожидаясь проверки остальных. Если после сорока ответов десяти нет, то первые пять
+SOON, FEW, ENOUGH = 10, 5, 40
+SIDES = ("gain", "loss")
+TYPES = {"производство", "спрос", "цены и курсы", "законы", "санкции и торговля", "суды и проверки", "аварии",
+         "технологии", "сделки", "кадры", "прочее"}
+TERMS = {"сразу", "месяцы", "годы"}
+IF = re.compile(r"^\s*(?:при условии,?\s*(?:что|если)|если)\s+", re.IGNORECASE)      # слово «если» ставит страница
+
+
+def ready_part(chosen: list[str], checked: int) -> list[str]:
+    """Что из `chosen` разбирать сейчас, пока проверено `checked` новостей и проверка не закончена."""
+    if len(chosen) >= SOON:
+        return chosen[:SOON]
+    return chosen[:FEW] if checked >= ENOUGH and len(chosen) >= FEW else []
+
+
+def facts_of(company: CompanyProfile) -> dict[str, str]:
+    """{номер: факт}. В профилях эксперимента конкурентов нет, поэтому `profile_facts` о них не знает."""
+    facts = {fact.id: fact.text for fact in profile_facts(company)}
+    return facts | {f"k{n}": f"конкурент: {fact.value}" for n, fact in enumerate(company.competitors or [], 1)}
 
 
 def messages(company: CompanyProfile, item) -> list[dict]:
-    facts = "\n".join(fact.text for fact in profile_facts(company))
-    _, text = news_text(item)
-    user = f"Компания: {company.name}\n{company.description}\n{facts}\n\nНовость:\n{text}"
-    return [{"role": "system", "content": PROMPT.read_text(encoding="utf-8")}, {"role": "user", "content": user}]
+    facts = "\n".join(f"{key} – {text}" for key, text in facts_of(company).items())
+    user = (f"Компания: {company.name}\n{company.description}\n\nФакты профиля:\n{facts}\n\n"
+            f"Новость{origin(item)}:\n{news_text(item)[1]}")
+    return [{"role": "system", "content": PROMPT}, {"role": "user", "content": user}]
+
+
+def _side(raw, facts: dict[str, str], text: str, known: set[str], name: str) -> dict | None:
+    """Вариант после проверки или None, если он ни на чем не основан. `known` – числа новости и профиля, `name` –
+    название компании."""
+    if not isinstance(raw, dict):
+        return None
+    fact, how = facts.get(tidy(raw.get("fact"))), tidy(raw.get("how"))
+    condition = inside(IF.sub("", tidy(raw.get("if"))), name)
+    quote = confirmed(text, tidy(raw.get("quote")))
+    if fact is None or not how or not quote or not numbers(f"{how} {condition}") <= known:
+        return None
+    return {"how": how, "if": condition, "quote": quote, "fact": fact}
+
+
+def ask(client, company: CompanyProfile, item) -> dict:
+    """Разбор модели."""
+    return checked(client.chat(messages(company, item)), company, item)
 
 
 def assess(client, company: CompanyProfile, item) -> dict:
-    """{"kind", "effect", "quote", "action"} или {"error": причина}, если ответ не прошел проверку."""
-    answer = parse_json(client.chat(messages(company, item)))
-    kind = str(answer.get("kind", "")).strip()
-    effect = str(answer.get("effect", "")).strip()
-    quote = str(answer.get("quote", "")).strip(" .,;:\"«»")
-    if kind not in KINDS or not effect:
-        return {"error": "неполный ответ модели"}
-    text = news_text(item)[1]
-    if not contains(normalize(text), normalize(quote)):
-        quote = in_form(text, quote)                      # те же слова в другой форме: берется фрагмент новости
-    if not quote:
-        return {"error": "вывод модели не подтверждается цитатой из новости"}
-    action = str(answer.get("action", "")).strip() if kind != "info" else ""
-    return {"kind": kind, "effect": effect, "quote": quote, "action": action}
+    """Разбор для страницы: курс рубля разбирает правило, остальное – модель."""
+    return ruble.effect(company, item) or ask(client, company, item)
+
+
+def known(client, company: CompanyProfile, item) -> dict | None:
+    """Готовый разбор: по правилу или из кэша. None, если модель эту новость еще не разбирала."""
+    if ready := ruble.effect(company, item):
+        return ready
+    answer = client.known(messages(company, item))
+    return None if answer is None else checked(answer, company, item)
+
+
+def checked(answer: str, company: CompanyProfile, item) -> dict:
+    """Разбор после проверки. `kind`: opportunity, risk, both (и выигрыш, и потери) или none (заметного влияния нет),
+    `dropped` – сколько вариантов отброшено."""
+    raw, text = parse_json(answer), news_text(item)[1]
+    facts = facts_of(company)
+    known_numbers = numbers(" ".join([text, company.description, *facts.values()]))
+    strength = raw.get("strength") if raw.get("strength") in (1, 2, 3) else 0
+    sides = {side: _side(raw.get(side), facts, text, known_numbers, company.name) for side in SIDES}
+    dropped = sum(bool(raw.get(side)) and sides[side] is None for side in SIDES)
+    if not strength:
+        sides = dict.fromkeys(SIDES)
+    gain, loss = (sides[side] for side in SIDES)
+    term, event, check = (tidy(raw.get(field)) for field in ("term", "type", "check"))
+    found = bool(gain or loss)
+    return {"kind": "both" if gain and loss else "opportunity" if gain else "risk" if loss else "none",
+            "sense": tidy(raw.get("sense")), **sides, "strength": strength if found else 0,
+            "term": term if found and term in TERMS else "", "check": inside(check, company.name) if found else "",
+            "type": event if event in TYPES else "прочее", "dropped": dropped}

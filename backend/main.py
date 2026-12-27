@@ -1,12 +1,11 @@
-"""API сервиса: лента и поиск, оценка влияния, отметки пользователя, дайджест. Профили компаний – в
+"""API сервиса: лента и поиск, разбор влияния, отметки пользователя, дайджест. Профили компаний – в
 `backend/service/companies.py`.
 
-Лента (`backend/service/feed.py`) строится методом M3 по профилю, с `method=links` – методом M4 на языковой модели, с
-`method=learned` – M5. M4 и M5 считаются в фоне: ответ 202 с прогрессом, страница повторяет запрос, пока лента не
-готова. Параметр `at` строит ленту на прошлую дату (время UTC): `/feed.html?company=lenta&at=2026-12-18T00:00` – новости
-«Ленты» на конец dev.
-
-Что новость значит для компании (риск или возможность), модель пишет только по запросу для одной новости.
+Лента (`backend/service/feed.py`) строится методом M3 по профилю, и языковая модель проверяет, касаются ли найденные
+новости компании. С `method=impact` порядок тот же, а первые новости модель еще и разбирает: на чем компания заработает
+и на чем потеряет. С `method=learned` порядок считает M5, это идет в фоне: ответ 202 с прогрессом, страница повторяет
+запрос, пока лента не готова. Параметр `at` строит ленту на прошлую дату (время UTC):
+`/feed.html?company=lenta&at=2026-12-18T00:00` – новости «Ленты» на конец dev.
 """
 
 import json
@@ -26,15 +25,15 @@ from pydantic import BaseModel, Field
 from backend.company import store
 from backend.config import get_settings
 from backend.llm.client import MODEL_OFF, LLMUnavailable, make_client
-from backend.match import impact
+from backend.match import context, impact
 from backend.news import fulltext, translate
 from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
-from backend.service import ahead, companies, digest, feed, feedback, icons, jobs, shown, training
+from backend.service import ahead, check, companies, digest, feed, feedback, icons, jobs, shown, training, whereabouts
 from backend.service.companies import company_or_404
 
 PAGES = Path(__file__).parent / "service" / "page"
-FRESH = 600                # секунд: лента «на сейчас» в M4 и M5 считается заново не чаще, чем собираются новости
+FRESH = 600                # секунд: лента «на сейчас» в M5 считается заново не чаще, чем собираются новости
 KEEP, MOST = 30, 8         # сколько секунд хранить собранную ленту и сколько лент
 KEPT: dict[tuple, tuple[float, dict]] = {}
 
@@ -50,6 +49,7 @@ def _warm_up() -> None:
 @asynccontextmanager
 async def _lifespan(_):
     threading.Thread(target=_warm_up, daemon=True).start()
+    threading.Thread(target=ahead.follow, daemon=True).start()
     yield
 
 
@@ -128,13 +128,30 @@ def sources():
     return sorted(rows, key=lambda row: -row["day"])
 
 
+def checked_depth() -> int:
+    """Сколько первых новостей ленты проверяет модель, 0 – модели нет."""
+    return context.DEPTH if get_settings().llm_backend != "off" else 0
+
+
 @app.get("/api/feed/{company_id}/new")
 def new_in_feed(company_id: str, since: datetime):
-    """Сколько новостей ленты «По профилю» за три дня попало в базу после `since` и заголовок самой важной."""
-    company = company_or_404(company_id)
-    shown = feed.page(_collected(company, hours=72), company_id, feed.LONGEST, taught=True)
-    new = [news["title"] for news in shown["news"] if news["saved_at"] > _moment(since).isoformat()]
-    return {"new": len(new), "title": new[0] if new else ""}
+    """Сколько новостей ленты «По профилю» попало в базу после `since` и заголовок самой важной. Новость считается,
+    когда модель проверит, что она касается компании. `events` – те, о которых стоит сообщить сразу: событие дойдет до
+    компании или произошло с ней самой, `last` – когда в базу попала последняя из них. Список пуст, пока модель
+    проверила не все новые: иначе новость, прочитанная позже соседних, осталась бы без уведомления."""
+    company, after = company_or_404(company_id), _moment(since).isoformat()
+    depth = checked_depth()
+    shown = feed.page(_collected(company, ahead.period(company_id)), company_id, feed.LONGEST, taught=True, depth=depth)
+    new = [news for news in shown["news"] if news["saved_at"] > after
+           and not news["unrelated"] and (news["context"] is not None or not depth)]
+    with closing(connect()) as conn:
+        waiting = any(item["saved_at"] > after for item in check.load(conn, shown["unread"]))
+    events = [news for news in new if (news["context"] or 0) >= feed.EVENT and not waiting
+              and not (news["under"] or news["market"])]
+    return {"new": len(new), "title": new[0]["title"] if new else "", "name": company.name,
+            "last": max((news["saved_at"] for news in events), default=""),
+            "events": [{"id": news["id"], "title": news["title"], "reason": news["why"][0]["reason"]}
+                       for news in events]}
 
 
 @app.get("/api/feed/{company_id}")
@@ -142,36 +159,96 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(72
                  k: int = Query(20, ge=1, le=feed.LONGEST), at: datetime | None = None,
                  q: str = Query("", max_length=200)):
     """Лента за `hours` часов до `at` (по умолчанию до текущего момента). С `q` – поиск по словам за тот же период,
-    порядок в нем всегда по профилю. В режимах M3 и M4 балл поправлен на отметки пользователя, M5 учитывает их при
-    обучении."""
+    порядок в нем всегда по профилю. В ленте по профилю балл поправлен на отметки пользователя, M5 учитывает их при
+    обучении. `checked` – сколько новостей ленты модель уже проверила на связь с компанией и идет ли проверка,
+    `studied` – то же о разборе влияния: первые десять новостей разбираются, как только известны их места, следующие –
+    после проверки."""
     company, now, query = company_or_404(company_id), _moment(at), q.strip()
-    if method not in feed.METHODS:
-        raise HTTPException(400, "method – profile, links или learned")
-    if query or method == "profile":
+    if method not in ("profile", "impact", "learned"):
+        raise HTTPException(400, "method – profile, impact или learned")
+    if method == "impact" and not query and get_settings().llm_backend == "off":
+        raise HTTPException(503, MODEL_OFF)
+    if query or method != "learned":
         found = _collected(company, hours, at, query)
     else:
-        if method == "links" and get_settings().llm_backend == "off":
-            raise HTTPException(503, MODEL_OFF)
-        model = training.current_model() if method == "learned" else None
-        if method == "learned" and model is None:
+        model = training.current_model()
+        if model is None:
             raise HTTPException(503, "Алгоритм этого режима еще не обучен. Отметьте несколько новостей и нажмите "
                                      "«Обучить на моих отметках».")
         profile = hash(company.model_dump_json())      # после правки профиля лента считается заново
-        key = (method, company_id, profile, hours, at and now, model and (model.name, model.stat().st_mtime))
+        key = (method, company_id, profile, hours, at and now, model.name, model.stat().st_mtime)
         job = jobs.poll(key, lambda job: feed.build(company, method, now, hours, job=job),
                         max_age=FRESH if at is None else float("inf"))
         if job.error:
             raise HTTPException(503, f"лента не построилась: {job.error}")
         if job.result is None:
-            return JSONResponse({"pending": True, "done": job.done, "total": job.total, "ahead": jobs.ahead(job)},
+            return JSONResponse({"pending": True, "done": job.done, "total": job.total, "label": job.label,
+                                 "ahead": jobs.ahead(job)},
                                 status_code=202)
         found = job.result
-    return feed.page(found, company_id, k, taught=not query and method != "learned")
+    depth = 0 if query else checked_depth()
+    if depth and at is None:
+        ahead.opened(company_id, hours)
+    shown = feed.page(found, company_id, k, taught=not query and method != "learned", depth=depth)
+    first, unread = shown.pop("first"), shown.pop("unread")
+    if query and method != "learned":
+        _explain_places(company, hours, at, shown["news"])
+    if query and feed.is_question(query) and get_settings().llm_backend != "off":
+        shown["answer"] = _answer(company, query, shown["news"])
+    if not first:
+        return {**shown, "checked": None}
+    studying = False
+    if method == "impact":
+        chosen = feed.visible([n for n in shown["news"] if n["settled"]], impact.FIRST)
+        if unread:
+            chosen = impact.ready_part(chosen, len(first) - len(unread))
+        shown["studied"] = _study(company, shown["news"], chosen)
+        if unread:                                    # сколько новостей разбирать, до конца проверки не известно
+            shown["studied"]["total"] = impact.FIRST
+        studying = shown["studied"]["running"]
+    running = bool(unread) and (studying or check.start("check", company, first, unread))
+    shown["checked"] = {"done": len(first) - len(unread), "total": len(first), "running": running}
+    return shown
+
+
+def _explain_places(company, hours: int, at: datetime | None, news: list[dict]) -> None:
+    """Записывает в `where` каждой найденной новости ее место в ленте или причину, по которой ее там нет."""
+    found = _collected(company, hours, at, keep=FRESH)
+    usual = feed.page(found, company.id, feed.LONGEST, taught=True, depth=checked_depth())
+    with closing(connect()) as conn:
+        places = whereabouts.explain(company, check.load(conn, [entry["id"] for entry in news]), found, usual)
+    for entry in news:
+        entry["where"] = feed.plain(places.get(entry["id"], ""))
+
+
+def _answer(company, question: str, news: list[dict]) -> dict:
+    found = check.answer(company, question, [entry["id"] for entry in news])
+    points = [{**point, "text": feed.plain(point["text"])} for point in found.get("points", ())]
+    return {**found, "points": points, "missing": feed.plain(found.get("missing", ""))}
+
+
+def _study(company, news: list[dict], first: list[str]) -> dict:
+    """Разбор влияния новостей `first`: готовый записывается в `impact` новости, остальное модель читает в фоне."""
+    with closing(connect()) as conn:
+        ready = check.impacts(conn, company, first)
+    for entry in news:
+        if entry["id"] in ready:
+            entry["impact"] = _plain(ready[entry["id"]])
+    unread = [news_id for news_id in first if news_id not in ready]
+    return {"done": len(ready), "total": len(first), "waiting": unread,
+            "running": bool(unread) and check.start("impact", company, first, unread)}
+
+
+def _plain(found: dict) -> dict:
+    """Разбор с «е» вместо «ё», цитаты остаются как в новости."""
+    sides = {side: {name: text if name == "quote" else feed.plain(text) for name, text in found[side].items()}
+             for side in impact.SIDES if found[side]}
+    return {name: feed.plain(value) if isinstance(value, str) else value for name, value in found.items()} | sides
 
 
 @app.get("/api/impact/{company_id}/{news_id}")
 def news_impact(company_id: str, news_id: str):
-    """Риск, возможность или фон для компании – по запросу для одной новости, ответ кэшируется."""
+    """Разбор влияния одной новости по запросу, ответ кэшируется."""
     company = company_or_404(company_id)
     with closing(connect()) as conn:
         row = conn.execute("SELECT * FROM news_items WHERE id = ?", (news_id,)).fetchone()
@@ -179,10 +256,9 @@ def news_impact(company_id: str, news_id: str):
             raise HTTPException(404, "нет такой новости")
         item = translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
     try:
-        found = impact.assess(make_client(), company, item)
+        return _plain(impact.assess(make_client(), company, item))
     except LLMUnavailable as error:
         raise HTTPException(503, str(error)) from error
-    return {name: text if name == "quote" else feed.plain(text) for name, text in found.items()}
 
 
 class Mark(BaseModel):
@@ -225,7 +301,7 @@ class ShownNews(BaseModel):
 
 class Shown(BaseModel):
     company_id: str
-    method: Literal["profile", "links", "learned"]
+    method: Literal["profile", "impact", "learned"]
     at: datetime
     hours: int
     news: list[ShownNews] = Field(max_length=500)
