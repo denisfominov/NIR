@@ -91,13 +91,15 @@ def _from_egrul(http: httpx.Client, query: str) -> list[Record]:
     raise RegistryError(f"ЕГРЮЛ не ответил. {LATER}")
 
 
-BEST = (False, False, False, 0)                       # действующее ПАО с точным названием
+BEST = (False, False, 0, 0)                           # действующее ПАО с точным названием
 
 
 def _order(asked: str, one: Record) -> tuple:
-    """Действующие компании выше закрытых, точное название выше похожего, дальше по форме: ПАО, АО, ООО, остальные."""
+    """Действующие компании выше закрытых, точное название выше похожего, потом те, где больше слов запроса, дальше по
+    форме: ПАО, АО, ООО, остальные."""
     name, form = tidy(one.title).lower(), one.title.partition(" ")[0].upper().removeprefix("МК")
-    return not one.active, name != asked, asked not in name, ("ПАО", "АО", "ООО", form).index(form)
+    missing = sum(word not in name for word in asked.split())
+    return not one.active, name != asked, missing, ("ПАО", "АО", "ООО", form).index(form)
 
 
 def search(query: str, http: httpx.Client | None = None) -> tuple[list[Record], bool]:

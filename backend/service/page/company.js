@@ -5,9 +5,11 @@ const GROUPS = {products: ["Продукция", "Что компания про
                 inputs: ["Сырье и затраты", "Что она закупает и от чего зависят ее расходы."],
                 markets: ["Рынки", "Где и на каких рынках работает."],
                 customers: ["Покупатели", "Кто у нее покупает."],
-                suppliers: ["Поставщики", "У кого закупает."]};
+                suppliers: ["Поставщики", "У кого закупает."],
+                competitors: ["Конкуренты", "Новости о каких компаниях тоже важны."]};
 const params = new URLSearchParams(location.search);
-const USER = "user", INDUSTRY = "industry", split = text => text.split(",").map(part => part.trim()).filter(Boolean);
+const USER = "user", INDUSTRY = "industry", USUAL = "типично для отрасли";
+const split = text => text.split(",").map(part => part.trim()).filter(Boolean);
 let known = {article: "", site: ""};                  // статья Википедии и сайт новой компании
 let report = {text: "", title: ""};                   // выбранные страницы годового отчета
 let options, profile, usual;                          // usual – темы, типичные для выбранной сферы деятельности
@@ -36,7 +38,7 @@ async function open() {
   const {ok, body} = await api("/api/draft/" + encodeURIComponent(params.get("inn")));
   if (!ok) return fail(body.detail);
   $("note").textContent = "Название и регион взяты из реестра ФНС. " + body.hint + " Темы, сырье, покупатели и поставщики " +
-    "подставлены по отрасли, проверьте их.";
+    (body.okved ? "подставлены по отрасли, проверьте их." : "подставятся по ней.");
   const {hint, article, site, ...draft} = body;
   known = {article, site};
   return draft;
@@ -73,6 +75,7 @@ function fill() {
   for (const group in GROUPS) (profile[group] || []).forEach(fact => addRow(group, fact));
   profile.chosen = {topics: profile.topics.map(topic => topic.key), countries: profile.countries || [],
                     operating_regions: profile.operating_regions || []};
+  profile.picked = new Set();                         // выбрано пользователем из списков
   pickers();
   sources();
   check();
@@ -85,9 +88,9 @@ const byName = (a, b) => a.localeCompare(b, "ru");
 function ready(group) {
   const list = document.querySelector(`[data-ready="${group}"]`), own = options.okved[$("okved").selectedIndex - 1]?.facts;
   const used = new Set(rows(group).map(row => read(row).value.toLowerCase())), found = new Map();
-  const fields = group === "markets" ? [options.markets]
+  const fields = ["markets", "competitors"].includes(group) ? [options[group]]
     : [options.facts[own], ...Object.values(options.facts)].map(field => field?.[group] ?? []);
-  for (const fact of [...fields, options.added[group]].flat()) {
+  for (const fact of [...fields, options.added[group] ?? []].flat()) {
     const key = fact.value.toLowerCase();
     if (!used.has(key) && !found.has(key)) found.set(key, fact);
   }
@@ -105,11 +108,12 @@ function ready(group) {
 const guessed = row => row.fact.source === INDUSTRY && !row.fact.picked && read(row).source === INDUSTRY;
 
 const typical = () => options.okved[$("okved").selectedIndex - 1]?.topics ?? [];
-// вместе со сферой меняются ее типичные темы и описание из реестра, остальное остается
+// вместе со сферой меняются описание из реестра и темы, подставленные по отрасли, остальное остается
 $("okved").onchange = async () => {
-  const {chosen} = profile, now = typical();
-  chosen.topics = [...new Set([...chosen.topics.filter(topic => !usual.includes(topic) || now.includes(topic)),
-                               ...now.filter(topic => !usual.includes(topic))])];
+  const {chosen, picked, topics} = profile, now = typical();
+  const confirmed = key => picked.has(key) || topics.some(topic => topic.key === key && topic.reason !== USUAL);
+  const stays = key => confirmed(key) || !usual.includes(key) || now.includes(key);
+  chosen.topics = [...new Set([...chosen.topics.filter(stays), ...now.filter(topic => !usual.includes(topic))])];
   usual = now;
   if (params.has("inn") && !known.article && $("description").value === profile.description) $("description").value = "";
   picker("topics", options.topics);
@@ -117,7 +121,8 @@ $("okved").onchange = async () => {
     const {ok, body} = await api("/api/typical?okved=" + $("okved").value);
     if (ok) for (const group in body) {
       rows(group).filter(guessed).forEach(row => row.remove());
-      if (!rows(group).length) body[group].forEach(fact => addRow(group, fact));
+      const own = new Set(rows(group).map(row => read(row).value.toLowerCase()));
+      body[group].filter(fact => !own.has(fact.value.toLowerCase())).forEach(fact => addRow(group, fact));
     }
   }
   check();
@@ -137,9 +142,11 @@ function picker(id, all) {
     ${Object.entries(all).filter(([value]) => !chosen.includes(value)).sort((a, b) => byName(a[1], b[1])).map(([value, name]) =>
       `<option value="${esc(value)}">${esc(name)}</option>`).join("")}</select>`;
   $(id).onclick = event => {
-    if (event.target.dataset.i) { chosen.splice(event.target.dataset.i, 1); picker(id, all); }
+    if (!event.target.dataset.i) return;
+    profile.picked.delete(...chosen.splice(event.target.dataset.i, 1));
+    picker(id, all);
   };
-  $(id).onchange = event => { chosen.push(event.target.value); picker(id, all); };
+  $(id).onchange = ({target}) => { chosen.push(target.value); profile.picked.add(target.value); picker(id, all); };
 }
 
 function addRow(group, fact = {value: "", terms: []}) {
@@ -171,8 +178,9 @@ const rows = group => [...$(group).rows].filter(row => read(row).value);
 async function check() {
   Object.keys(GROUPS).forEach(ready);
   const all = Object.keys(GROUPS).flatMap(rows), exclude = split($("exclude").value);
-  const {ok, body} = await api("/api/phrases",
-    send({phrases: [...new Set([...all.flatMap(row => read(row).terms), ...exclude])]}));
+  const rivals = rows("competitors"), terms = list => list.flatMap(row => read(row).terms);
+  const {ok, body} = await api("/api/phrases", send({names: terms(rivals),
+    phrases: [...new Set([...terms(all.filter(row => !rivals.includes(row))), ...exclude])]}));
   if (!ok) return;
   $("excluded").textContent = exclude.length ? "Новостей с ними за три дня: " +
     exclude.reduce((sum, phrase) => sum + body.counts[phrase], 0) + "." : "";
@@ -191,7 +199,7 @@ async function check() {
 
 // накопленные при сборке профилей значения: лишнее пользователь убирает из списков
 function addedValues() {
-  const groups = Object.entries(GROUPS).filter(([group]) => options.added[group].length);
+  const groups = Object.entries(GROUPS).filter(([group]) => options.added[group]?.length);
   $("added-field").hidden = !groups.length;
   $("added").innerHTML = groups.map(([group, [title]]) => `<h3>${title}</h3><div class="chosen">` +
     options.added[group].map(fact => fact.value).sort(byName).map(value => `<span>${esc(value)}<button type="button"
@@ -271,12 +279,13 @@ $("read").onclick = async () => {
 
 $("form").onsubmit = async event => {
   event.preventDefault();
-  const {chosen, ...saved} = profile, reasons = Object.fromEntries(profile.topics.map(topic => [topic.key, topic]));
+  const {chosen, picked, ...saved} = profile;
+  const reasons = Object.fromEntries(profile.topics.filter(t => !picked.has(t.key)).map(topic => [topic.key, topic]));
   const {ok, body} = await api("/api/company/" + profile.id, send({...saved, ...chosen,
     name: $("name").value.trim(), aliases: split($("aliases").value), okved: $("okved").value,
     description: $("description").value.trim(), region: $("region").value, exclude: split($("exclude").value),
     topics: chosen.topics.map(key => reasons[key] ?? {key, source: USER,
-      reason: usual.includes(key) ? "типично для отрасли" : "указано пользователем"}),
+      reason: usual.includes(key) && !picked.has(key) ? USUAL : "указано пользователем"}),
     ...Object.fromEntries(Object.keys(GROUPS).map(group => [group, rows(group).map(read)]))}, "PUT"));
   changed = !ok;
   if (ok) location.href = "feed.html?company=" + body.id;

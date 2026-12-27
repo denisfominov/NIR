@@ -137,6 +137,16 @@ def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F81
     assert found["products"][0] == {"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}
 
 
+def test_holding_without_known_business_gets_no_guesses(client, monkeypatch):  # noqa: F811
+    """Код 64.20 – холдинг. По нему компании, которая выращивает лосося, доставались конкуренты и сырье банка."""
+    monkeypatch.setattr(wiki, "card", lambda name: {})
+    monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ИНАРКТИКА"', "", True, "64.20",
+                                                                        "Деятельность холдинговых компаний"))
+    found = client.get("/api/draft/7816430057").json()
+    assert found["okved"] == found["description"] == "" and "Выберите сферу сами" in found["hint"]
+    assert not any(found[group] for group in ("topics", "products", "inputs", "customers", "suppliers", "competitors"))
+
+
 def test_facts_come_from_article_when_site_is_closed(client, monkeypatch):  # noqa: F811
     class Model:
         def chat(self, messages):

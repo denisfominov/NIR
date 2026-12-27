@@ -3,6 +3,7 @@ import json
 import os
 import time
 from datetime import date
+from functools import partial
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -51,6 +52,13 @@ def test_registry_falls_back_to_egrul():
     found, complete = registry.search("3528000597", http(answer))
     assert complete and len(found) == 1
     assert (found[0].title, found[0].region, found[0].okved) == ('ПАО "СЕВЕРСТАЛЬ"', "Вологодская область", "")
+
+
+def test_words_of_the_query_matter_more_than_the_form():
+    """ЕГРЮЛ находит Сбербанк по полному названию «Сбербанк России», и он стоял первым по запросу «Обувь России»."""
+    found = [registry.Record("1", "ПАО СБЕРБАНК", "", True), registry.Record("2", 'ООО "ОБУВЬ"', "", True),
+             registry.Record("3", 'АО "ОБУВЬ РОССИИ"', "", False)]
+    assert [one.inn for one in sorted(found, key=partial(registry._order, "обувь россии"))] == ["2", "1", "3"]
 
 
 def test_company_is_found_among_namesakes():
@@ -255,7 +263,7 @@ def test_edited_profile_changes_feed_and_can_be_undone(client):  # noqa: F811
     assert client.put("/api/company/fert", json=profile).status_code == 200
     assert "c" in ids(client) and client.get("/api/company/fert").json()["origin"] == "edited"
     saved = json.loads((store.folder() / "fert.json").read_text(encoding="utf-8"))
-    assert saved["sources"][-1]["id"] == "user" and store.load_profiles()["fert"] == COMPANY
+    assert "user" in [source["id"] for source in saved["sources"]] and store.load_profiles()["fert"] == COMPANY
     client.delete("/api/company/fert")
     assert ids(client) == ["a", "b"] and client.delete("/api/company/fert").status_code == 400
 
@@ -300,10 +308,26 @@ def test_options_for_form(client):  # noqa: F811
     shops = next(field for field in found["okved"] if field["name"] == "Розничная торговля")
     assert "47" in shops["codes"] and "real_estate" not in shops["topics"] and shops["topics"]
     assert "fx" in found["topics"] and "Москва" in found["regions"] and found["countries"]["КИТАЙ"] == "Китай"
+    machines = next(field for field in found["okved"] if field["name"] == "Машиностроение и станки")
+    assert machines["codes"][0] == "28" and "public_procurement" in machines["topics"]      # не металлургия
+
+
+def test_topics_of_a_neighbour_industry_are_not_suggested():
+    """Химия и медицина в словаре – одна отрасль, но цены на нефть аптекам не нужны, а законы о лекарствах – заводу."""
+    assert "commodities:oil_gas" in catalog.topics("20.15") and "commodities:oil_gas" not in catalog.topics("21.20")
+    assert "healthcare_regulation" in catalog.topics("21.20") and "healthcare_regulation" not in catalog.topics("20.15")
 
 
 def test_user_profiles_are_next_to_the_news_database(client, tmp_path):  # noqa: F811
     assert store.folder() == get_settings().news_db_path.with_name("companies") == tmp_path / "companies"
+
+
+def test_competitors_are_not_guessed_when_only_a_wide_sphere_is_known():
+    """Код 23 – первый у сферы «Строительство»: застройщику доставались конкуренты цементных заводов."""
+    assert catalog.competitors(["23"], ["Самолет"]) == []
+    assert {fact["value"] for fact in catalog.competitors(["41.20"], ["Самолет"])} > {"ПИК", "ЛСР"}
+    assert catalog.competitors(["23.51"], [])[0]["value"] == "Цемрос"         # код из реестра называет дело точно
+    assert catalog.competitors(["07.2"], [])[0]["value"] == "Норникель"       # золото – часть цветной металлургии
 
 
 def test_catalog_covers_every_field_of_activity():
@@ -323,6 +347,15 @@ def test_draft_is_filled_with_typical_facts(client, monkeypatch):  # noqa: F811
     found["sources"] = found["sources"][:1]            # выбранное из списка форма присылает без записи об источнике
     saved = client.put(f"/api/company/{found['id']}", json=found).json()["id"]
     assert [source.id for source in store.profiles()[saved].sources] == ["registry", "industry"]
+
+
+@pytest.mark.parametrize("okved, activity, products", [
+    ("15.20", "Производство обуви", ["обувь"]), ("42.11", "Строительство автомобильных дорог", ["дороги и мосты"]),
+    ("08.11", "Добыча декоративного камня", []),
+    ("06.10", "Добыча сырой нефти и нефтяного (попутного) газа", ["нефть"])])
+def test_product_is_known_by_its_own_words(okved, activity, products):
+    """По слову «производство» обувной фабрике доставались бумага, ткани и одежда."""
+    assert [fact["value"] for fact in catalog.typical(okved, activity)["products"]] == products
 
 
 def test_site_without_inn_is_only_a_guess(monkeypatch):
@@ -447,7 +480,7 @@ def test_abbreviation_needs_a_word_after_it():
 def test_profile_shows_when_it_was_checked(client):  # noqa: F811
     path = "/api/company/fert"
     profile = client.get(path).json()
-    assert profile["checked"] == max(source["accessed"] for source in profile["profile"]["sources"])
+    assert profile["checked"] == "2026-12-14"          # дата справочника, из которого взяты конкуренты, не считается
     client.put(path, json=profile["profile"])          # сохранение в форме – это проверка
     assert client.get(path).json()["checked"] == date.today().isoformat() and not client.get(path).json()["old"]
     year_ago = time.time() - 365 * 24 * 3600

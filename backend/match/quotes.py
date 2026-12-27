@@ -2,18 +2,21 @@
 
 Одни и те же правила действуют для связей M4, оценки влияния и фактов с сайта компании: цитата должна быть в исходном
 тексте. Регистр, «ё» и знаки между словами не различаются, форма слова различается. Уточненная проверка M4 и разбор
-влияния принимают и другую форму слов (`in_form`), тогда цитатой становится фрагмент самой новости.
+влияния принимают и другую форму слов (`in_form`), разбор и ответы на вопросы – еще и пропуск слов внутри предложения
+(`with_gaps`). Тогда цитатой становится фрагмент самой новости.
 """
 
 import re
+from collections import Counter
 
-from backend.match.text import WORD, lemmas
+from backend.match.text import SENTENCE, WORD, lemmas
 
 _QUOTES = str.maketrans({"«": '"', "»": '"', "„": '"', "“": '"', "”": '"', "'": '"', "ё": "е", "Ё": "е",
                          "\u00a0": " ", "–": "-", "—": "-"})
 
 
 NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+NOT = {"не", "ни", "нет", "без", "кроме"}
 
 
 def normalize(text: str) -> str:
@@ -42,10 +45,36 @@ def in_form(text: str, quote: str) -> str:
     return ""
 
 
+def _end(found: tuple[str, ...], wanted: tuple[str, ...], start: int) -> int:
+    """Где кончается фрагмент, в котором после `start` по порядку стоят все слова цитаты. 0, если такого нет."""
+    for word in wanted:
+        if word not in found[start:]:
+            return 0
+        start = found.index(word, start) + 1
+    return start
+
+
+def with_gaps(text: str, quote: str) -> str:
+    """Фрагмент предложения со всеми словами цитаты в том же порядке, если модель пропустила часть слов между ними:
+    «инфляция ускорилась» вместо «инфляция в России ускорилась». Пропущенных слов должно быть не больше, чем в цитате, и
+    отрицания среди них быть не должно, иначе смысл обратный."""
+    wanted = lemmas(quote)
+    for sentence in SENTENCE.split(text) if len(wanted) > 2 else ():
+        spans, found = [word.span() for word in WORD.finditer(sentence)], lemmas(sentence)
+        for start in (place for place, word in enumerate(found) if word == wanted[0]):
+            end = _end(found, wanted, start)
+            piece = sentence[spans[start][0]:spans[end - 1][1]]
+            skipped = Counter(found[start:end]) - Counter(wanted)
+            if 0 < end <= start + 2 * len(wanted) and not NOT & skipped.keys() and numbers(quote) <= numbers(piece):
+                return piece
+    return ""
+
+
 def confirmed(text: str, quote: str) -> str:
-    """Цитата, если она есть в тексте, фрагмент текста, если слова те же, но в другой форме, иначе пустая строка."""
+    """Цитата, если она есть в тексте, фрагмент текста, если слова те же, но в другой форме или часть слов пропущена,
+    иначе пустая строка."""
     quote = quote.strip(" .,;:\"«»…")
-    return quote if contains(normalize(text), normalize(quote)) else in_form(text, quote)
+    return quote if contains(normalize(text), normalize(quote)) else in_form(text, quote) or with_gaps(text, quote)
 
 
 def numbers(text: str) -> set[str]:

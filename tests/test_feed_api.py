@@ -134,11 +134,14 @@ def test_search_puts_news_linked_with_profile_first(client):
 
 def test_search_finds_every_form_of_a_word(client):
     add_news([("e", "TASS", "Производство стали выросло", 1), ("f", "TASS", "Самолёты готовы к полётам", 2),
-              ("g", "TASS", "Заводы стали искать замену. Сталь подорожала", 3)])
-    # словарь принимает «стали» за глагол «стать»: такая новость находится, но ниже той, где форма однозначна
+              ("g", "TASS", "Заводы стали искать замену. Сталь подорожала", 3),
+              ("h", "TASS", "Цены на рыбу стали расти", 4), ("i", "TASS", "Суда ушли в рейс", 5)])
+    # «стали» в новостях чаще глагол: новость находится, только если в ней это существительное
     found = client.get("/api/feed/fert", params={"q": "сталь"}).json()["news"]
-    assert [n["id"] for n in found] == ["g", "e"] and found[0]["why"][0]["quote"] == "Сталь подорожала"
+    assert {n["id"] for n in found} == {"g", "e"}
+    assert {n["why"][0]["quote"] for n in found} == {"Сталь подорожала", "Производство стали выросло"}
     assert ids(client, q="производство стали") == ["e"] and ids(client, q="самолет") == ["f"]
+    assert ids(client, q="судно") == ["i"]                   # форма есть и у слова «суд», ее значение не проверяется
 
 
 def test_news_lists_other_outlets_and_time_it_was_saved(client):

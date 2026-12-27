@@ -18,6 +18,7 @@ import pymorphy3
 WORD = re.compile(r"[a-zа-яё0-9]+(?:-[a-zа-яё0-9]+)*", re.I)
 PROPER_TAGS = {"Name", "Surn", "Patr", "Geox", "Orgn", "Trad", "Abbr"}
 QUOTES = "«\"„“'"
+SENTENCE = re.compile(r"(?<=[.!?…])\s+|\n+")         # граница предложений
 DOMAIN = re.compile(r"\.(?:ру|рф|ru|com)\b", re.I)
 
 

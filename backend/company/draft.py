@@ -23,6 +23,7 @@ import trafilatura
 from backend import factors
 from backend.company import catalog, wiki
 from backend.company.registry import HEADERS, Record, tidy
+from backend.company.schema import USUAL
 from backend.llm.client import parse_json
 from backend.match.quotes import contains, normalize, words_of
 from backend.match.tags import text_factors
@@ -51,8 +52,8 @@ def from_registry(record: Record) -> dict:
     typical = catalog.typical(record.okved, record.activity)
     return {"id": f"inn-{record.inn}", "name": tidy(record.title), "aliases": [record.title.replace('"', "")],
             "inn": record.inn, "okved": record.okved, "region": record.region, "description": record.activity,
-            "topics": [{"key": key, "reason": "типично для отрасли", "source": "registry"}
-                       for key in factors.industry_factors(factors.industry_of(record.okved))],
+            "topics": [{"key": key, "reason": USUAL, "source": "registry"}
+                       for key in catalog.topics(record.okved)],
             **typical, "sources": [{"id": "registry", "title": "Реестр ФНС", "url": record.url,
                                     "accessed": date.today().isoformat()}, catalog.source()]}
 

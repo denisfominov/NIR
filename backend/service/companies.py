@@ -15,7 +15,7 @@ from backend.company import catalog, checko, document, draft, registry, store, w
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
-from backend.match.text import PhraseMatcher, lemmas
+from backend.match.text import PhraseMatcher, ambiguous, lemmas
 from backend.news.store import connect
 from backend.news.window import load_window
 from backend.service import feed, feedback, ready
@@ -53,6 +53,7 @@ def company_profile(company_id: str):
              for group in FACT_GROUPS}
     return {"name": company.name, "industry": feed.plain(factors.industry_label(company.industry) or ""),
             "description": feed.plain(company.description), **facts,
+            "competitors": [{"text": fact.value, "key": f"rival:{fact.value}"} for fact in company.competitors or []],
             "topics": [{"text": feed.plain(topics[topic.key]["name"]), "key": f"topic:{topic.key}"}
                        for topic in company.topics],
             "geo": [{"text": place, "key": f"geo:{place.lower()}"} for place in feed.places(company)],
@@ -112,13 +113,13 @@ def find_in_registry(q: str = Query(min_length=3, max_length=100)):
          "industry": feed.plain(factors.industry_label(factors.industry_of(one.okved)) or "")} for one in found]}
 
 
-def usage(phrases: list[str]) -> tuple[Counter, set[str]]:
+def usage(phrases: list[str], names: list[str] = ()) -> tuple[Counter, set[str]]:
     """Сколько новостей последних трех суток содержит каждая фраза и какие фразы слишком общие: частые или из одного
-    слова о любом бизнесе."""
+    слова о любом бизнесе. `names` – имена конкурентов: общими они не бывают и ищутся как имена собственные."""
     now = datetime.now(timezone.utc)
     with closing(connect()) as conn:
         texts = [news_text(item) for item in load_window(conn, now - timedelta(days=3), now)]
-    matcher = PhraseMatcher({phrase: [phrase] for phrase in phrases})
+    matcher = PhraseMatcher({phrase: [phrase] for phrase in (*phrases, *names)}, strict=filter(ambiguous, names))
     counts = Counter(phrase for text in texts for phrase in matcher.find(text))
     limit = max(COMMON_FROM, COMMON_SHARE * len(texts))
     return counts, {phrase for phrase in set(phrases)
@@ -127,13 +128,14 @@ def usage(phrases: list[str]) -> tuple[Counter, set[str]]:
 
 class Phrases(BaseModel):
     phrases: list[str] = Field(max_length=300)
+    names: list[str] = Field([], max_length=100)
 
 
 @router.post("/api/phrases")
 def phrase_usage(body: Phrases):
     """Проверка фраз профиля в форме: сколько новостей каждая из них находит и какие слишком общие."""
-    counts, common = usage(body.phrases)
-    return {"counts": {phrase: counts[phrase] for phrase in body.phrases}, "common": sorted(common)}
+    counts, common = usage(body.phrases, body.names)
+    return {"counts": {phrase: counts[phrase] for phrase in (*body.phrases, *body.names)}, "common": sorted(common)}
 
 
 def drop_common(facts: dict[str, list[dict]]) -> dict[str, list[dict]]:
@@ -188,6 +190,8 @@ def gather(inn: str) -> dict:
     except wiki.WikiError as error:                   # черновик собирается из остальных источников
         about, silent = {}, f"{error} Чтобы добавить описание, сферу и другие названия, откройте форму еще раз. "
     record, about = draft.with_article(record, about)
+    if not wiki.clear(record.okved):                  # по коду холдинга «Инарктике» достались бы конкуренты Сбербанка
+        record = replace(record, okved="", activity="")
     found, facts = draft.from_registry(record), known.get("facts", {})
     if about:
         found["description"] = wiki.first_sentence(about["about"]) or found["description"]
@@ -201,6 +205,7 @@ def gather(inn: str) -> dict:
         found["sources"].append(checko.source(inn))
         found |= {group: rows for group, rows in facts.items() if rows}
     kept = drop_common({group: found[group] for group in FACT_GROUPS if group in found})
+    kept["competitors"] = catalog.competitors([record.okved], [found["name"], *found["aliases"]])
     return found | kept | {"article": about.get("title", ""), "site": about.get("site", ""),
                            "hint": silent + _what_to_check(listed, record.okved, about)}
 
@@ -209,11 +214,12 @@ def _what_to_check(listed: str, okved: str, about: dict) -> str:
     """Подсказка над формой: откуда взята сфера деятельности и та ли компания в статье."""
     hint = f"Описание взято из статьи Википедии «{about['title']}», проверьте, что она об этой компании. " if about \
         else ""
+    if not okved:
+        return hint + "По реестру не видно, чем занимается компания. Выберите сферу сами."
     if okved != listed:
         code = f"стоит код {listed}, по нему" if listed else "нет кода ОКВЭД, поэтому"
-        return hint + f"В реестре {code} не видно, чем занимается компания. Сфера определена по Википедии."
-    if not wiki.clear(okved):
-        return hint + "По реестру не видно, чем занимается компания. Выберите сферу сами."
+        return hint + (f"В реестре {code} не видно, чем занимается компания. Сфера определена по Википедии, "
+                       "проверьте ее.")
     return hint
 
 
@@ -229,7 +235,7 @@ def find_site(name: str = Query(min_length=2, max_length=200), inn: str = Query(
 @router.get("/api/typical")
 def typical_facts(okved: str = Query(max_length=12)):
     """Типичные факты сферы деятельности: форма подставляет их, когда пользователь меняет сферу."""
-    return drop_common(catalog.typical(okved))
+    return drop_common(catalog.typical(okved)) | {"competitors": catalog.competitors([okved], [])}
 
 
 class Site(BaseModel):
@@ -303,18 +309,25 @@ def forget_ready(body: Ready):
     return {"ok": True}
 
 
+def main_first(codes: list[str]) -> list[str]:
+    """Коды сферы, первым тот, который форма запишет в профиль: из отрасли, к которой относится большинство кодов. Для
+    «Машиностроения и станков» первой в словаре стоит обработка металла, а это код металлургии."""
+    industry, _ = Counter(map(factors.industry_of, codes)).most_common(1)[0]
+    return sorted(codes, key=lambda code: factors.industry_of(code) != industry)
+
+
 @router.get("/api/options")
 def options():
     """Списки для формы профиля: отрасли и подотрасли с кодами ОКВЭД и типичными темами, готовые факты по отраслям и
     накопленные при сборке профилей (`added`), все темы, регионы и страны."""
     words = vocabulary.load()
-    fields = [entry for section in ("industries", "branches") for entry in words[section].values()]
-    return {"okved": [{"codes": entry["okved"], "name": feed.plain(entry["name"]),
-                       "topics": factors.industry_factors(factors.industry_of(entry["okved"][0])),
-                       "facts": catalog.field(entry["okved"][0])}
-                      for entry in sorted(fields, key=lambda entry: entry["name"])],
+    fields = [(entry["name"], main_first(entry["okved"]))
+              for section in ("industries", "branches") for entry in words[section].values()]
+    return {"okved": [{"codes": codes, "name": feed.plain(name), "topics": catalog.topics(codes[0]),
+                       "facts": catalog.field(codes[0])} for name, codes in sorted(fields)],
             "facts": {key: catalog.options(key) for key in catalog.load()["fields"]},
             "markets": catalog.markets(),
+            "competitors": catalog.all_competitors(),
             "added": ready.added(),
             "topics": {key: feed.plain(entry["name"]) for key, entry in words["topics"].items()},
             "countries": {name: feed.country(name) for name in sorted(words["countries"])},

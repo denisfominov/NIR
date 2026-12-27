@@ -17,8 +17,7 @@ from contextlib import closing
 
 from fastapi import HTTPException
 
-from backend import factors
-from backend.company import draft, registry, store
+from backend.company import catalog, draft, registry, store
 from backend.company.load import load_profiles
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.config import get_settings
@@ -53,9 +52,12 @@ def with_read(found: dict, read: dict) -> dict:
 def with_sphere(found: dict, okved: str) -> dict:
     """Черновик после выбора сферы в форме: добавляются ее темы и типичные факты, найденное остается."""
     topics = [{"key": key, "reason": "типично для отрасли", "source": "registry"}
-              for key in factors.industry_factors(factors.industry_of(okved))]
-    return {**companies.typical_facts(okved), **{key: value for key, value in found.items() if value},
-            "okved": okved, "topics": topics}
+              for key in catalog.topics(okved)]
+    found = {**found, "okved": okved, "topics": topics}
+    for group, facts in companies.typical_facts(okved).items():
+        told = {fact["value"].lower() for fact in found.get(group, [])}
+        found[group] = found.get(group, []) + [fact for fact in facts if fact["value"].lower() not in told]
+    return found
 
 
 def build() -> dict[str, dict[str, dict]]:
@@ -70,6 +72,7 @@ def build() -> dict[str, dict[str, dict]]:
         if not found["okved"]:
             found = with_sphere(found, company.okved)
             ready[CHOSEN][company.id] = company.okved
+        found.pop("competitors", None)                        # в проверенных профилях их нет
         if not site:
             site, sure = draft.find_site(found["name"], inn)
             site = site if sure else ""

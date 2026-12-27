@@ -10,7 +10,7 @@ from pathlib import Path
 
 from backend.company import catalog
 from backend.company.load import load_profiles
-from backend.company.schema import FACT_GROUPS, CompanyProfile
+from backend.company.schema import FACT_GROUPS, CompanyProfile, Fact, Source
 from backend.config import get_settings
 
 FRESH = timedelta(days=180)      # после этого срока сервис просит проверить профиль: компании меняют продукцию и рынки
@@ -21,7 +21,19 @@ def folder() -> Path:
 
 
 def profiles() -> dict[str, CompanyProfile]:
-    return load_profiles() | load_profiles(folder())
+    return {key: with_competitors(company) for key, company in (load_profiles() | load_profiles(folder())).items()}
+
+
+def with_competitors(company: CompanyProfile) -> CompanyProfile:
+    """Если конкуренты в профиле не указаны, они берутся из справочника по коду ОКВЭД. В файл они попадут, только когда
+    пользователь сохранит профиль в форме."""
+    if company.competitors is not None:
+        return company
+    names = [company.name, *company.aliases]
+    found = [Fact(**fact) for fact in catalog.competitors([company.okved, *company.okved_extra], names)]
+    known = found and all(source.id != catalog.SOURCE for source in company.sources)
+    return company.model_copy(update={"competitors": found, "sources": company.sources + (
+        [Source(**catalog.source())] if known else [])})
 
 
 def origin(company_id: str) -> str:
@@ -34,14 +46,15 @@ def origin(company_id: str) -> str:
 def checked(company: CompanyProfile) -> date:
     """Когда профиль проверяли: последнее сохранение в форме, а у исходного – дата обращения к источникам."""
     own = folder() / f"{company.id}.json"
-    return date.fromtimestamp(own.stat().st_mtime) if own.exists() else max(one.accessed for one in company.sources)
+    return date.fromtimestamp(own.stat().st_mtime) if own.exists() else \
+        max(one.accessed for one in company.sources if one.id != catalog.SOURCE)
 
 
 def check(raw: dict) -> CompanyProfile:
     """Профиль из формы, проверенный по схеме. Источники «пользователь» и «справочник отрасли» форма не присылает: они
     добавляются, если на них ссылаются факты."""
     sources = [source for source in raw.get("sources") or [] if source.get("id") != catalog.SOURCE]
-    cited = {fact.get("source") for group in (*FACT_GROUPS, "topics") for fact in raw.get(group) or []}
+    cited = {fact.get("source") for group in (*FACT_GROUPS, "competitors", "topics") for fact in raw.get(group) or []}
     if (not sources or "user" in cited) and not any(source.get("id") == "user" for source in sources):
         sources = [*sources, {"id": "user", "title": "Указано пользователем", "accessed": date.today().isoformat()}]
     if catalog.SOURCE in cited:
