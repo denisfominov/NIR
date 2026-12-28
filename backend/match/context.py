@@ -29,13 +29,13 @@ ALIEN = 0.02               # при меньшем балле событие с�
 NEUTRAL = 1.0              # балл новости, о которой модель не ответила
 
 
-def messages(company: CompanyProfile, item) -> list[dict]:
+def messages(company: CompanyProfile, item, prompt: str = PROMPT) -> list[dict]:
     facts = [fact.text for fact in profile_facts(company)]
     if company.competitors:                               # в профилях эксперимента их нет
         facts += [f"конкурент: {name}" for name in matcher_for(company).rivals(item)]
     user = "\n".join([f"Компания: {company.name}", company.description, *facts, "", f"Новость{origin(item)}:",
                       news_text(item)[1][:CHARS]])
-    return [{"role": "system", "content": PROMPT}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": prompt}, {"role": "user", "content": user}]
 
 
 def value(answer: str) -> float:
@@ -45,13 +45,13 @@ def value(answer: str) -> float:
     return sum(int(step) * share for step, share in found.items()) / total if total else NEUTRAL
 
 
-def ask(client, company: CompanyProfile, item) -> float:
-    return value(client.choose(messages(company, item), STEPS))
+def ask(client, company: CompanyProfile, item, prompt: str = PROMPT) -> float:
+    return value(client.choose(messages(company, item, prompt), STEPS))
 
 
-def known(client, company: CompanyProfile, item) -> float | None:
+def known(client, company: CompanyProfile, item, prompt: str = PROMPT) -> float | None:
     """Балл из кэша. None, если модель эту новость еще не читала."""
-    answer = client.known(messages(company, item), STEPS)
+    answer = client.known(messages(company, item, prompt), STEPS)
     return None if answer is None else value(answer)
 
 

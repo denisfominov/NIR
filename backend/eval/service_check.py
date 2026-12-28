@@ -68,6 +68,7 @@ class ServiceRanker:
         self.client = client
         # новости, которые в последнюю ленту добавил поиск по смыслу, и те из них, где слова профиля все же есть
         self.accepted, self.worded = [], []
+        self.scores, self.arranged = {}, None             # баллы новостей последней ленты и доводы для feed.arrange
 
     def __call__(self, company, news, now, k: int = 10) -> list[str]:
         company, by_id = store.with_competitors(company), {item["id"]: item for item in news}
@@ -77,6 +78,8 @@ class ServiceRanker:
         self.accepted = [entry["id"] for entry in accepted]
         self.worded = [entry["id"] for entry in accepted if any(why["quote"] for why in entry["why"])]
         ordered = feed.by_context(feed.checked(found, near, first, scores), scores)
+        self.arranged = (found, near, first, scores)
+        self.scores = {entry["id"]: entry["score"] for entry in ordered}
         return [entry["id"] for entry in ordered
                 if not entry["market"] and scores.get(entry["id"], context.NEUTRAL) >= context.ALIEN][:k]
 

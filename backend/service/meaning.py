@@ -48,6 +48,15 @@ def prepare(items, step=lambda: None) -> int:
     return len(todo)
 
 
+def vectors(items) -> dict[str, np.ndarray]:
+    """{новость: вектор ее начала}, приведенный к единичной длине. Только готовые, без запросов к модели."""
+    embedder = _embedder()
+    if embedder is None or not items:
+        return {}
+    return {item["id"]: dense.unit(vector) for item, vector in zip(items, embedder.known([_text(i) for i in items]))
+            if vector is not None}
+
+
 def closest(texts: list[str], items, count: int) -> dict[str, str]:
     """{новость: самый близкий к ней текст из `texts`}, от самой близкой новости."""
     embedder = _embedder()

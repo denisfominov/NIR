@@ -826,6 +826,20 @@ def test_market_reports_do_not_hide_other_news():
     assert feed.similar([{**report, "market": False}, other]) == {"n": "m"}
 
 
+def test_one_event_in_other_words_goes_under_the_first():
+    egg = {"id": "a", "title": "ФАС предупредила производителей яиц о необходимости снизить цены", "market": False,
+           "published_at": "2026-12-16T16:05:00+00:00"}
+    same = {**egg, "id": "b", "title": "ФАС призвала участников рынка яиц к ответственному ценообразованию",
+            "published_at": "2026-12-17T07:03:00+00:00"}
+    vectors = {"a": np.array([1.0, 0.0]), "b": np.array([0.9, 0.436])}
+    assert feed.similar([egg, same]) == {}                # по одним заголовкам не видно
+    assert feed.similar([egg, same], vectors) == {"b": "a"}
+    assert feed.similar([egg, same], {**vectors, "b": np.array([0.8, 0.6])}) == {}
+    assert feed.similar([egg, {**same, "published_at": "2026-12-18T07:03:00+00:00"}], vectors) == {}
+    third = {**same, "id": "c", "title": "Рынок яиц: ФАС ждет снижения цен вслед за зерном"}      # близка только к b
+    assert feed.similar([egg, same, third], {**vectors, "c": np.array([0.6, 0.8])}) == {"b": "a", "c": "a"}
+
+
 def test_jobs_wait_for_each_other(monkeypatch):
     monkeypatch.setattr(jobs, "WAIT", 0)
     jobs.JOBS.clear()

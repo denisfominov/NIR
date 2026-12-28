@@ -58,6 +58,7 @@ SAID = re.compile(r"\b(заяви|рассказа|прокомментиров�
 
 # похожие новости ленты: общих слов в заголовках не меньше трех и не меньше 60% более короткого
 COMMON, SHARE = 3, 0.6
+CLOSE, ALIKE, WITHIN = 2, 0.87, 24 * 3600     # или столько общих слов, такая близость векторов и разница в секундах
 FILLER = set("в во и на с со о об от до из к ко за по у для не что как а но или же это при под его их быть свой "
              "который еще более год россия российский рф".split())
 
@@ -315,12 +316,24 @@ def build(company, method: str, now: datetime, hours: int, query: str = "", job=
     else:
         news = METHODS[method](company, items, now, job, weights)
     near = [] if query or method != "profile" else by_meaning(company, items, now, news, weights)
-    return {"at": now.isoformat(), "found": len(news), "news": news, "near": near, "loose": loose}
+    ids = {entry["id"] for entry in [*news, *near]}
+    vectors = {} if query else meaning.vectors([item for item in items if item["id"] in ids])
+    return {"at": now.isoformat(), "found": len(news), "news": news, "near": near, "loose": loose, "vectors": vectors}
 
 
-def similar(news: list[dict]) -> dict[str, str]:
+def similar(news: list[dict], vectors: dict | None = None) -> dict[str, str]:
     """{новость: похожая на нее новость выше}. Повторы одного сообщения склеены еще при сборе, а здесь собираются
-    новости, которые написаны по-разному: принятие пакета санкций и его подробности, курс доллара за соседние дни."""
+    новости, которые написаны по-разному: принятие пакета санкций и его подробности, курс доллара за соседние дни.
+    Заголовки об одном событии бывают разными, поэтому новости за сутки с двумя общими словами сравниваются еще и по
+    векторам начала текста `vectors`, причем со всеми новостями группы: третья похожа на вторую, а не на первую."""
+    vectors = vectors or {}
+
+    def one_event(entry, lead) -> bool:
+        first, second = vectors.get(entry["id"]), vectors.get(lead["id"])
+        if first is None or second is None or float(first @ second) < ALIKE:
+            return False
+        times = [datetime.fromisoformat(n["published_at"]) for n in (entry, lead)]
+        return abs((times[0] - times[1]).total_seconds()) <= WITHIN
     leads, under = [], {}
     for entry in news:
         if entry["market"] or entry.get("unrelated"):     # их страница и так сворачивает
@@ -328,11 +341,11 @@ def similar(news: list[dict]) -> dict[str, str]:
         words = {word for word in lemmas(entry["title"]) if len(word) > 1 and word not in FILLER}
         for lead, known in leads:
             common = len(words & known)
-            if common >= COMMON and common >= SHARE * min(len(words), len(known)):
-                under[entry["id"]] = lead
+            alike = lead["id"] not in under and common >= COMMON and common >= SHARE * min(len(words), len(known))
+            if alike or common >= CLOSE and one_event(entry, lead):
+                under[entry["id"]] = under.get(lead["id"], lead["id"])
                 break
-        else:
-            leads.append((entry["id"], words))
+        leads.append((entry, words))
     return under
 
 
@@ -389,7 +402,7 @@ def settle(news: list[dict], waiting: float, cap: float) -> None:
 
 
 def arrange(news: list[dict], near: list[dict], first: list[str], scores: dict[str, float], taught: bool = True,
-            cap: float = CAP) -> list[dict]:
+            cap: float = CAP, vectors: dict | None = None) -> list[dict]:
     """Порядок ленты и пометки новостей по ответам модели `scores`. `context` – балл связи (None, если модель новость не
     читала), `unrelated` – связи нет, `settled` – место уже не изменится, `under` – похожая новость выше, `topic` –
     общая тема. Балл новости умножается на балл связи от 0 до 3, но больше чем вдвое растет редко, поэтому по умолчанию
@@ -402,7 +415,7 @@ def arrange(news: list[dict], near: list[dict], first: list[str], scores: dict[s
     for n in news:
         n["unrelated"] = n["context"] is not None and n["context"] < ALIEN
     settle(news, waiting, cap if taught else 1)
-    under = similar(news)
+    under = similar(news, vectors)
     topics = common_topics([n for n in news if not (n["market"] or n["unrelated"] or n["id"] in under)])
     return [{**n, "under": under.get(n["id"], ""), "topic": topics.get(n["id"], "")} for n in news]
 
@@ -434,7 +447,7 @@ def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> 
         unread = [news_id for news_id in first if news_id not in scores]
         for news_id in set(scores) & {news_id for news_id, (grade, _) in grades.items() if grade != "useless"}:
             scores[news_id] = max(scores[news_id], NEUTRAL)     # пользователь видит связь, которой не нашла модель
-        news = arrange(news, near, first, scores, taught)[:k]
+        news = arrange(news, near, first, scores, taught, vectors=found.get("vectors"))[:k]
         for n in news:
             n["grade"], n["reason"] = grades.get(n["id"], ("", ""))
         _add_outlets(conn, news, found["at"])
