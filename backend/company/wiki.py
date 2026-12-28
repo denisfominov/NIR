@@ -23,7 +23,8 @@ WIKI, DATA = "https://ru.wikipedia.org/w/api.php", "https://www.wikidata.org/w/a
 SOURCE = "wiki"
 HEADERS = {"User-Agent": "news-ranking-research/1.0"}
 SPHERE, SITE, PRODUCT, DAUGHTER = "P452", "P856", "P1056", "P355"
-OF_COMPANY = {SPHERE, PRODUCT, DAUGHTER, "P414", "P1454"}  # и еще биржа, правовая форма
+OF_COMPANY = {SPHERE, PRODUCT, DAUGHTER, "P414", "P1454", "P1128", "P2139"}  # биржа, форма, сотрудники, выручка
+TITLED = re.compile(r"компания\)$")                   # «Победа (авиакомпания)»: таких сведений в Викиданных у нее нет
 ENDED = "P582"
 GROUP = "Группа "                                     # «Группа Русагро» в реестре, «Русагро» в Википедии
 LABELS = 50                                           # больше объектов за один запрос Викиданные не отдают
@@ -31,7 +32,8 @@ LABELS = 50                                           # больше объек�
 UNCLEAR = ("64.2", "64.9", "68", "70.1", "70.2", "82.9")
 SECTIONS = re.compile(r"деятельн|продук|производств|рынк|структур|описани|актив", re.I)
 TEXT_CHARS = 5000                                     # одна часть для модели
-TIMEOUT, PATIENCE = 5, 15                             # секунд на один ответ и на вопрос вместе с повторами
+TIMEOUT, PATIENCE, HURRY = 5, 15, 4                   # секунд на один ответ, на вопрос с повторами и в поиске компании
+SHOWN = 3                                             # статей показывает поиск компании
 _cards: dict[str, dict] = {}                          # форма спрашивает о компании несколько раз
 
 
@@ -39,7 +41,7 @@ class WikiError(RuntimeError):
     """Справочник не ответил. Это не значит, что статьи о компании нет."""
 
 
-def _ask(http: httpx.Client, url: str, **question) -> dict:
+def _ask(http: httpx.Client, url: str, patience: float = PATIENCE, **question) -> dict:
     """Перегруженный справочник молчит или сообщает об этом в поле `error` с кодом 200, поэтому вопрос повторяется."""
     started = time.monotonic()
     for wait in (1, 2, 4, 0):
@@ -49,7 +51,7 @@ def _ask(http: httpx.Client, url: str, **question) -> dict:
                 return answer
         except (httpx.HTTPError, ValueError):
             pass
-        if time.monotonic() - started + wait > PATIENCE:      # справочник недоступен, форма ждать не должна
+        if time.monotonic() - started + wait > patience:      # справочник недоступен, форма ждать не должна
             break
         time.sleep(wait)
     raise WikiError("Википедия не ответила.")
@@ -57,6 +59,11 @@ def _ask(http: httpx.Client, url: str, **question) -> dict:
 
 def _plain(text: str) -> str:
     return " ".join(text.replace("\u0301", "").replace("\u00a0", " ").split())     # «Магни́т» – «Магнит»
+
+
+def bare(title: str) -> str:
+    """Название из заголовка статьи: «DNS (компания)» – «DNS»."""
+    return re.sub(r"\s*\([^()]*\)$", "", title)
 
 
 def _names(page: dict, name: str) -> bool:
@@ -80,26 +87,41 @@ def _claims(entity: dict, wanted: str) -> list:
     return [row["mainsnak"]["datavalue"]["value"] for row in rows if "datavalue" in row.get("mainsnak", {})]
 
 
+def _about(http: httpx.Client, name: str, patience: float = PATIENCE, titled=False) -> list[tuple[dict, dict]]:
+    """Статьи о компаниях, которые так называются: страница и объект Викиданных. `titled` – верить и слову «компания» в
+    скобках заголовка. Так можно, когда статью выбирает пользователь, иначе заводу «Победа» досталась бы
+    авиакомпания."""
+    found = _ask(http, WIKI, patience, action="query", generator="search", gsrsearch=name, gsrlimit=5, exlimit=5,
+                 inprop="url", prop="extracts|pageprops|info", exintro=1,
+                 explaintext=1).get("query", {}).get("pages", {})
+    pages = [page for page in sorted(found.values(), key=lambda page: page.get("index", 0))
+             if "wikibase_item" in page.get("pageprops", {})]
+    ids = "|".join(page["pageprops"]["wikibase_item"] for page in pages)
+    items = _ask(http, DATA, patience, action="wbgetentities", props="claims|labels|aliases", languages="ru|en",
+                 ids=ids).get("entities", {}) if ids else {}
+    known = [(page, items.get(page["pageprops"]["wikibase_item"], {})) for page in pages]
+    # «Хэдхантер» есть только среди других названий статьи HeadHunter, такие статьи проверяются последними
+    called = [pair for pair in known if _names(pair[0], name)]
+    called += [pair for pair in known if pair not in called and name.lower() in map(str.lower, _called(pair[1]))]
+    return [(page, entity) for page, entity in called
+            if OF_COMPANY & entity.get("claims", {}).keys() or titled and TITLED.search(page["title"])]
+
+
+def companies(name: str, http: httpx.Client | None = None) -> list[dict]:
+    """Статьи для поиска компании. В реестре нет торговых марок («Билайн») и прежних названий («Русская
+    аквакультура»)."""
+    found = _about(http or httpx.Client(headers=HEADERS, timeout=TIMEOUT), name, HURRY, titled=True)
+    return [{"title": page["title"], "about": first_sentence(_plain(page.get("extract", "")))}
+            for page, _ in found[:SHOWN]]
+
+
 def card(name: str, http: httpx.Client | None = None) -> dict:
     """`title`, `url`, `about` – начало статьи, из Викиданных `spheres`, `products`, `site` и `names` – другие названия
     и дочерние компании. Пустой словарь, если статьи о компании с таким названием нет, `WikiError`, если нет ответа."""
     if name in _cards:
         return _cards[name]
     http = http or httpx.Client(headers=HEADERS, timeout=TIMEOUT)
-    found = _ask(http, WIKI, action="query", generator="search", gsrsearch=name, gsrlimit=5, exlimit=5, inprop="url",
-                 prop="extracts|pageprops|info", exintro=1, explaintext=1).get("query", {}).get("pages", {})
-    pages = [page for page in sorted(found.values(), key=lambda page: page.get("index", 0))
-             if "wikibase_item" in page.get("pageprops", {})]
-    ids = "|".join(page["pageprops"]["wikibase_item"] for page in pages)
-    items = _ask(http, DATA, action="wbgetentities", props="claims|labels|aliases", languages="ru|en",
-                 ids=ids).get("entities", {}) if ids else {}
-    known = [(page, items.get(page["pageprops"]["wikibase_item"], {})) for page in pages]
-    # «Хэдхантер» есть только среди других названий статьи HeadHunter, такие статьи проверяются последними
-    called = [pair for pair in known if _names(pair[0], name)]
-    called += [pair for pair in known if pair not in called and name.lower() in map(str.lower, _called(pair[1]))]
-    for page, entity in called:
-        if not OF_COMPANY & entity.get("claims", {}).keys():
-            continue
+    for page, entity in _about(http, name, titled=bool(TITLED.search(name))):
         linked = {kind: [value["id"] for value in _claims(entity, kind)] for kind in (SPHERE, PRODUCT, DAUGHTER)}
         asked = [one for ids in linked.values() for one in ids][:LABELS]
         labels = _ask(http, DATA, action="wbgetentities", props="labels", languages="ru",
@@ -117,7 +139,7 @@ def card(name: str, http: httpx.Client | None = None) -> dict:
 def other_names(name: str, found: list[str]) -> list[str]:
     """Названия, по которым компанию еще можно найти в новостях. Лишние не берутся: «ПАО Магнит» находится и по слову
     «Магнит», а «Победа» и «Россия» – обычные слова, такую дочернюю компанию пользователь вписывает сам."""
-    kept = [words_of(name.lower())]
+    kept = [words_of(bare(name).lower())]
     result = []
     for one in sorted(dict.fromkeys(re.sub(r"\s*\([^()]*\)|[«»„“”\"]", "", one).strip() for one in found), key=len):
         words = words_of(one.lower())
@@ -135,10 +157,10 @@ def products(known: dict) -> list[dict]:
 
 def first_sentence(about: str) -> str:
     """Чем занимается компания: первое предложение статьи без скобок и без названия перед тире. Точка в «им. Кирова» не
-    конец предложения."""
+    конец предложения, а тире в «Вкусно – и точка» – часть названия."""
     about = re.sub(r"\s*\([^()]*\)", "", about)
     sentence = re.split(r"(?<=[^\W\d_]{3}[.])\s+(?=[А-ЯA-Z])", about, maxsplit=1)[0]
-    says = re.split(r"\s[—–-]\s", sentence, maxsplit=1)[-1].strip(" .")
+    says = re.sub(r"^(?:«[^»]*»|[^«])*?\s[—–-]\s", "", sentence).strip(" .")
     return says[:1].upper() + says[1:] + "." if says else ""
 
 

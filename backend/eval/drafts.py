@@ -66,7 +66,7 @@ def build() -> dict[str, dict[str, dict]]:
     for company in load_profiles().values():
         inn = company.inn or INN[company.id]
         card(registry.tidy(registry.record(inn).title))       # дождаться Википедии, дальше статья берется из памяти
-        found = companies.gather(inn)
+        found = companies.new_company(inn)
         article, site = found.pop("article"), found.pop("site")
         found.pop("hint")
         if not found["okved"]:
@@ -80,7 +80,8 @@ def build() -> dict[str, dict[str, dict]]:
         try:
             known = [phrase for group in FACT_GROUPS for fact in found.get(group, []) if fact["source"] != "industry"
                      for phrase in (fact["value"], *fact["terms"])]
-            read = companies.read_sources(companies.Site(name=found["name"], site=site, article=article, known=known))
+            asked = companies.Site(name=found["name"], site=site, article=article, known=known)
+            read = companies.facts_from_site(asked)
             found = with_read(found, read)
         except HTTPException as error:                    # читать нечего: у пользователя остался бы черновик
             print(f"{company.name}: {error.detail}")

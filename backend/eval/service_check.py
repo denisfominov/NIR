@@ -1,6 +1,7 @@
 """Последние изменения сервиса на днях, которых не было ни в dev, ни в test.
 
     NEWS_DB_PATH=news-fresh.db uv run python -m backend.eval.service_check
+    uv run python -m backend.eval.service_check --from-runs      # таблица по сохраненным лентам, без базы и моделей
 
 Сервис проверяет новости моделью до показа (`backend/match/context.py`), ищет не только слова профиля, но и конкурентов
 и новости, близкие по смыслу (`backend/service/meaning.py`), а новости с похожими заголовками показывает одним местом
@@ -12,6 +13,7 @@
 `results/service-check.md`. Прерванный расчет продолжается с того же места: ответы моделей берутся из кэша.
 """
 
+import argparse
 import json
 from contextlib import closing
 from datetime import datetime, timezone
@@ -136,12 +138,13 @@ def mark_named(data: dict) -> None:
 
 
 def save(data: dict) -> None:
-    SAVED.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    SAVED.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def _difference(ours: list[float], theirs: list[float]) -> str:
     mean, low, high = metrics.paired_bootstrap_difference(ours, theirs)
-    return f"{mean:+.3f} ({low:+.3f}…{high:+.3f})"
+    p = metrics.paired_permutation_test(ours, theirs)
+    return f"{mean:+.3f} ({low:+.3f}…{high:+.3f}), p {'< 0.001' if p < 0.001 else f'= {p:.3f}'}"
 
 
 def write(data: dict) -> str:
@@ -163,15 +166,18 @@ def write(data: dict) -> str:
                  for news_id in feeds[name] + (data["under"][cid] if name == SIMILAR else [])]
         found = sum(grades[cid].get(news_id, 0) >= metrics.RELEVANT_FROM for cid, news_id in shown)
         alien = sum(not grades[cid].get(news_id) for cid, news_id in shown) / len(shown)
+        low, high = metrics.bootstrap_interval(scores[name])
         versus = ["–" if name == base else _difference(scores[name], scores[base]) for base in bases]
-        rows.append(f"| {name} | {sum(scores[name]) / len(order):.3f} | {' | '.join(versus)} | {found} из {total} | "
-                    f"{len(hidden.intersection(shown))} из {len(hidden)} | {alien:.1%} |")
+        rows.append(f"| {name} | {sum(scores[name]) / len(order):.3f} ({low:.3f}–{high:.3f}) | {' | '.join(versus)} | "
+                    f"{found} из {total} | {len(hidden.intersection(shown))} из {len(hidden)} | {alien:.1%} |")
     lines = ["# Изменения сервиса на новых днях", "",
              f"Новости с {START:%d.%m} до {END:%d.%m.%Y} (UTC), {data['news']} без повторов. Компаний с оценками выше "
              f"нуля: {len(order)}. Пар, оцененных судьей: {sum(map(len, grades.values()))}, без оценки: {len(empty)}, "
              f"они считаются неважными. В строке «{SIMILAR}» важные считаются вместе с убранными, поэтому "
-             "новостей в ней больше десяти на компанию.", "",
-             "| Вариант | nDCG@10 | " + "".join(f"разность с «{base}» (95% интервал) | " for base in bases) +
+             "новостей в ней больше десяти на компанию. Значения p – парный перестановочный тест без поправки на "
+             "число сравнений.", "",
+             "| Вариант | nDCG@10 (95% интервал) | " +
+             "".join(f"разность с «{base}» (95% интервал) | " for base in bases) +
              "важных в десятках | из них без названия компании | не о компании |",
              "|---" * (5 + len(bases)) + "|", *rows, "",
              f"Из первых {FIRST} новостей M3 проверка убрала {sum(map(len, data['extra'].values()))}, с оценкой судьи "
@@ -187,13 +193,17 @@ def write(data: dict) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--from-runs", action="store_true", help="пересчитать таблицу по сохраненным лентам и оценкам")
+    ready = parser.parse_args().from_runs
     data = {"tops": {}, "under": {}, "extra": {}, "near": {}, "worded": {}, "grades": {}, "pairs": {}, "named": {}}
     if SAVED.exists():
         data |= json.loads(SAVED.read_text(encoding="utf-8"))
-    build(data)
-    assess(data)
-    mark_named(data)
-    save(data)
+    if not ready:
+        build(data)
+        assess(data)
+        mark_named(data)
+        save(data)
     print(write(data))
 
 

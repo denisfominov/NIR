@@ -58,10 +58,65 @@ def test_company_is_told_from_other_articles(http):
     assert wiki.card("Ромашка", http) == {}
 
 
+def test_search_shows_articles_about_companies(http):
+    assert wiki.companies("Полюс", http) == [{"title": "Полюс (компания)", "about": "Российская сеть супермаркетов."}]
+    empty = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
+    assert wiki.companies("Полюс", empty) == []
+
+
+def test_title_may_say_it_is_a_company():
+    """У «Победы» в Викиданных нет ни отрасли, ни формы, ни числа сотрудников."""
+    pages = {i: {"index": i, "title": title, "extract": f"«Победа» — {what}.", "pageprops": {"wikibase_item": f"Q{i}"}}
+             for i, (title, what) in enumerate([("Победа", "успех в бою"), ("Победа (авиакомпания)", "перевозчик")])}
+    web = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"query": {"pages": pages}} if "generator" in request.url.params else {"entities": {}})))
+    assert wiki.companies("Победа", web) == [{"title": "Победа (авиакомпания)", "about": "Перевозчик."}]
+
+
+def test_dash_inside_the_name_is_not_the_end_of_it():
+    about = "ПАО «Аэрофлот — Российские авиалинии» (сокр. «Аэрофлот») — российская авиакомпания. Входит в альянс."
+    assert wiki.first_sentence(about) == "Российская авиакомпания."
+
+
+def test_brand_is_found_while_the_registry_is_silent(client, monkeypatch):  # noqa: F811
+    """ЕГРЮЛ ограничивает число запросов, а торговых марок в нем нет."""
+    def limited(query):
+        raise registry.RegistryError("ЕГРЮЛ временно ограничил число запросов.")
+    articles = [{"title": "Билайн", "about": "Торговая марка."}, {"title": "Тестагро (компания)", "about": ""}]
+    monkeypatch.setattr(registry, "search", limited)
+    monkeypatch.setattr(wiki, "companies", lambda name: articles if name == "Билайн" else [])
+    found = client.get("/api/registry", params={"q": "Билайн"}).json()
+    assert (found["complete"], found["found"]) == (False, [])
+    assert [one["company"] for one in found["articles"]] == ["", "fert"]      # вторая в сервисе уже есть
+    assert client.get("/api/registry", params={"q": "Ромашка"}).status_code == 503
+
+
+def test_company_is_found_while_wikipedia_is_silent(client, monkeypatch):  # noqa: F811
+    def silent(name):
+        raise wiki.WikiError("Википедия не ответила.")
+    record = registry.Record("5904038293", 'ПАО "ПОЛЮС"', "", True, "47.11")
+    monkeypatch.setattr(registry, "search", lambda query: ([record], True))
+    monkeypatch.setattr(wiki, "companies", silent)
+    found = client.get("/api/registry", params={"q": "Полюс"}).json()
+    assert (found["complete"], found["articles"], found["found"][0]["exact"]) == (False, [], True)
+
+
+def test_draft_is_built_from_an_article(client, monkeypatch):  # noqa: F811
+    known = {"title": "Полюс (компания)", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT, "names": ["Polus"],
+             "products": ["хлеб"], "spheres": ["розничная торговля"], "site": "https://p.example"}
+    monkeypatch.setattr(wiki, "card", lambda title: known if title == "Полюс (компания)" else {})
+    found = client.get("/api/draft", params={"article": "Полюс (компания)"}).json()
+    assert (found["id"], found["name"], found["inn"], found["okved"]) == ("new", "Полюс", None, "47")
+    assert {source["id"] for source in found["sources"]} == {"industry", "wiki"} and found["topics"]
+    ready = {key: value for key, value in found.items() if key not in ("hint", "article", "site")}
+    assert client.put("/api/company/new", json=ready).json()["id"].startswith("own-")
+    assert client.get("/api/draft", params={"article": "Ромашка"}).status_code == 404
+
+
 def test_names_and_products_come_from_wikidata(http):
     """«ПАО Полюс» находится и так, «Победа» – обычное слово, проданная дочерняя компания не нужна."""
     found = wiki.card("Полюс", http)
-    assert found["names"] == ["Polus", "Хлебозавод №1"]
+    assert found["names"] == wiki.card("Полюс (компания)", http)["names"] == ["Polus", "Хлебозавод №1"]
     assert wiki.products(found) == [{"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}]
 
 

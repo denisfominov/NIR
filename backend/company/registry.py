@@ -56,11 +56,14 @@ def tidy(title: str) -> str:
     return " ".join(word.capitalize() if len(word) > 4 and word.isupper() else word for word in name.split())
 
 
+def _low(text: str) -> str:
+    return text.lower().replace("ё", "е")
+
+
 def region_of(text: str) -> str:
     """Регион словаря по записи реестра: «РОСТОВСКАЯ», «Чувашская Республика - Чувашия»."""
-    asked = set(re.findall(r"[а-яе]+", text.lower().replace("ё", "е"))) - COMMON
-    names = {name: len(asked & set(re.findall(r"[а-яе]+", name.lower().replace("ё", "е"))))
-             for name in vocabulary.load()["regions"]}
+    asked = set(re.findall(r"[а-яе]+", _low(text))) - COMMON
+    names = {name: len(asked & set(re.findall(r"[а-яе]+", _low(name)))) for name in vocabulary.load()["regions"]}
     best = max(names, key=names.get)
     return best if names[best] else ""
 
@@ -91,15 +94,17 @@ def _from_egrul(http: httpx.Client, query: str) -> list[Record]:
     raise RegistryError(f"ЕГРЮЛ не ответил. {LATER}")
 
 
-BEST = (False, False, 0, 0)                           # действующее ПАО с точным названием
-
-
 def _order(asked: str, one: Record) -> tuple:
     """Действующие компании выше закрытых, точное название выше похожего, потом те, где больше слов запроса, дальше по
     форме: ПАО, АО, ООО, остальные."""
-    name, form = tidy(one.title).lower(), one.title.partition(" ")[0].upper().removeprefix("МК")
+    name, form = _low(tidy(one.title)), one.title.partition(" ")[0].upper().removeprefix("МК")
     missing = sum(word not in name for word in asked.split())
     return not one.active, name != asked, missing, ("ПАО", "АО", "ООО", form).index(form)
+
+
+def exact(query: str, one: Record) -> bool:
+    """Действующее ПАО с точно таким названием. Искать дальше незачем, и форма ставит его выше статей Википедии."""
+    return _order(_low(tidy(query)), one) == (False, False, 0, 0)
 
 
 def search(query: str, http: httpx.Client | None = None) -> tuple[list[Record], bool]:
@@ -107,15 +112,17 @@ def search(query: str, http: httpx.Client | None = None) -> tuple[list[Record], 
     крупная компания теряется среди одноименных и закрытых фирм."""
     http = http or httpx.Client(headers=HEADERS, timeout=8, follow_redirects=True)
     name = tidy(query)
-    order = partial(_order, name.lower())
+    order = partial(_order, _low(name))
     places = [(_from_bfo, query), (_from_egrul, query), (_from_egrul, f"ПАО {name}")]
     found, problem = {}, None
     for source, text in places[:2] if query.isdigit() else places:
-        if query in found or any(order(one) == BEST for one in found.values()):
+        if query in found or any(exact(query, one) for one in found.values()):
             break                                     # нашлась компания с этим ИНН или ПАО с этим названием
         try:
             for one in filter(lambda one: right_inn(one.inn), source(http, text)):      # в реестре есть и нулевые ИНН
-                found.setdefault(one.inn, one)        # запись ГИР БО важнее: в ней есть ОКВЭД
+                # по запросу «ПАО S7» ЕГРЮЛ отдает любые ПАО. Запись ГИР БО важнее: в ней есть ОКВЭД
+                if text == query or any(word in _low(one.title) for word in _low(name).split()):
+                    found.setdefault(one.inn, one)
         except RegistryError as error:
             problem = error
         except (httpx.HTTPError, KeyError, ValueError):

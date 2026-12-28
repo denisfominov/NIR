@@ -3,6 +3,7 @@
 import re
 import uuid
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -79,6 +80,8 @@ def save_profile(company_id: str, raw: dict):
     for fact in facts:
         fact.terms = [term for term in fact.terms if term not in common]
     store.save(company)
+    ready.remember({group: [fact.model_dump() for fact in getattr(company, group) if fact.terms]
+                    for group in FACT_GROUPS})
     return {"id": company.id}
 
 
@@ -97,20 +100,33 @@ def remove_profile(company_id: str):
 
 
 @router.get("/api/registry")
-def find_in_registry(q: str = Query(min_length=3, max_length=100)):
-    """Компании реестров ФНС по названию или ИНН. `complete` – ответили ли все реестры."""
+def find_company(q: str = Query(min_length=2, max_length=100)):
+    """Компании реестров ФНС по названию или ИНН и `articles` – статьи Википедии о компаниях, которые так называются.
+    `complete` – ответили ли все источники, `company` – id компании, если она в сервисе уже есть."""
     asked = q.strip()
-    if len(asked) < 3:
-        raise HTTPException(422, "Введите хотя бы три буквы названия или ИНН.")
+    if len(asked) < 2:
+        raise HTTPException(422, "Введите хотя бы две буквы названия или ИНН.")
     if re.fullmatch(r"\d{10}", asked) and not registry.right_inn(asked):
         raise HTTPException(422, "Такого ИНН не бывает: не сходится контрольная цифра. Проверьте номер.")
+    with ThreadPoolExecutor(1) as pool:
+        reading = pool.submit(lambda: [] if asked.isdigit() else wiki.companies(asked))
+        try:
+            (found, complete), refusal = registry.search(asked), None
+        except registry.RegistryError as error:
+            found, complete, refusal = [], False, error
     try:
-        found, complete = registry.search(asked)
-    except registry.RegistryError as error:
-        raise HTTPException(503, str(error)) from error
-    return {"complete": complete, "found": [
-        {"inn": one.inn, "name": one.title, "region": one.region, "active": one.active,
-         "industry": feed.plain(factors.industry_label(factors.industry_of(one.okved)) or "")} for one in found]}
+        articles = reading.result()
+    except wiki.WikiError:
+        articles, complete = [], False
+    if refusal and not articles:
+        raise HTTPException(503, str(refusal))
+    ours = {name.lower(): one.id for one in store.profiles().values() for name in (one.name, one.inn or "")}
+    return {"complete": complete,
+            "articles": [{**one, "company": ours.get(wiki.bare(one["title"]).lower(), "")} for one in articles],
+            "found": [{"inn": one.inn, "company": ours.get(one.inn, ""), "name": one.title, "region": one.region,
+                       "active": one.active, "exact": registry.exact(asked, one),
+                       "industry": feed.plain(factors.industry_label(factors.industry_of(one.okved)) or "")}
+                      for one in found]}
 
 
 def usage(phrases: list[str], names: list[str] = ()) -> tuple[Counter, set[str]]:
@@ -168,13 +184,6 @@ def new_company(inn: str):
     """Черновик профиля по записи реестра, данным Чекко, статье Википедии и справочнику отрасли. Он не сохраняется:
     пользователь сначала видит его в форме. `article` и `site` – статья и адрес сайта, которые прочтет модель, `hint` –
     что пользователю стоит проверить."""
-    found = gather(inn)
-    ready.remember({group: found[group] for group in FACT_GROUPS if group in found})
-    return found
-
-
-def gather(inn: str) -> dict:
-    """Черновик без записи в списки готовых значений: им пользуется и эксперимент (`backend/eval/drafts.py`)."""
     try:
         record = registry.record(inn)
     except registry.RegistryError as error:
@@ -192,7 +201,29 @@ def gather(inn: str) -> dict:
     record, about = draft.with_article(record, about)
     if not wiki.clear(record.okved):                  # по коду холдинга «Инарктике» достались бы конкуренты Сбербанка
         record = replace(record, okved="", activity="")
-    found, facts = draft.from_registry(record), known.get("facts", {})
+    found = compose(record, about, known.get("facts", {}))
+    return found | {"hint": silent + _what_to_check(listed, record.okved, about)}
+
+
+@router.get("/api/draft")
+def company_from_article(article: str = Query(min_length=1, max_length=200)):
+    """Черновик профиля по статье Википедии: у торговой марки записи в реестре нет."""
+    try:
+        about = wiki.card(article)
+    except wiki.WikiError as error:
+        raise HTTPException(503, f"{error} Повторите через минуту.") from error
+    if not about:
+        raise HTTPException(404, "Статьи о такой компании нет.")
+    record, about = draft.with_article(registry.Record("", wiki.bare(about["title"]), "", True), about)
+    sphere = "Сфера определена по ней же и бывает неверной, проверьте ее" if record.okved else \
+        "Сферу по ней определить не удалось, выберите ее сами"
+    return compose(record, about, {}) | {
+        "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и укажите регион."}
+
+
+def compose(record: registry.Record, about: dict, facts: dict) -> dict:
+    """Черновик из записи реестра, статьи `about` и фактов `facts` из контрактов."""
+    found = draft.from_registry(record)
     if about:
         found["description"] = wiki.first_sentence(about["about"]) or found["description"]
         found["sources"].append(wiki.source(about))
@@ -202,12 +233,11 @@ def gather(inn: str) -> dict:
         found["products"] = told + [fact for fact in found.get("products", [])
                                     if fact["value"].lower() not in {one["value"].lower() for one in told}]
     if any(facts.values()):                           # подтвержденное контрактами стоит вместо догадок по отрасли
-        found["sources"].append(checko.source(inn))
+        found["sources"].append(checko.source(record.inn))
         found |= {group: rows for group, rows in facts.items() if rows}
     kept = drop_common({group: found[group] for group in FACT_GROUPS if group in found})
     kept["competitors"] = catalog.competitors([record.okved], [found["name"], *found["aliases"]])
-    return found | kept | {"article": about.get("title", ""), "site": about.get("site", ""),
-                           "hint": silent + _what_to_check(listed, record.okved, about)}
+    return found | kept | {"article": about.get("title", ""), "site": about.get("site", "")}
 
 
 def _what_to_check(listed: str, okved: str, about: dict) -> str:
@@ -262,13 +292,6 @@ def read_document(content: bytes = Body(media_type="application/pdf")):
 def facts_from_site(body: Site):
     """Факты для профиля из годового отчета, с сайта компании и из статьи Википедии, модель читает их несколько минут.
     Слишком общие фразы убираются, а с ними и факты, которые больше не по чему искать. Если читать нечего, ответ 502."""
-    found = read_sources(body)
-    ready.remember(found["facts"])
-    return found
-
-
-def read_sources(body: Site) -> dict:
-    """То же без записи в списки готовых значений."""
     problem, text = "Укажите адрес сайта.", body.text.strip()[:draft.SITE_CHARS]
     if not text and body.site.strip():
         try:

@@ -1,4 +1,4 @@
-// Начальная страница: недавно открытые компании, список по отраслям и поиск новой компании в реестре ФНС.
+// Начальная страница: недавно открытые компании, список по отраслям и поиск новой компании в реестре ФНС и Википедии.
 import {$, api, esc, plural} from "./common.js";
 import "./notify.js";                                // уведомления приходят и с этой страницы
 
@@ -26,28 +26,36 @@ async function recent() {
   for (const c of visits) {
     const {ok, body} = await api(`/api/feed/${c.id}/new?since=${new Date(c.last).toISOString()}`);
     if (ok) $("new-" + c.id).innerHTML = body.new
-      ? `<b>${plural(body.new, "новая", "новые", "новых")}</b>, важнее всех: ${esc(body.title)}`
+      ? `<b>${plural(body.new, "новая", "новые", "новых")}</b>${body.new > 1 ? ", важнее всех" : ""}: ${esc(body.title)}`
       : '<span class="note">новых нет</span>';
   }
 }
 recent();
 
+let searches = 0;                                    // ответ на прежний запрос может прийти позже нового
 $("search").onsubmit = async event => {
   event.preventDefault();
-  const asked = $("q").value.trim();
-  $("note").textContent = asked.length < 3 ? "Введите хотя бы три буквы названия или ИНН." : "Ищу в реестре ФНС…";
-  if (asked.length < 3) return;
+  const asked = $("q").value.trim(), turn = ++searches;
+  $("found").hidden = true;
+  $("note").textContent = asked.length < 2 ? "Введите хотя бы две буквы названия или ИНН."
+    : "Ищу в реестре ФНС и в Википедии…";
+  if (asked.length < 2) return;
   const {ok, body} = await api("/api/registry?q=" + encodeURIComponent(asked));
-  $("note").textContent = !ok ? body.detail : (body.found.length
+  if (turn !== searches) return;
+  const some = ok && body.found.length + body.articles.length;
+  $("note").textContent = !ok ? body.detail : (some
     ? "Выберите компанию: сервис соберет профиль, вы сможете его поправить. Если нужной нет, введите ИНН."
-    : "В реестре ничего не нашлось. Проверьте название или введите ИНН.") +
-    (body.complete ? "" : " Один из двух реестров ФНС сейчас не отвечает, в списке могут быть не все компании.");
-  $("found").hidden = !ok || !body.found.length;
-  const link = c => {                                // компания, которая уже есть в сервисе, открывается сразу
-    const known = companies.find(one => one.inn === c.inn);
-    return known ? "feed.html?company=" + esc(known.id) : "company.html?inn=" + esc(c.inn);
-  };
-  $("found").innerHTML = ok ? body.found.map(c => `<tr><td><a href="${link(c)}">${esc(c.name)}</a>
+    : "Ничего не нашлось. Проверьте название или введите ИНН.") +
+    (body.complete ? "" : " Один из источников сейчас не отвечает, в списке могут быть не все компании. Повторите позже.");
+  $("found").hidden = !some;
+  if (!some) return;
+  const link = (one, draft) => one.company ? "feed.html?company=" + esc(one.company)      // уже есть в сервисе
+    : "company.html?" + new URLSearchParams(draft);
+  const article = a => `<tr><td><a href="${link(a, {article: a.title})}">${esc(a.title)}</a></td>
+    <td>Википедия</td><td colspan="2">${esc(a.about)}</td></tr>`;
+  const record = c => `<tr><td><a href="${link(c, {inn: c.inn})}">${esc(c.name)}</a>
     ${c.active ? "" : '<span class="note">не действует</span>'}</td><td>ИНН ${esc(c.inn)}</td><td>${esc(c.region)}</td>
-    <td>${esc(c.industry)}</td></tr>`).join("") : "";
+    <td>${esc(c.industry)}</td></tr>`;
+  $("found").innerHTML = [...body.found.filter(c => c.exact).map(record), ...body.articles.map(article),
+    ...body.found.filter(c => !c.exact).map(record)].join("");
 };

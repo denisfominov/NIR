@@ -21,7 +21,7 @@ from backend.config import get_settings
 from backend.eval import report
 from backend.llm.client import CachedClient
 from backend.match import ask, context, impact
-from backend.match.score import Evidence
+from backend.match.score import Evidence, Match
 from backend.news import collect
 from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
@@ -95,6 +95,15 @@ def test_reason_shows_the_place_in_the_article():
     assert "Премии" not in place and len(place) < 2 * feed.AROUND + 20
     assert feed._place("премии", "Премии вырастут", body) == ""          # слово видно в заголовке
     assert feed._place("станок", "Кому положена премия", body) == ""     # в статье такой формы нет
+
+
+def test_main_reason_goes_first():
+    """По первой причине судят о новости в ленте и в уведомлении, а у ставки RUONIA первой стояла Москва."""
+    item = {"id": "r", "url": "", "source": "Банк России", "published_at": "", "title": "Ставка RUONIA снизилась"}
+    found = [Evidence("geo", "region:Москва", ["Москве"], False), Evidence("term", "вклады", ["вкладам"], False),
+             Evidence("topic", "key_rate", ["ставка"], True)]
+    why = feed._matched(item, Match("r", 1, found))["why"]
+    assert [reason["quote"] for reason in why] == ["ставка", "вкладам", "Москве"]
 
 
 def test_feed_is_not_collected_again_at_every_poll(client, monkeypatch):

@@ -48,14 +48,16 @@ class SiteError(RuntimeError):
 
 
 def from_registry(record: Record) -> dict:
-    """Профиль в виде словаря: название, отрасль, регион, темы и типичные факты отрасли."""
-    typical = catalog.typical(record.okved, record.activity)
-    return {"id": f"inn-{record.inn}", "name": tidy(record.title), "aliases": [record.title.replace('"', "")],
-            "inn": record.inn, "okved": record.okved, "region": record.region, "description": record.activity,
-            "topics": [{"key": key, "reason": USUAL, "source": "registry"}
+    """Профиль в виде словаря: название, отрасль, регион, темы и типичные факты отрасли. У компании из Википедии нет
+    ИНН и записи в реестре, id она получит при сохранении."""
+    listed = [{"id": "registry", "title": "Реестр ФНС", "url": record.url, "accessed": date.today().isoformat()}] \
+        if record.inn else []
+    return {"id": f"inn-{record.inn}" if listed else "new", "name": tidy(record.title),
+            "aliases": [record.title.replace('"', "")] if listed else [], "inn": record.inn or None,
+            "okved": record.okved, "region": record.region, "description": record.activity,
+            "topics": [{"key": key, "reason": USUAL, "source": "registry" if listed else catalog.SOURCE}
                        for key in catalog.topics(record.okved)],
-            **typical, "sources": [{"id": "registry", "title": "Реестр ФНС", "url": record.url,
-                                    "accessed": date.today().isoformat()}, catalog.source()]}
+            **catalog.typical(record.okved, record.activity), "sources": [*listed, catalog.source()]}
 
 
 def with_article(record: Record, known: dict) -> tuple[Record, dict]:

@@ -162,9 +162,12 @@ def _market(title: str, why: list[dict]) -> bool:
 
 
 def _matched(item, match, score: float | None = None) -> dict:
-    """Новость с причинами M3. `match` пуст, если признаков профиля в новости нет. Сомнения указываются, только если
-    порядок задает балл M3: в поиске и в M5 балл другой (`score`)."""
-    evidence = match.evidence if match else []
+    """Новость с причинами M3, первой стоит самая весомая: по ней пользователь судит о связи. `match` пуст, если
+    признаков профиля в новости нет. Сомнения указываются, только если порядок задает балл M3: в поиске и в M5 балл
+    другой (`score`)."""
+    weights = Weights()
+    evidence = sorted(match.evidence if match else [], reverse=True,
+                      key=lambda e: getattr(weights, e.kind) * (weights.title_bonus if e.in_title else 1))
     why = [{"reason": _reason(e), "quote": e.fragments[0], "fact": _fact_key(e)} for e in evidence]
     if score is None:
         return _news(item, match.score, why, {e.kind for e in evidence}, match.doubts)

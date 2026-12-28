@@ -1,4 +1,4 @@
-// Форма профиля: компания из реестра (?inn=), имеющаяся компания (?id=) или пустая форма.
+// Форма профиля: компания из реестра (?inn=), из Википедии (?article=), имеющаяся компания (?id=) или пустая форма.
 import {$, api, esc, send} from "./common.js";
 
 const GROUPS = {products: ["Продукция", "Что компания производит, продает или делает."],
@@ -7,7 +7,7 @@ const GROUPS = {products: ["Продукция", "Что компания про
                 customers: ["Покупатели", "Кто у нее покупает."],
                 suppliers: ["Поставщики", "У кого закупает."],
                 competitors: ["Конкуренты", "Новости о каких компаниях тоже важны."]};
-const params = new URLSearchParams(location.search);
+const params = new URLSearchParams(location.search), isNew = params.has("inn") || params.has("article");
 const USER = "user", INDUSTRY = "industry", USUAL = "типично для отрасли";
 const split = text => text.split(",").map(part => part.trim()).filter(Boolean);
 let known = {article: "", site: ""};                  // статья Википедии и сайт новой компании
@@ -33,11 +33,13 @@ async function open() {
     if (page) known.article = decodeURIComponent(page).replaceAll("_", " ");
     return body.profile;
   }
-  if (!params.has("inn")) return {id: "new", okved: "", topics: [], sources: []};
-  $("note").textContent = "Загружаю сведения из реестра ФНС…";
-  const {ok, body} = await api("/api/draft/" + encodeURIComponent(params.get("inn")));
+  if (!isNew) return {id: "new", okved: "", topics: [], sources: []};
+  $("note").textContent = params.has("inn") ? "Загружаю сведения из реестра ФНС…" : "Читаю статью в Википедии…";
+  const {ok, body} = await api(params.has("inn") ? "/api/draft/" + encodeURIComponent(params.get("inn"))
+    : "/api/draft?article=" + encodeURIComponent(params.get("article")));
   if (!ok) return fail(body.detail);
-  $("note").textContent = "Название и регион взяты из реестра ФНС. " + body.hint + " Темы, сырье, покупатели и поставщики " +
+  $("note").textContent = (params.has("inn") ? "Название и регион взяты из реестра ФНС. " : "") + body.hint +
+    " Темы, сырье, покупатели и поставщики " +
     (body.okved ? "подставлены по отрасли, проверьте их." : "подставятся по ней.");
   const {hint, article, site, ...draft} = body;
   known = {article, site};
@@ -197,7 +199,7 @@ async function check() {
   }
 }
 
-// накопленные при сборке профилей значения: лишнее пользователь убирает из списков
+// значения из сохраненных профилей: лишнее пользователь убирает из списков
 function addedValues() {
   const groups = Object.entries(GROUPS).filter(([group]) => options.added[group]?.length);
   $("added-field").hidden = !groups.length;
@@ -269,7 +271,6 @@ $("read").onclick = async () => {
   if (!added) return offer("В тексте не нашлось новых фактов.");
   const fresh = new Set(body.sources.map(source => source.id));
   profile.sources = [...profile.sources.filter(source => !fresh.has(source.id)), ...body.sources];
-  await loadOptions();                                // в списках появились значения с этого сайта
   pickers();
   sources();
   say(`Добавлено фактов: ${added}, отброшено: ${body.dropped} (нет в тексте, слишком общие или уже есть). ` +
@@ -306,6 +307,7 @@ async function readSite() {
     $("site").value = known.site;
     return $("read").click();
   }
+  if (!profile.inn) return $("read").click();         // сайт ищется по ИНН, без него модель читает статью
   say("Ищу сайт компании…");
   const {ok, body} = await api("/api/find-site?" + new URLSearchParams({name: profile.name, inn: profile.inn}));
   if ($("site").value) return;                        // пользователь уже указал адрес
@@ -324,7 +326,7 @@ async function loadOptions() {
   addedValues();
 }
 
-profile = await open();                               // сборка черновика тоже пополняет списки, поэтому они загружаются после
+profile = await open();
 if (profile) await loadOptions();
 if (profile) fill();
-if (profile && params.has("inn")) readSite();
+if (profile && isNew) readSite();

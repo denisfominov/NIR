@@ -66,6 +66,7 @@ def test_company_is_found_among_namesakes():
     rows = {"a": [{**row, "i": "7712040126", "c": 'АО "СТАНКОЗАВОД"', "e": "2020"},
                   {**row, "i": "7718560636", "c": 'ООО "СТАНКОЗАВОД"'}],
             "b": [{**row, "i": "7708004767", "c": 'ПАО "СТАНКОЗАВОД"'},
+                  {**row, "i": "7702060116", "c": 'ПАО "СОВКОМФЛОТ"'},     # по запросу «ПАО S7» ЕГРЮЛ дает любые ПАО
                   {**row, "i": "0000000000", "c": 'ПАО "СТАНКОЗАВОД"'}]}
 
     def answer(request):
@@ -456,15 +457,20 @@ def test_unconfirmed_facts_weigh_less(client):  # noqa: F811
     assert not any(map(feed.guess_weights, load.load_profiles().values()))    # эксперимента это не касается
 
 
-def test_new_values_from_site_appear_in_ready_lists(client, monkeypatch):  # noqa: F811
+def test_values_of_a_saved_profile_appear_in_ready_lists(client, monkeypatch):  # noqa: F811
     def fact(value):
         return {"value": value, "source": "site", "terms": [value]}
     facts = {"products": [fact("Лазерные резаки"), fact("станок")], "inputs": [fact("эпоксидная смола")],
              "markets": [fact("частные мастерские")], "customers": [fact("о" * 61)], "suppliers": []}
     monkeypatch.setattr(draft, "read_site", lambda *question: (facts, 0))
     body = {"name": "Стан", "site": "stan.example", "text": "о компании"}
-    for _ in range(2):                                 # повторное чтение сайта повторов в списке не дает
-        assert client.post("/api/site", json=body).status_code == 200
+    assert client.post("/api/site", json=body).status_code == 200
+    added = client.get("/api/options").json()["added"]
+    assert not any(added.values())                     # черновик еще никто не проверил
+    company = client.get("/api/company/fert").json()["profile"]
+    for _ in range(2):                                 # повторное сохранение повторов в списке не дает
+        ready_made = {**company, **facts, "sources": [*company["sources"], draft.site_source("stan.example")]}
+        assert client.put("/api/company/fert", json=ready_made).status_code == 200
     added = client.get("/api/options").json()["added"]
     assert {group: [one["value"] for one in found] for group, found in added.items()} == {
         "products": ["Лазерные резаки"], "inputs": ["эпоксидная смола"], "markets": ["частные мастерские"],
