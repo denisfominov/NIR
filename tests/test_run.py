@@ -10,6 +10,7 @@ from backend.eval import judge, m5, report, run, sensitivity, speed
 from backend.eval.labels import add_to_label_file, read_rows, set_label
 from backend.eval.slice import load_set
 from backend.match import learned
+from backend.match.bm25 import by_bm25
 from backend.news.store import connect, regroup, save_items
 from backend.service import feed, feedback, training
 
@@ -147,6 +148,14 @@ def test_evaluate_skips_feeds_without_relevant_news():
     ranked = {"a": {"m": ["x", "y"]}, "b": {"m": ["z"]}, "c": {"m": ["w"]}}
     table = report.evaluate(ranked, {"a": {"x": 3}, "c": {"w": 0}})
     assert table["m"]["feeds"] == ["a"] and table["m"]["nDCG@10"] == [1.0]
+
+
+def test_other_gains_change_only_the_weight_of_grades():
+    runs = {"methods": {("a", "2026-12-18"): {"M1 BM25": ["x", "y"], "M4 связи LLM": ["y", "x"]}}}
+    text = report.format_gains(runs, {("a", "2026-12-18"): {"x": 1, "y": 3}})
+    assert "| M1 BM25 | 0.710 | 1.000 |" in text                      # выигрыш 1 и 7, потом 1 и 1 (в таблице 0.797)
+    assert "| M4 связи LLM | 1.000 | 1.000 |" in text
+    assert "| разность M4 связи LLM и M1 BM25 | +0.290" in text and "M3 профиль" not in text
 
 
 def test_two_weeks_give_two_feeds_with_their_own_news(setup):
@@ -348,9 +357,13 @@ def test_sensitivity_reuses_evidence_and_keeps_the_base_order(setup, monkeypatch
     assert reweighted()(COMPANY, items, end) == run.by_profile()(COMPANY, items, end)
     # без веса имени новость о компании опускается ниже новости о ее продукте
     assert reweighted(sensitivity.Weights(name=0.1))(COMPANY, items, end) == ["n2", "n1"]
+    # BM25 с обычными параметрами – тот же M1, а перебор не меняет общий индекс слов
+    assert sensitivity.lexical(k1=2.5, b=0)(COMPANY, items, end)
+    assert sensitivity.lexical()(COMPANY, items, end) == by_bm25(COMPANY, items, end)
     (root / "results").mkdir(exist_ok=True)
     text = sensitivity.analyse("dev", db).read_text(encoding="utf-8")
     assert "| базовые веса |" in text and "случайных наборов: 2" in text and "Глубина M4" not in text
+    assert "| k1 | b = 0 |" in text and "С множителем свежести" in text
 
 
 def test_sensitivity_of_model_reuses_its_links(setup, monkeypatch):

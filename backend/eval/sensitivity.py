@@ -1,4 +1,5 @@
-"""Чувствительность к параметрам: сохраняется ли вывод при других весах, полураспаде и глубине M4, без проверки цитат.
+"""Чувствительность к параметрам: сохраняется ли вывод при других весах, полураспаде и глубине M4, без проверки цитат,
+и не занижен ли бейзлайн BM25.
 
     uv run python -m backend.eval.sensitivity
 
@@ -17,15 +18,17 @@ from statistics import median, quantiles
 from backend.eval import metrics, report, run
 from backend.eval.slice import load_set
 from backend.llm.client import OffClient, make_client
-from backend.match.bm25 import by_bm25
+from backend.match.bm25 import by_bm25, index_of, profile_query
 from backend.match.links import LinkRanker, link_score
 from backend.match.score import KINDS, Weights, freshness, rank
+from backend.match.tags import news_text
 
 NAMES = {"name": "вес имени", "term": "вес фразы профиля", "topic": "вес темы", "industry": "вес отрасли",
          "geo": "вес географии", "title_bonus": "множитель заголовка", "doubt": "множитель сомнения",
          "half_life_hours": "полураспад, ч"}
 DEPTHS = (5, 10, 20, 30)
 RANDOM_SETS = 200
+K1, B = (0.5, 1.0, 1.5, 2.0, 2.5), (0.0, 0.25, 0.5, 0.75, 1.0)
 BM25, QUERY = "M1 BM25", "запрос мониторинга"
 ALL = 100_000                                             # лента целиком
 
@@ -71,6 +74,30 @@ class Reweighted:
                      for news_id, found, doubts, time in self.found[company.id, now]}
             return sorted(balls, key=balls.get, reverse=True)[:k]       # при равном балле порядок прежний: по времени
         return method
+
+
+def lexical(k1: float = 1.5, b: float = 0.75, half_life: float | None = None) -> run.Method:
+    """BM25 с другими параметрами, а с `half_life` – еще и со свежестью, как у M3."""
+    def method(company, items, now, k=10):
+        index, query = index_of(tuple(news_text(item) for item in items)), profile_query(company)
+        usual, (index.k1, index.b) = (index.k1, index.b), (k1, b)              # индекс слов один на все варианты
+        balls = [index.score(query, i) * freshness(item["published_at"], now, half_life)
+                 for i, item in enumerate(items)]
+        index.k1, index.b = usual
+        order = sorted(((ball, item["published_at"], item["id"]) for ball, item in zip(balls, items)), reverse=True)
+        return [news_id for ball, _, news_id in order[:k] if ball > 0]
+    return method
+
+
+def format_lexical(items, start, end, judged) -> list[str]:
+    """nDCG@10 BM25 при всех сочетаниях `K1` и `B`."""
+    methods, fresh = {f"{k1:g} {b:g}": lexical(k1, b) for k1 in K1 for b in B}, "со свежестью"
+    methods[fresh] = lexical(half_life=Weights().half_life_hours)
+    table = scores(run.rankings(items, start, end, methods), judged)
+    return ["", "## Параметры BM25", "", "nDCG@10. В работе взяты обычные значения k1 = 1.5 и b = 0.75.", "",
+            "| k1 | " + " | ".join(f"b = {b:g}" for b in B) + " |", "|---" * (len(B) + 1) + "|",
+            *(f"| {k1:g} | " + " | ".join(f"{table[f'{k1:g} {b:g}'][0]:.3f}" for b in B) + " |" for k1 in K1), "",
+            f"С множителем свежести, как у M3: {table[fresh][0]:.3f}."]
 
 
 def by_rules(company, items, now) -> dict[str, tuple[list, int]]:
@@ -158,6 +185,7 @@ def analyse(name: str = "dev", db: Path | None = None, client=None) -> Path:
         for method in ("M4 базовые веса", *unchecked, "M3 базовые веса"):
             full, condensed, coverage = table[method]
             lines.append(f"| {method} | {full:.3f} | {condensed:.3f} | {coverage:.2f} |")
+    lines += format_lexical(items, start, end, judged)
     path = report.RESULTS / f"{name}-sensitivity.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path

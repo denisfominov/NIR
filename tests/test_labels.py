@@ -39,7 +39,7 @@ def test_missing_file_has_no_labels(tmp_path):
 def test_kappa_full_agreement_and_chance():
     assert cohen_kappa([0, 1, 2, 3], [0, 1, 2, 3]) == pytest.approx(1.0)
     assert cohen_kappa([2, 2], [2, 2]) == 1.0
-    # без весов: согласие 2 из 4, случайное 0,5 -> 0
+    # без весов: согласие 2 из 4, случайное 0,5, поэтому каппа 0
     assert cohen_kappa([0, 0, 1, 1], [0, 1, 0, 1], quadratic=False) == pytest.approx(0.0)
 
 

@@ -144,6 +144,26 @@ def format_versus(table: dict[str, dict], method: str = LLM_METHOD) -> str:
             f"{'; '.join(parts)}.\n\n")
 
 
+def format_gains(runs: dict, judged: dict) -> str:
+    """nDCG@10 при другой форме выигрыша: 2^оценка − 1, где важная новость весит втрое или всемеро больше фоновой, и
+    1 за любую оценку от 1. Показывает, зависит ли порядок методов от шкалы."""
+    forms = {"2^оценка − 1": lambda grade: 2 ** grade - 1, "1 за любую оценку от 1": lambda grade: min(grade, 1)}
+    values = {}
+    for form, gain in forms.items():
+        changed = {feed: {news_id: gain(grade) for news_id, grade in known.items()} for feed, known in judged.items()}
+        values[form] = {method: per_company(row["nDCG@10"], row["feeds"])
+                        for method, row in evaluate(runs["methods"], changed).items()}
+    lines = [f"| Метод | {' | '.join(forms)} |", "|---" * (len(forms) + 1) + "|"]
+    lines += [f"| {method} | {' | '.join(f'{_mean(found[method]):.3f}' for found in values.values())} |"
+              for method in next(iter(values.values()))]
+    for method, other in ((REFERENCE, "M1 BM25"), (LLM_METHOD, REFERENCE), (LLM_METHOD, "M1 BM25")):
+        if all(name in found and found[name] for found in values.values() for name in (method, other)):
+            versus = [metrics.paired_bootstrap_difference(found[method], found[other]) for found in values.values()]
+            lines.append(f"| разность {method} и {other} | "
+                         + " | ".join("{:+.3f} ({:+.3f}…{:+.3f})".format(*found) for found in versus) + " |")
+    return "\n".join(lines)
+
+
 def format_ablation(runs: dict, judged: dict) -> str:
     """Варианты каждого метода сравниваются с самим методом: варианты M3 с M3, варианты M4 с M4, варианты M5 с M5."""
     tables = []
@@ -296,6 +316,7 @@ def write(name: str) -> Path:
             f"каждой недели ({week_ends}). Лент «компания × неделя» в оценке: {feeds}, исключено лент без "
             f"релевантных новостей: {empty}. {format_importance(judged, runs['named'])} {format_gaps(manifest)}\n\n"
             f"{format_table(table)}\n\n{format_versus(table)}{detectable(name, table)}"
+            f"## Другая форма выигрыша в nDCG@10\n\n{format_gains(runs, judged)}\n\n"
             f"## Абляция\n\n{format_ablation(runs, judged)}\n\n"
             f"## Компании, которых называют часто и редко\n\n"
             f"{format_groups(table, {cid: len(ids) for cid, ids in runs['named'].items()})}\n\n"
