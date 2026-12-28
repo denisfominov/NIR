@@ -11,7 +11,7 @@ const ABOUT = {
   impact: `<b>Что новость даст компании.</b> Языковая модель подробнее читает первые 20 новостей ленты «По профилю»,
     до 1500 знаков каждой статьи, и продумывает последствия: на чем компания заработает, на чем потеряет, при каком
     условии и когда. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
-  learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на ваших отметках
+  learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на отметках
     «полезно», «средне», «неважно».`,
   search: `Сервис ищет новости, где есть все слова запроса в любой форме. Выше те, что лучше подходят к запросу и связаны
     с профилем компании. Чтобы получить ответ, а не список, задайте вопрос и закончите его знаком «?».`,
@@ -28,10 +28,14 @@ const LEVELS = {company: "Названа компания", business: "Прод�
 const STEPS = ["связь слабая", "фон: прогнозы, обзоры и чужие рынки", "дойдет до компании через ее рынок или правила",
                "касается самой компании, ее продукции или партнеров"];
 const GRADES = {useful: "полезно", medium: "средне", useless: "неважно"};
+// почему новость неважна: от причины зависит, веса каких фактов меняет отметка (backend/service/reasons.py)
+const REASONS = {sense: "слово в другом смысле", general: "слишком общая", market: "не наш рынок или регион",
+                 known: "уже известно"};
 const TERMS = {"сразу": "Скажется сразу", "месяцы": "Скажется за месяцы", "годы": "Скажется за годы"};
 const PAGE = 20;
+const PERIODS = {24: "сутки", 168: "неделю", 720: "месяц", 2160: "три месяца"};   // часы и название периода
 
-const state = {method: "profile", hours: "72", order: "score", level: "", mark: "", fact: "", type: ""};
+const state = {method: "profile", hours: "168", order: "score", level: "", mark: "", fact: "", type: ""};
 // разборы влияния, сообщения о них и новости, разбор которых попросил пользователь. Ключ – «компания/новость»
 const impacts = {}, notes = {}, asked = new Set();
 const key = n => `${$("company").value}/${n.id}`;
@@ -58,6 +62,12 @@ function press(id, value) {
   const button = $(id).querySelector(`button[data-v="${value}"]`);
   if (button) state[id] = value;
   $(id).querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.v === state[id]));
+}
+// период из ссылки, для которого нет кнопки, например hours=72: кнопка добавляется
+const linked = Number(params.get("hours"));
+if (linked > 0 && !PERIODS[linked]) {
+  PERIODS[linked] = linked % 24 ? linked + " ч" : linked / 24 + " дн.";
+  $("hours").insertAdjacentHTML("beforeend", `<button data-v="${linked}">${PERIODS[linked]}</button>`);
 }
 for (const id of ["method", "hours", "order"]) {
   press(id, params.get(id));
@@ -175,6 +185,7 @@ async function load() {
   $("summary").textContent = "";
   const say = html => { $("progress").innerHTML = html; };
   say("Загружаю новости…");
+  if (state.method === "learned" && !searched) showMarks();
   const get = () => api(`/api/feed/${company}?${query}`);
   let answer = await get(), lost = 0, tried = false;
   // долгий расчет идет на сервере в фоне. Если сервер перезапускают, страница минуту ждет его и продолжает
@@ -372,21 +383,22 @@ function render() {
   // в спокойный день прямых новостей может не быть, и первые места занимают общие темы: об этом лучше сказать сразу
   const quiet = list.length && !filtered && !searched && !items.partial && !items.some(n =>
     !n.unrelated && (n.level === "company" || n.level === "business"));
-  const week = state.hours === "168" ? "" : '<button class="link" data-hours="168">Показать за неделю</button>';
+  const longer = Object.keys(PERIODS).find(hours => Number(hours) > Number(state.hours));
+  const more = longer ? `<button class="link" data-hours="${longer}">Показать за ${PERIODS[longer]}</button>` : "";
   const which = n => plural(n, "которой", "которых", "которых").split(" ")[1];
   const several = n => plural(n, "новость", "новости", "новостей");
   const hidden = {[MARKET]: n => plural(n, "биржевая сводка", "биржевые сводки", "биржевых сводок"),
     [UNRELATED]: n => several(n) + `, в ${which(n)} модель не нашла связи с компанией`,
     [HARMLESS]: n => several(n) + `, в ${which(n)} модель не нашла последствий для компании`};
   draw([quiet ? `<p class="more">Сервис не нашел за этот период новостей, в которых названы компания, ее
-    продукция или рынки. Ниже новости ее отрасли и общих тем, важных среди них может не быть. ${week}</p>` : "",
+    продукция или рынки. Ниже новости ее отрасли и общих тем, важных среди них может не быть. ${more}</p>` : "",
     items.loose ? `<p class="more">Новостей, где есть все слова запроса, за этот период нет. Ниже те, где есть часть
-    слов. ${week}</p>` : "",
+    слов. ${more}</p>` : "",
     ...rows.slice(0, limit).map(row => row.id ? news(row) : `<div class="more">
       <button class="link" data-topic="${esc(row.topic)}">Еще ${hidden[row.topic]?.(row.hidden)
         ?? `${several(row.hidden)} по теме «${esc(names[row.topic])}»`}</button></div>`),
     rows.length > limit ? '<div class="more"><button data-topic="">Показать еще</button></div>' : "",
-    rows.length ? "" : `<p class="more">${empty} ${searched ? week : ""}</p>`].filter(Boolean));
+    rows.length ? "" : `<p class="more">${empty} ${more}</p>`].filter(Boolean));
   overview();
 }
 
@@ -425,6 +437,7 @@ function reply({running, error, points, missing}) {
 // События стоят раньше прогнозов и заявлений, дальше порядок по тому, насколько прямо новость касается компании
 function overview() {
   if (items.answer) return $("overview").innerHTML = reply(items.answer);
+  if (state.method === "learned" && !searched) return;      // здесь разбор отметок, его рисует showMarks
   const read = state.method === "impact" && !searched ? items.filter(n => impact(n) && !n.market && !n.unrelated) : [];
   const kind = name => read.filter(n => impact(n).kind === name).length;
   const list = (side, title) => {
@@ -497,7 +510,9 @@ function news(n) {
       <div class="actions">${found || notes[key(n)] || waiting.has(n.id) ? ""
         : '<button class="link ask">Разобрать влияние</button>'}
         <span class="grade">Отметить: ${Object.entries(GRADES).map(([grade, title]) => `<button
-          class="${n.grade === grade ? "on" : ""}" data-grade="${grade}">${title}</button>`).join("")}</span></div>
+          class="${n.grade === grade ? "on" : ""}" data-grade="${grade}">${title}</button>`).join("")}</span>${n.grade !== "useless" ? "" : `<span class="grade">Почему:
+        ${Object.entries(REASONS).map(([reason, title]) => `<button class="${n.reason === reason ? "on" : ""}"
+          data-reason="${reason}">${title}</button>`).join("")}</span>`}</div>
     </div>
     <div class="why">${found ? verdict(found) : ""}<b>${LEVELS[n.level]}</b><ul>${n.why.map(reason).join("")}</ul>
       ${step ? `<p class="note">Ответ модели: ${step}.</p>` : ""}${n.doubts.map(doubt =>
@@ -527,13 +542,14 @@ $("feed").onauxclick = event => {
 
 $("feed").onclick = event => {
   $("feed").onauxclick(event);
-  const button = event.target.closest("button"), {topic, grade, hours} = button?.dataset ?? {};
+  const button = event.target.closest("button"), {topic, grade, reason, hours} = button?.dataset ?? {};
   if (hours) return press("hours", hours), load();
   if (topic) unfolded.add(topic);
   else if (topic === "") limit += PAGE;
   if (topic !== undefined) return refresh();
   const n = items.find(item => item.id === button?.closest(".news").dataset.id);
-  if (n) grade ? mark(n, grade) : ask(n);
+  if (n) grade ? mark(n, n.grade === grade ? "" : grade)      // повторное нажатие снимает отметку и причину
+    : reason ? mark(n, n.grade, n.reason === reason ? "" : reason) : ask(n);
 };
 
 // ответ сохраняется под той компанией, для которой его просили: пока модель читает, компанию могут сменить
@@ -550,14 +566,30 @@ async function ask(n) {
   return ok;
 }
 
-async function mark(n, grade) {
-  const next = n.grade === grade ? "" : grade;  // повторное нажатие снимает отметку
-  const {ok, body} = await api("/api/feedback", send({company_id: $("company").value, news_id: n.id, grade: next,
+async function mark(n, grade, reason = "") {
+  const {ok, body} = await api("/api/feedback", send({company_id: $("company").value, news_id: n.id, grade, reason,
     facts: n.why.map(w => w.fact).filter(fact => fact !== "query"), hours: Number(state.hours), at: feedAt}));
   if (!ok) { alert("Отметка не сохранилась. " + body.detail); return; }
-  [n.grade, weights, stale] = [next, body.weights, !searched && state.method !== "learned"];
+  [n.grade, n.reason, weights, stale] = [grade, reason, body.weights, !searched && state.method !== "learned"];
   refresh();
-  if (state.method === "learned") { await status(); about(); }
+  if (state.method === "learned") { await status(); about(); showMarks(); }
+}
+
+// разбор отметок компании в режиме «По отметкам»: что привел каждый факт и почему новость получила оценку
+async function showMarks() {
+  const company = $("company").value, {ok, body} = await api(`/api/feedback/${company}`);
+  if (company !== $("company").value || state.method !== "learned" || searched) return;
+  if (!ok || !body.marks.length) return $("overview").innerHTML = "";
+  const told = ({useful, medium, useless}) => [[useful, "полезно"], [medium, "средне"], [useless, "неважно"]]
+    .filter(([count]) => count).map(([count, title]) => `${title} ${count}`).join(", ");
+  const facts = body.facts.filter(f => f.advice || f.grades.useless);
+  $("overview").innerHTML = `<details class="marks" open><summary>Разбор отметок: ${body.marks.length}</summary>
+    ${facts.length ? `<h3>Какие новости приводят факты профиля</h3><ul>${facts.map(f => `<li>${esc(short(f.name))}: ${
+      told(f.grades)}${f.advice ? `. <b>Факт ${esc(f.advice)}.</b>` : ""}</li>`).join("")}</ul>
+      <p><a href="company.html?id=${esc(company)}">Изменить профиль</a></p>` : ""}
+    <h3>Почему новость получила оценку</h3><p class="note">Там, где причина не указана, это предположение
+      сервиса. Назвать ее можно под новостью, отмеченной «неважно».</p><ul>${body.marks.map(m => `<li>${esc(m.title)} – <b>${GRADES[m.grade]}</b>.
+      ${m.reason ? `Вы указали причину: ${esc(body.reasons[m.reason])}. ` : ""}<span class="note">${esc(m.why)}</span></li>`).join("")}</ul></details>`;
 }
 
 async function clearMarks() {
@@ -569,7 +601,7 @@ async function clearMarks() {
 digestActions({
   news: () => shown.filter(n => n.grade !== "useless"), impact, ask, request: () => last,
   title: () => ({company: $("company").selectedOptions[0].text, period: (searched ? `Поиск «${searched}»` : "Лента") +
-    ` за ${{24: "сутки", 72: "3 дня", 168: "неделю"}[state.hours]} на ${time(feedAt)}`}),
+    ` за ${PERIODS[state.hours]} на ${time(feedAt)}`}),
 });
 
 // обучение идет на сервере в фоне до полуминуты, страница ждет и сообщает результат
@@ -598,6 +630,9 @@ async function status() {
     + (old && collected ? `С тех пор сборщик не запускался, лента на текущий момент неполная.
       <button class="link" id="then">Показать на момент сбора</button> ` : "")
     + (!moment() && collected > Date.parse(feedAt) ? '<button class="link" id="again">Обновить ленту</button> ' : "")
+    + (body.dense_from && Date.parse(body.dense_from) > (moment() ? new Date($("at").value) : Date.now())
+      - state.hours * 3.6e6 + 864e5 ? `Новости собираются подряд с ${new Date(body.dense_from).toLocaleDateString("ru",
+        {day: "numeric", month: "long"})}, за более ранние дни в базе есть только отдельные записи. ` : "")
     + (body.model ? "" : "Языковая модель недоступна: проверка новостей и разбор влияния не работают.");
 }
 $("status").onclick = event => {

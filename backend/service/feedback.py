@@ -25,6 +25,8 @@ from backend.config import get_settings
 
 GRADES = {"useful": 1.0, "medium": 0.5, "useless": 0.0}
 PRIOR = 3          # на каждом факте как будто уже стоят три отметки «средне», поэтому одна отметка меняет вес немного
+# какие факты меняет отметка с названной причиной. Уже известная новость была по делу, веса она не меняет
+BLAME = {"sense": ("term", "rival", "name"), "general": ("topic", "industry"), "market": ("geo", "term"), "known": ()}
 MIGRATIONS = ["""CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT, grade TEXT, facts TEXT, at TEXT,
             hours INTEGER, created_at TEXT, PRIMARY KEY (company_id, news_id))""",
               # готовые значения формы профиля, см. ready.py. `key` – значение в начальной форме
@@ -35,7 +37,9 @@ MIGRATIONS = ["""CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT
               # журнал показов, см. shown.py
               """CREATE TABLE shown (company_id TEXT, news_id TEXT, action TEXT, method TEXT, at TEXT, hours INTEGER,
             place INTEGER, score REAL, context REAL, version TEXT, created_at TEXT,
-            PRIMARY KEY (company_id, news_id, action, method, at))"""]
+            PRIMARY KEY (company_id, news_id, action, method, at))""",
+              # почему новость неважна, см. reasons.py
+              "ALTER TABLE marks ADD COLUMN reason TEXT NOT NULL DEFAULT ''"]
 
 
 def connect(path=None) -> sqlite3.Connection:
@@ -44,15 +48,17 @@ def connect(path=None) -> sqlite3.Connection:
     return conn
 
 
-def save(conn, company_id: str, news_id: str, grade: str, facts: list[str], at: datetime, hours: int, same=()) -> None:
+def save(conn, company_id: str, news_id: str, grade: str, facts: list[str], at: datetime, hours: int, same=(),
+         reason: str = "") -> None:
     """Новая отметка заменяет прежнюю, в том числе поставленную на повтор новости (`same`), пустая снимает ее."""
     with conn:
         conn.executemany("DELETE FROM marks WHERE company_id = ? AND news_id = ?",
                          [(company_id, other) for other in {news_id, *same}])
         if grade:
-            conn.execute("INSERT INTO marks VALUES (?, ?, ?, ?, ?, ?, ?)",
+            conn.execute("INSERT INTO marks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                          (company_id, news_id, grade, json.dumps(sorted(set(facts)), ensure_ascii=False),
-                          at.isoformat(), hours, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                          at.isoformat(), hours, datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                          reason if grade == "useless" else ""))
 
 
 def clear(conn, company_id: str) -> None:
@@ -68,12 +74,20 @@ def marks(conn, company_id: str = "") -> list[sqlite3.Row]:
                         (company_id,)).fetchall()
 
 
+def blamed(facts: list[str], reason: str) -> list[str]:
+    """Факты, к которым относится отметка. Без причины или если названной причине ни один не подходит – все."""
+    if reason not in BLAME:
+        return facts
+    found = [fact for fact in facts if fact.split(":")[0] in BLAME[reason]]
+    return found or (facts if BLAME[reason] else [])
+
+
 def fact_weights(conn, company_id: str) -> dict[str, float]:
     """Множители к весам фактов профиля: 1 – отметок нет или они средние, ближе к 2 – новости по факту полезны,
     ближе к 0 – неважны. Это удвоенное сглаженное среднее отметок факта."""
     grades = defaultdict(list)
     for row in marks(conn, company_id):
-        for fact in json.loads(row["facts"]):
+        for fact in blamed(json.loads(row["facts"]), row["reason"]):
             grades[fact].append(GRADES[row["grade"]])
     return {fact: 2 * (PRIOR * GRADES["medium"] + sum(found)) / (PRIOR + len(found))
             for fact, found in grades.items()}

@@ -55,6 +55,8 @@ def feedback_data(db: Path | None = None, embedder=None) -> tuple[np.ndarray, np
     with closing(connect(db)) as conn, closing(feedback.connect()) as saved:
         feeds: dict[tuple, dict[str, str]] = {}
         for row in feedback.marks(saved):
+            if row["reason"] == "known":                     # новость по делу, просто ее уже видели
+                continue
             grades = feeds.setdefault((row["company_id"], row["at"], row["hours"]), {})
             grades.update(dict.fromkeys(members(conn, row["news_id"]), row["grade"]))
         for (cid, moment, hours), grades in feeds.items():

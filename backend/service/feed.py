@@ -31,6 +31,7 @@ from backend.service import check, feedback, meaning, training
 # уровень связи по самому прямому признаку
 LEVELS = {"name": "company", "term": "business"}
 LONGEST = 200              # больше новостей страница не просит
+AGED = 2 / 3               # за какую часть периода новость теряет половину балла: 48 часов в ленте за трое суток
 GUESS = 0.5                # вес типичного для отрасли факта, который пользователь не подтвердил
 NEAR = 1.0                 # балл новости, найденной по смыслу: половина веса фразы профиля
 NOTICED = 1.0              # такая новость показывается, если модель видит связь не слабее этой
@@ -59,6 +60,12 @@ SAID = re.compile(r"\b(заяви|рассказа|прокомментиров�
 COMMON, SHARE = 3, 0.6
 FILLER = set("в во и на с со о об от до из к ко за по у для не что как а но или же это при под его их быть свой "
              "который еще более год россия российский рф".split())
+
+
+def aged(hours: int) -> Weights:
+    """Веса M3 для ленты за `hours` часов. За двое суток новость теряет половину балла, как в эксперименте, а в длинной
+    ленте медленнее: иначе новость месячной давности не поднялась бы выше сегодняшней, какой бы важной ни была."""
+    return Weights(half_life_hours=max(Weights().half_life_hours, hours * AGED))
 
 
 def plain(text: str) -> str:
@@ -174,12 +181,12 @@ def _matched(item, match, score: float | None = None) -> dict:
     return _news(item, score, why, {e.kind for e in evidence})
 
 
-def by_profile(company, items, now: datetime, job=None) -> list[dict]:
+def by_profile(company, items, now: datetime, job=None, weights: Weights = Weights()) -> list[dict]:
     by_id = {item["id"]: item for item in items}
-    return [_matched(by_id[match.news_id], match) for match in rank(company, items, now, k=len(items))]
+    return [_matched(by_id[match.news_id], match) for match in rank(company, items, now, len(items), weights)]
 
 
-def by_meaning(company, items, now: datetime, words: list[dict]) -> list[dict]:
+def by_meaning(company, items, now: datetime, words: list[dict], weights: Weights = Weights()) -> list[dict]:
     """Близкие к фактам профиля новости, которых нет среди первых `DEPTH` найденных по словам (`words`). У части из них
     слова профиля тоже есть, но дали слишком мало баллов: тогда причины дополняются, а балл берется больший. У остальных
     цитировать нечего."""
@@ -187,7 +194,7 @@ def by_meaning(company, items, now: datetime, words: list[dict]) -> list[dict]:
     found = []
     for news_id, fact in meaning.near(company, items, {entry["id"] for entry in words[:DEPTH]}).items():
         item, reason = by_id[news_id], {"reason": fact, "quote": "", "fact": f"term:{fact}"}
-        entry = _news(item, NEAR * freshness(item["published_at"], now, Weights().half_life_hours), [reason], {"term"})
+        entry = _news(item, NEAR * freshness(item["published_at"], now, weights.half_life_hours), [reason], {"term"})
         if other := worded.get(news_id):
             new = entry["why"] if reason["fact"] not in {why["fact"] for why in other["why"]} else []
             level = other["level"] if other["level"] == "company" else entry["level"]
@@ -196,15 +203,16 @@ def by_meaning(company, items, now: datetime, words: list[dict]) -> list[dict]:
     return found
 
 
-def by_query(company, items, now: datetime, query: str, any_word: int = 0) -> list[dict]:
+def by_query(company, items, now: datetime, query: str, any_word: int = 0,
+             weights: Weights = Weights()) -> list[dict]:
     """Новости, найденные по словам. Балл – совпадение с запросом, умноженное на свежесть и на (1 + сумма весов
     признаков M3): из новостей, одинаково подходящих к запросу, выше та, что связана с компанией. С `any_word`
     берется столько новостей, где есть хотя бы одно слово запроса."""
     found = search(items, query, any_word)
-    matches = {match.news_id: match for match in rank(company, [item for item, *_ in found], now, k=len(found))}
+    matches = {match.news_id: match for match in rank(company, [item for item, *_ in found], now, len(found), weights)}
     news = []
     for item, similarity, sentence in found:
-        match, fresh = matches.get(item["id"]), freshness(item["published_at"], now, Weights().half_life_hours)
+        match, fresh = matches.get(item["id"]), freshness(item["published_at"], now, weights.half_life_hours)
         entry = _matched(item, match, similarity * (fresh + (match.score if match else 0.0)))
         entry["why"].insert(0, {"reason": "слова запроса", "quote": sentence[:200], "fact": "query"})
         news.append(entry)
@@ -215,11 +223,11 @@ def is_question(query: str) -> bool:
     return query.rstrip().endswith("?")
 
 
-def by_question(company, items, now: datetime, question: str) -> list[dict]:
+def by_question(company, items, now: datetime, question: str, weights: Weights = Weights()) -> list[dict]:
     """Новости, по которым модель ответит на вопрос. Вопрос редко повторяет слова новостей, поэтому складываются места
     новости в трех списках: по словам вопроса, по близости к нему и по профилю компании (reciprocal rank fusion)."""
     by_id = {item["id"]: item for item in items}
-    matches = {match.news_id: match for match in rank(company, items, now, k=len(items))}
+    matches = {match.news_id: match for match in rank(company, items, now, len(items), weights)}
     words = {item["id"]: sentence for item, _, sentence in search(items, question, any_word=FUSED)}
     scores: Counter = Counter()
     for order in (words, meaning.closest([question], items, FUSED), matches):
@@ -233,7 +241,7 @@ def by_question(company, items, now: datetime, question: str) -> list[dict]:
     return news
 
 
-def by_learned(company, items, now: datetime, job) -> list[dict]:
+def by_learned(company, items, now: datetime, job, weights: Weights = Weights()) -> list[dict]:
     """Порядок по M5, причины те же, что у M3: признаки модели – это признаки M3, BM25 и близость векторов."""
     if not items:
         return []
@@ -245,7 +253,7 @@ def by_learned(company, items, now: datetime, job) -> list[dict]:
             embedder.embed(texts[start:start + dense.BATCH])
             job.step(len(texts[start:start + dense.BATCH]))
     scores = model.predict_proba(learned.features(company, items, now, embedder))[:, 1]
-    matches = {match.news_id: match for match in rank(company, items, now, k=len(items))}
+    matches = {match.news_id: match for match in rank(company, items, now, len(items), weights)}
     order = sorted(range(len(items)), key=lambda i: (-scores[i], items[i]["id"]))[:LONGEST]
     return [_matched(items[i], matches.get(items[i]["id"]), float(scores[i])) for i in order]
 
@@ -298,15 +306,15 @@ def build(company, method: str, now: datetime, hours: int, query: str = "", job=
     """Все новости ленты по порядку на момент `now`. Он возвращается вместе с новостями: по нему отметка пользователя
     запоминает, какое окно новостей было на экране. Новости со словами-исключениями находит только поиск. `loose` –
     всех слов запроса нет ни в одной новости, показаны новости с частью слов."""
-    items, loose = window(company, now, hours, exclude=not query), False
+    items, loose, weights = window(company, now, hours, exclude=not query), False, aged(hours)
     if query:
-        news = (by_question if is_question(query) else by_query)(company, items, now, query)
+        news = (by_question if is_question(query) else by_query)(company, items, now, query, weights=weights)
         if not news and not is_question(query):
-            news = by_query(company, items, now, query, LOOSE)
+            news = by_query(company, items, now, query, LOOSE, weights)
             loose = bool(news)
     else:
-        news = METHODS[method](company, items, now, job)
-    near = [] if query or method != "profile" else by_meaning(company, items, now, news)
+        news = METHODS[method](company, items, now, job, weights)
+    near = [] if query or method != "profile" else by_meaning(company, items, now, news, weights)
     return {"at": now.isoformat(), "found": len(news), "news": news, "near": near, "loose": loose}
 
 
@@ -421,12 +429,14 @@ def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> 
         news, near, first = candidates(found, both if taught else {}, depth if company else 0)
         grades = {}                                       # главная запись группы повторов со временем может смениться
         for mark in feedback.marks(saved, company_id):
-            grades.update(dict.fromkeys(members(conn, mark["news_id"]), mark["grade"]))
+            grades.update(dict.fromkeys(members(conn, mark["news_id"]), (mark["grade"], mark["reason"])))
         scores = check.scores(conn, company, first) if first else {}
         unread = [news_id for news_id in first if news_id not in scores]
-        for news_id in set(scores) & {news_id for news_id, grade in grades.items() if grade != "useless"}:
+        for news_id in set(scores) & {news_id for news_id, (grade, _) in grades.items() if grade != "useless"}:
             scores[news_id] = max(scores[news_id], NEUTRAL)     # пользователь видит связь, которой не нашла модель
-        news = [{**n, "grade": grades.get(n["id"], "")} for n in arrange(news, near, first, scores, taught)[:k]]
+        news = arrange(news, near, first, scores, taught)[:k]
+        for n in news:
+            n["grade"], n["reason"] = grades.get(n["id"], ("", ""))
         _add_outlets(conn, news, found["at"])
     return {"at": found["at"], "found": found["found"], "news": news, "weights": weights, "first": first,
             "unread": unread, "loose": found.get("loose", False)}

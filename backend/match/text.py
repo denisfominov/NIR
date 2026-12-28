@@ -64,7 +64,7 @@ def looks_proper(text: str, start: int, end: int) -> bool:
     return bool(before) and (before[-1] in QUOTES or before[-1] not in ".!?:\n")
 
 
-@lru_cache(maxsize=40_000)
+@lru_cache(maxsize=150_000)
 def lemmas(text: str) -> tuple[str, ...]:
     """Начальные формы слов текста. Результат запоминается: одну новость проверяют на признаки многих компаний."""
     return tuple(lemma(word) for word in words(text))

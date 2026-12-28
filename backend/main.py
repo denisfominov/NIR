@@ -12,7 +12,7 @@ import json
 import threading
 import time
 from contextlib import asynccontextmanager, closing
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -29,21 +29,37 @@ from backend.match import context, impact
 from backend.news import fulltext, translate
 from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
-from backend.service import ahead, check, companies, digest, feed, feedback, icons, jobs, shown, training, whereabouts
+from backend.service import (
+    ahead,
+    check,
+    companies,
+    digest,
+    feed,
+    feedback,
+    icons,
+    jobs,
+    reasons,
+    shown,
+    training,
+    whereabouts,
+)
 from backend.service.companies import company_or_404
 
 PAGES = Path(__file__).parent / "service" / "page"
+LONGEST = 24 * 90           # часов: самый длинный период ленты, три месяца
+DENSE = 100                 # записей за день: если их меньше, сборщик в этот день не работал
 FRESH = 600                # секунд: лента «на сейчас» в M5 считается заново не чаще, чем собираются новости
 KEEP, MOST = 30, 8         # сколько секунд хранить собранную ленту и сколько лент
 KEPT: dict[tuple, tuple[float, dict]] = {}
 
 
 def _warm_up() -> None:
-    """Строит одну ленту, чтобы новости за три дня уже были разобраны на слова. Иначе первый пользователь после
-    запуска сервера ждал бы ленту около пяти секунд."""
+    """Строит ленты одной компании, чтобы новости уже были разобраны на слова. Иначе первый пользователь после запуска
+    сервера ждал бы ленту за месяц больше двадцати секунд."""
     company = next(iter(store.profiles().values()), None)
     if company is not None:
-        feed.build(company, "profile", _moment(None), hours=72)
+        for hours in (ahead.HOURS, LONGEST):
+            feed.build(company, "profile", _moment(None), hours)
 
 
 @asynccontextmanager
@@ -94,19 +110,32 @@ def _model_available() -> bool:
     return bool({settings.llm_model, f"{settings.llm_model}:latest"} & names)
 
 
+def _dense_from(conn) -> str:
+    """Первый день, с которого новости собираются подряд. За более ранние дни в базе есть только отдельные записи."""
+    start = (datetime.now(timezone.utc) - timedelta(hours=LONGEST)).date().isoformat()
+    counts = dict(conn.execute("SELECT substr(COALESCE(published_at, fetched_at), 1, 10) AS day, COUNT(*) "
+                               "FROM news_items WHERE COALESCE(published_at, fetched_at) >= ? GROUP BY day", (start,)))
+    day = max(counts, default="")
+    while day and counts.get(before := (date.fromisoformat(day) - timedelta(days=1)).isoformat(), 0) >= DENSE:
+        day = before
+    return day
+
+
 @app.get("/api/health")
 def health():
     """Состояние сервиса: когда последний раз собирались новости, сколько их за сутки, доступна ли языковая модель и
-    занята ли она лентами пользователя, сколько отметок поставлено и сколько из них M5 еще не учла (`untaught`)."""
+    занята ли она лентами пользователя, сколько отметок поставлено и сколько из них M5 еще не учла (`untaught`),
+    с какого дня новости собраны подряд (`dense_from`)."""
     with closing(connect()) as conn:
         last = conn.execute("SELECT MAX(finished_at) FROM collect_runs WHERE sources_ok > 0").fetchone()[0]
         day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
         fresh = conn.execute("SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM news_items "
                              "WHERE COALESCE(published_at, fetched_at) >= ?", (day,)).fetchone()[0]
+        dense = _dense_from(conn)
     with closing(feedback.connect()) as saved:
         marks = feedback.marks(saved)
-    return {"status": "ok", "last_collected": last, "news_last_day": fresh, "model": _model_available(),
-            "busy": jobs.busy(), "marks": len(marks), "untaught": training.untaught(marks)}
+    return {"status": "ok", "last_collected": last, "news_last_day": fresh, "dense_from": dense,
+            "model": _model_available(), "busy": jobs.busy(), "marks": len(marks), "untaught": training.untaught(marks)}
 
 
 @app.get("/api/sources")
@@ -155,7 +184,7 @@ def new_in_feed(company_id: str, since: datetime):
 
 
 @app.get("/api/feed/{company_id}")
-def company_feed(company_id: str, method: str = "profile", hours: int = Query(72, ge=1, le=24 * 14),
+def company_feed(company_id: str, method: str = "profile", hours: int = Query(ahead.HOURS, ge=1, le=LONGEST),
                  k: int = Query(20, ge=1, le=feed.LONGEST), at: datetime | None = None,
                  q: str = Query("", max_length=200)):
     """Лента за `hours` часов до `at` (по умолчанию до текущего момента). С `q` – поиск по словам за тот же период,
@@ -267,21 +296,34 @@ class Mark(BaseModel):
     grade: Literal["useful", "medium", "useless", ""]
     facts: list[str] = Field([], max_length=100)
     at: datetime | None = None
-    hours: int = Field(72, ge=1, le=24 * 14)
+    hours: int = Field(ahead.HOURS, ge=1, le=LONGEST)
+    reason: Literal["sense", "general", "market", "known", ""] = ""
 
 
 @app.post("/api/feedback")
 def save_mark(body: Mark):
     """Отметка «полезно», «средне» или «неважно», пустая строка снимает ее. `facts` – факты профиля, по которым новость
-    попала в ленту, `at` и `hours` – сама лента. В ответе – веса фактов с учетом новой отметки."""
+    попала в ленту, `at` и `hours` – сама лента, `reason` – почему новость неважна. В ответе – веса фактов с учетом
+    новой отметки."""
     company_or_404(body.company_id)
     with closing(connect()) as conn:
         same = members(conn, body.news_id)
     if not same:
         raise HTTPException(404, "нет такой новости")
     with closing(feedback.connect()) as saved:
-        feedback.save(saved, body.company_id, body.news_id, body.grade, body.facts, _moment(body.at), body.hours, same)
+        feedback.save(saved, body.company_id, body.news_id, body.grade, body.facts, _moment(body.at), body.hours, same,
+                      body.reason)
         return {"weights": feedback.fact_weights(saved, body.company_id)}
+
+
+@app.get("/api/feedback/{company_id}")
+def explain_marks(company_id: str):
+    """Разбор отметок компании: почему новость получила оценку и какие новости приводит каждый факт профиля."""
+    company = company_or_404(company_id)
+    with closing(connect()) as conn, closing(feedback.connect()) as saved:
+        found = reasons.analyse(company, conn, saved)
+    marks = [{**mark, "title": feed.plain(mark["title"]), "why": feed.plain(mark["why"])} for mark in found["marks"]]
+    return {"marks": marks, "facts": found["facts"], "reasons": reasons.REASONS}
 
 
 @app.delete("/api/feedback/{company_id}")

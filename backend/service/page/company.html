@@ -26,12 +26,15 @@
     сменятся вместе с ней.</span></div>
   <div class="field"><label for="description">Описание</label><textarea id="description" rows="3"></textarea>
     <span class="note">Одно-два предложения. Их видит языковая модель, когда читает новости.</span></div>
-  <div class="field"><label for="site">Сайт</label><div class="search">
-      <input id="site" maxlength="200" placeholder="company.ru">
+  <div class="field"><label for="site">Сайт и страницы о компании</label><div class="search">
+      <input id="site" maxlength="600" placeholder="company.ru, другой адрес">
       <button type="button" id="read">Дополнить из источников</button></div>
-    <span class="note" id="site-note">Языковая модель прочитает до четырех страниц сайта, статью в Википедии и годовой
-    отчет, если они есть, и предложит факты. Факты, которых нет в тексте, сервис отбросит. Занимает несколько минут.</span>
-    <textarea id="text" rows="6" maxlength="20000" aria-label="Текст о компании с сайта" hidden></textarea></div>
+    <span class="note" id="site-note">Языковая модель прочитает до шести страниц сайта, статью в Википедии, годовой отчет и
+    новости за три месяца, в заголовках которых названа компания, и предложит факты. Через запятую можно добавить еще два
+    адреса: каталог, карточку на отраслевом портале, статью о компании. Факты, которых нет в тексте, сервис отбросит.
+    Занимает несколько минут.</span>
+    <textarea id="text" rows="6" maxlength="20000" aria-label="Текст о компании с сайта" hidden></textarea>
+    <ul class="note" id="read-sources"></ul></div>
   <div class="field"><label for="report">Годовой отчет</label><input type="file" id="report" accept="application/pdf">
     <span class="note" id="report-note">Файл PDF, если он есть. Сервис выберет страницы о продукции, сырье, покупателях и
     рынках, модель прочитает их вместе с сайтом. Сам файл не сохраняется.</span></div>

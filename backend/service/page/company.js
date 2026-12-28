@@ -193,8 +193,8 @@ async function check() {
     row.cells[2].textContent = !terms.length ? "укажите слова для поиска"
       : common.length ? `слишком общее, в поиске не участвует: ${common.join(", ")}`
       : (guessed(row) ? "типично для отрасли, " : {checko: "по данным Чекко, ", site: "с сайта, ", wiki: "из Википедии, ",
-          report: "из отчета, "}[
-          read(row).source] ?? "") +
+          report: "из отчета, ", news: "из новостей, "}[
+          read(row).source.replace(/\d$/, "")] ?? "") +
         (count ? `новостей: ${count}` : "пока не встречалось");
   }
 }
@@ -241,12 +241,13 @@ $("read").onclick = async () => {
     say(reason + " Откройте сайт в браузере, скопируйте текст о компании, вставьте его ниже и нажмите кнопку еще раз.");
   };
   const name = $("name").value.trim(), site = $("site").value.trim(), text = $("text").value.trim();
-  if (!name || !site && !known.article && !report.text) return say("Укажите название и сайт.");
+  if (!name) return say("Укажите название компании.");
   $("read").disabled = true;
-  say(`Модель читает ${[report.text && "отчет", site && "сайт", known.article && "статью в Википедии"]
+  say(`Модель читает ${[report.text && "отчет", site && "сайт", known.article && "статью в Википедии", "новости о компании"]
     .filter(Boolean).join(", ")}, это занимает ` +
       "несколько минут…");
   const {ok, status, body} = await api("/api/site", send({name, site, text, article: known.article,
+    aliases: split($("aliases").value).slice(0, 50),
     report: report.text, report_title: report.title, known: Object.keys(GROUPS).flatMap(rows)
       .filter(row => !guessed(row)).map(read).flatMap(fact => [fact.value, ...fact.terms]).slice(0, 500)}));
   $("read").disabled = false;
@@ -268,13 +269,17 @@ $("read").onclick = async () => {
     profile.chosen[id].push(...fresh);
     added += fresh.length;
   }
+  $("read-sources").innerHTML = body.read.map(({name, url, facts, problem}) => `<li>${esc(name)}${
+    url ? " " + esc(new URL(url).hostname) : ""}: ${problem ? esc(problem) : facts ? "фактов " + facts
+    : "новых фактов нет"}</li>`).join("");
   if (!added) return offer("В тексте не нашлось новых фактов.");
   const fresh = new Set(body.sources.map(source => source.id));
   profile.sources = [...profile.sources.filter(source => !fresh.has(source.id)), ...body.sources];
   pickers();
   sources();
   say(`Добавлено фактов: ${added}, отброшено: ${body.dropped} (нет в тексте, слишком общие или уже есть). ` +
-    "Просмотрите их и уберите лишнее: непроверенные факты приводят в ленту чужие новости." + (site && body.problem ? " Сайт не прочитан: " + body.problem : ""));
+    "Просмотрите их и уберите лишнее: непроверенные факты приводят в ленту чужие новости.");
+  if (body.problem) $("text").hidden = false;           // сайт закрыт для программ: текст с него можно вставить
   check();
 };
 

@@ -146,3 +146,8 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
   .facts tr { display: flex; flex-wrap: wrap; padding-bottom: 8px; }
   .facts th, .facts td:nth-child(-n+2) { width: 100%; padding-right: 0; }
 }
+#read-sources:empty { display: none; }
+.marks summary { cursor: pointer; font-weight: bold; }
+.marks h3 { font-size: 15px; margin: 12px 0 4px; }
+.marks ul { margin: 0; padding-left: 18px; max-width: 78ch; }
+.marks li { margin-bottom: 4px; }

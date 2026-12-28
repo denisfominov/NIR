@@ -24,7 +24,7 @@ from backend.service import check, feed, feedback, jobs, meaning
 
 PAUSE = 30                 # секунд между проверками, не появились ли новости
 DAYS, MOST = 7, 5          # чьи ленты разбирать: открытые за последнюю неделю, не больше пяти компаний
-HOURS = 72                 # период ленты, которую не открывали
+HOURS = 168                # период ленты, которую не открывали: на странице по умолчанию неделя
 
 
 def opened(company_id: str, hours: int) -> None:

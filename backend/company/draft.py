@@ -9,6 +9,7 @@
 """
 
 import ipaddress
+import re
 import socket
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -36,9 +37,9 @@ OFFER = ("produk", "produc", "catalog", "katalog", "uslug", "servic")           
 CONTACTS = ("kontakt", "contact", "rekvizit")
 AREAS = {"азия", "европа", "африка", "америка", "евразия", "океания", "снг", "мир", "зарубежье"}
 TYPICAL = ("/company/", "/about/", "/o-kompanii/")    # если меню рисует скрипт и ссылок в странице нет
-PAGES = 4                                             # страниц сайта вместе с главной
+PAGES = 6                                             # страниц сайта вместе с главной
 PAGE_CHARS = 5000                                     # из одной страницы, чтобы каталог не вытеснил остальное
-SITE_CHARS = 10_000
+SITE_CHARS = 15_000
 PART = 5000                                           # столько текста помещается в один запрос к модели
 PAGE_BYTES = 3_000_000
 
@@ -99,9 +100,20 @@ def _page(http: httpx.Client, url: str) -> tuple[str, str]:
     raise SiteError("Сайт слишком много раз перенаправляет запрос.")
 
 
-def _links(html: str, url: str, words: tuple[str, ...]) -> list[str]:
+def _menu(html: str, url: str) -> set[str]:
+    """Адреса, на которые ссылается страница."""
+    return {urljoin(url, str(link)).partition("#")[0] for link in trafilatura.load_html(html).xpath("//a/@href")}
+
+
+def _map(http: httpx.Client, url: str) -> set[str]:
+    """Адреса из карты сайта: они нужны, если меню рисует скрипт и ссылок в странице нет."""
+    with suppress(httpx.HTTPError, SiteError):
+        return set(re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", _page(http, urljoin(url, "/sitemap.xml"))[0]))
+    return set()
+
+
+def _links(found: set[str], url: str, words: tuple[str, ...]) -> list[str]:
     """Страницы того же сайта, в адресе которых есть одно из слов, самые короткие адреса первыми."""
-    found = {urljoin(url, str(link)).partition("#")[0] for link in trafilatura.load_html(html).xpath("//a/@href")}
     return sorted((link for link in found if urlsplit(link).netloc == urlsplit(url).netloc
                    and any(word in urlsplit(link).path.lower() for word in words)), key=lambda link: (len(link), link))
 
@@ -125,7 +137,7 @@ def _checked(url: str, name: str, inn: str, http: httpx.Client) -> tuple[bool, s
         title = " ".join(trafilatura.load_html(html).xpath("//title//text()"))
         if inn in html:
             return True, url
-        for link in _links(html, url, CONTACTS + ABOUT)[:3]:
+        for link in _links(_menu(html, url), url, CONTACTS + ABOUT)[:3]:
             with suppress(httpx.HTTPError, SiteError):
                 if inn in _page(http, link)[0]:
                     return True, url
@@ -156,7 +168,10 @@ def site_text(url: str, http: httpx.Client | None = None) -> str:
     http = http or httpx.Client(headers=HEADERS, timeout=15)
     try:
         html, url = _home(http, url)
-        links = [*_links(html, url, ABOUT)[:1], *_links(html, url, OFFER)[:PAGES - 2]]
+        for listed in (_menu, lambda html, url: _map(http, url)):
+            found = listed(html, url)
+            if links := [*_links(found, url, ABOUT)[:1], *_links(found, url, OFFER)[:PAGES - 2]]:
+                break
     except httpx.HTTPStatusError as error:
         raise SiteError(f"Сайт не отдает страницы программам (код {error.response.status_code}).") from error
     except (httpx.HTTPError, AttributeError) as error:
@@ -194,11 +209,12 @@ def _phrases(fact: dict) -> list[str]:
     return [phrase for phrase in dict.fromkeys(phrases) if 2 < len(phrase) < 40]
 
 
-def read_site(client, name: str, text: str, source: str = "site") -> tuple[dict[str, list[dict]], int]:
+def read_site(client, name: str, text: str, source: str = "site",
+              said: str = "Текст сайта") -> tuple[dict[str, list[dict]], int]:
     """Факты из всего текста сайта или статьи: длинный текст модель читает по частям, повторы отбрасываются."""
     facts, dropped = {group: {} for group in GROUPS}, 0
     for start in range(0, len(text), PART):
-        found, wrong = _read_part(client, name, text[start:start + PART], source)
+        found, wrong = _read_part(client, name, text[start:start + PART], source, said)
         dropped += wrong
         for group in GROUPS:
             for fact in found[group]:
@@ -206,11 +222,11 @@ def read_site(client, name: str, text: str, source: str = "site") -> tuple[dict[
     return {group: list(found.values()) for group, found in facts.items()}, dropped
 
 
-def _read_part(client, name: str, text: str, source: str) -> tuple[dict[str, list[dict]], int]:
+def _read_part(client, name: str, text: str, source: str, said: str) -> tuple[dict[str, list[dict]], int]:
     """Факты с сайта, у которых в тексте есть цитата или само название факта, и сколько фактов отброшено. Из длинного
     перечисления модель цитирует начало и свой пункт, пропуская середину, такая цитата дословной не бывает."""
     answer = parse_json(client.chat([{"role": "system", "content": PROMPT.read_text(encoding="utf-8")},
-                                     {"role": "user", "content": f"Компания: {name}\n\nТекст сайта:\n{text}"}]))
+                                     {"role": "user", "content": f"Компания: {name}\n\n{said}:\n{text}"}]))
     page, found, dropped = normalize(text), {}, 0
     for group in GROUPS:
         facts = [fact for fact in answer.get(group) or [] if isinstance(fact, dict) and fact.get("value")]
@@ -234,7 +250,8 @@ def split_places(markets: list[dict]) -> tuple[list[dict], list[str], list[str]]
     return (rest, *(sorted({name for kind, name in places if kind == wanted}) for wanted in ("country", "region")))
 
 
-def site_source(url: str) -> dict:
-    """Запись для списка источников профиля: на нее ссылаются факты с сайта."""
-    return {"id": "site", "title": "Сайт компании", "url": url if "://" in url else f"https://{url}",
+def site_source(url: str, number: int = 0) -> dict:
+    """Запись для списка источников профиля: на нее ссылаются факты с сайта. `number` – какой это адрес по счету."""
+    kind, title = (f"site{number + 1}", "Страница о компании") if number else ("site", "Сайт компании")
+    return {"id": kind, "title": title, "url": url if "://" in url else f"https://{url}",
             "accessed": date.today().isoformat()}

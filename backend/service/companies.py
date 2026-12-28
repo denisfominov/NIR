@@ -7,12 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
+from itertools import chain
 
 from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from backend import factors, vocabulary
-from backend.company import catalog, checko, document, draft, registry, store, wiki
+from backend.company import catalog, checko, document, draft, press, registry, store, wiki
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
@@ -28,6 +29,8 @@ COMMON_FROM = 20           # новостей: в только что созда
 GENERAL = {"выручка", "прибыль", "убыток", "доход", "расход", "продажа", "цена", "спрос", "рынок", "акция",
            "отчетность", "компания", "бизнес", "производство", "товар", "услуга", "клиент", "поставка", "инвестиция",
            "сотрудник", "приложение", "сервис", "программа", "платформа", "сайт"}
+ADDRESSES = 3              # сайт компании и еще две страницы о ней
+MONTHS = timedelta(days=90)                           # за сколько дней читаются новости о самой компании
 FIELDS = {"name": "название", "okved": "ОКВЭД", "region": "регион", "operating_regions": "регионы",
           "countries": "страны", "topics": "темы", "sources": "источники", "inn": "ИНН"}
 
@@ -270,7 +273,8 @@ def typical_facts(okved: str = Query(max_length=12)):
 
 class Site(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    site: str = Field("", max_length=200)
+    aliases: list[str] = Field([], max_length=50)        # по ним ищутся новости о самой компании
+    site: str = Field("", max_length=600)                # адреса через запятую или пробел, первый – сайт компании
     article: str = Field("", max_length=200)             # название статьи Википедии о компании
     text: str = Field("", max_length=20_000)             # текст с сайта, если сам сервис открыть его не смог
     report: str = Field("", max_length=20_000)           # страницы годового отчета, их выбирает /api/document
@@ -288,36 +292,72 @@ def read_document(content: bytes = Body(media_type="application/pdf")):
     return {"text": text, "pages": pages, "total": total}
 
 
+def _news_about(names: list[str]) -> str:
+    now = datetime.now(timezone.utc)
+    with closing(connect()) as conn:
+        return press.about([name for name in names if name.strip()], load_window(conn, now - MONTHS, now))
+
+
+def _texts(body: Site) -> list[tuple[dict, str, str]]:
+    """Источники, из которых просили взять факты: запись для профиля, текст и почему его нет."""
+    found = []
+    if body.report.strip():
+        found.append((document.source(body.report_title), body.report.strip(), ""))
+    for number, site in enumerate(re.split(r"[\s,;]+", body.site.strip())[:ADDRESSES] if body.site.strip() else []):
+        source, text, problem = draft.site_source(site, number), "", ""
+        if not number and body.text.strip():                          # текст главного сайта пользователь вставил сам
+            text = body.text.strip()[:draft.SITE_CHARS]
+        else:
+            try:
+                text = draft.site_text(site)
+            except draft.SiteError as error:
+                problem = str(error)
+        found.append((source, text, problem))
+    if body.text.strip() and not body.site.strip():
+        found.append(({"id": "site", "title": "Текст о компании", "url": None, "accessed": date.today().isoformat()},
+                      body.text.strip()[:draft.SITE_CHARS], ""))
+    if body.article:
+        text = wiki.article(body.article)
+        found.append(({"id": wiki.SOURCE, "title": "Википедия"}, text, "" if text else "Статья не открылась."))
+    text = _news_about([body.name, *body.aliases])
+    return [*found, (press.source(), text, "" if text else "За три месяца в заголовках новостей компания не названа.")]
+
+
 @router.post("/api/site")
 def facts_from_site(body: Site):
-    """Факты для профиля из годового отчета, с сайта компании и из статьи Википедии, модель читает их несколько минут.
-    Слишком общие фразы убираются, а с ними и факты, которые больше не по чему искать. Если читать нечего, ответ 502."""
-    problem, text = "Укажите адрес сайта.", body.text.strip()[:draft.SITE_CHARS]
-    if not text and body.site.strip():
-        try:
-            text = draft.site_text(body.site)
-        except draft.SiteError as error:
-            problem = str(error)
-    texts = {document.SOURCE: body.report.strip(), "site": text,
-             wiki.SOURCE: wiki.article(body.article) if body.article else ""}
-    if not any(texts.values()):
-        raise HTTPException(502, problem)
+    """Факты для профиля из годового отчета, с сайта компании и других страниц о ней, из статьи Википедии и из новостей,
+    где компания названа. Модель читает их несколько минут. Слишком общие фразы убираются, а с ними и факты, которые
+    больше не по чему искать. `read` – что дал каждый источник или почему он не прочитан. Если читать нечего, ответ
+    502."""
+    texts = _texts(body)
+    problem = next((problem for source, _, problem in texts if problem and source["id"] == "site"), "")
+    if not any(text for _, text, _ in texts):
+        raise HTTPException(502, problem or "Укажите адрес сайта.")
     facts, dropped = {group: [] for group in FACT_GROUPS}, 0
     try:
-        for source, text in texts.items():
-            found, wrong = draft.read_site(make_client(max_tokens=2500, timeout=600), body.name, text, source)
+        for source, text, _ in texts:
+            said = press.SAID if source["id"] == press.SOURCE else "Текст сайта"
+            client = make_client(max_tokens=2500, timeout=600)
+            found, wrong = draft.read_site(client, body.name, text, source["id"], said)
             dropped += wrong
             for group in FACT_GROUPS:
                 facts[group] += found[group]
     except LLMUnavailable as error:
         raise HTTPException(503, str(error)) from error
+    places = {}                                          # страна или регион и источник, который назвал их первым
+    for fact in facts["markets"]:
+        for place in chain(*draft.split_places([fact])[1:]):
+            places.setdefault(place, fact["source"])
     facts["markets"], countries, regions = draft.split_places(facts["markets"])
     kept = drop_common(distinct(facts, body.known))
     dropped += sum(len(facts[group]) - len(kept[group]) for group in facts)
+    count = Counter([fact["source"] for found in kept.values() for fact in found] + list(places.values()))
     return {"facts": kept, "countries": countries, "operating_regions": regions, "dropped": dropped,
-            "sources": ([draft.site_source(body.site)] if texts["site"] and body.site.strip() else [])
-            + ([document.source(body.report_title)] if texts[document.SOURCE] else []),
-            "problem": "" if texts["site"] else problem}
+            "sources": [source for source, text, _ in texts if source["id"] != wiki.SOURCE and text
+                        and (count[source["id"]] or source["id"] != press.SOURCE)],
+            "read": [{"name": source["title"], "url": source.get("url") or "", "facts": count[source["id"]],
+                      "problem": problem} for source, _, problem in texts],
+            "problem": problem}
 
 
 class Ready(BaseModel):

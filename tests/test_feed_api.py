@@ -25,7 +25,7 @@ from backend.match.score import Evidence, Match
 from backend.news import collect
 from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
-from backend.service import ahead, check, feed, feedback, jobs, meaning, shown, training
+from backend.service import ahead, check, feed, feedback, jobs, meaning, reasons, shown, training
 
 COMPANY = CompanyProfile.model_validate({
     "id": "fert", "name": "Тестагро", "size": "large", "okved": "20.15", "region": "Москва",
@@ -550,10 +550,10 @@ def test_marks_change_news_found_by_meaning():
 def test_vectors_are_prepared_for_the_longest_opened_feed(client, monkeypatch):
     embedder = Embedder()
     monkeypatch.setattr(meaning, "_embedder", lambda: embedder)
-    add_news([("old", "TASS", "Старая новость", 100)])
-    assert ahead.index() == 3                             # обычный период – трое суток
-    ahead.opened("fert", 168)
-    assert ahead.index() == 1
+    add_news([("old", "TASS", "Старая новость", 300)])
+    assert ahead.index() == 3                             # обычный период – неделя
+    ahead.opened("fert", 720)
+    assert ahead.index() == 2
 
 
 def test_other_feeds_are_checked_after_opened_ones(client, monkeypatch):
@@ -564,9 +564,9 @@ def test_other_feeds_are_checked_after_opened_ones(client, monkeypatch):
     monkeypatch.setattr(ahead, "study_feed", lambda company, hours, _: done.append(("разбор", company.id, hours)))
     ahead.opened("other", 24)
     assert ahead.read_all(None, ahead.last_collected())
-    assert done == ["векторы", ("проверка", "other", 24), ("разбор", "other", 24), ("проверка", "fert", 72)]
+    assert done == ["векторы", ("проверка", "other", 24), ("разбор", "other", 24), ("проверка", "fert", 168)]
     done.clear()
-    assert not ahead.read_all(None, "прежний сбор") and ("проверка", "fert", 72) not in done
+    assert not ahead.read_all(None, "прежний сбор") and ("проверка", "fert", 168) not in done
 
 
 def test_unrelated_news_are_folded_after_the_model_reads_them(client, model):
@@ -896,3 +896,61 @@ def test_answer_may_name_only_the_day_of_the_news(text, shown):
 def test_question_without_the_model_is_a_search(client):
     body = client.get("/api/feed/fert", params={"q": "цены на удобрения?"}).json()
     assert "answer" not in body and body["news"][0]["id"] == "b"
+
+
+def test_long_feed_keeps_old_news_visible(client):
+    """В длинной ленте балл уменьшается медленнее, иначе старые новости различались бы только возрастом."""
+    assert "d" not in ids(client) and "d" in ids(client, hours=720)
+    assert feed.aged(24).half_life_hours == feed.aged(72).half_life_hours == 48
+    assert feed.aged(2160).half_life_hours == 1440
+    add_news([("old", "TASS", "Тестагро остановила завод", 24 * 60)])
+    news = client.get("/api/feed/fert", params={"hours": 2160}).json()["news"]
+    assert [n["id"] for n in news] == ["a", "b", "d", "old"] and news[-1]["score"] > 2       # при 48 часах был бы 0
+    assert client.get("/api/feed/fert", params={"hours": 2161}).status_code == 422
+
+
+def test_health_tells_since_when_news_are_collected(client, monkeypatch):
+    monkeypatch.setattr(main, "DENSE", 1)
+    add_news([(f"day{i}", "TASS", f"Запись номер {i}", 24 * i) for i in range(4)])
+    start = datetime.now(timezone.utc) - timedelta(days=3)
+    assert client.get("/api/health").json()["dense_from"] == start.date().isoformat()
+
+
+def test_reason_of_a_mark_decides_which_facts_lose_weight(client):
+    facts = ["term:x", "topic:y"]
+    body = {"company_id": "fert", "news_id": "b", "grade": "useless", "facts": facts}
+
+    def weights(reason):
+        return client.post("/api/feedback", json=body | {"reason": reason}).json()["weights"]
+
+    assert weights("") == {"term:x": 0.75, "topic:y": 0.75}
+    assert weights("sense") == {"term:x": 0.75} and weights("general") == {"topic:y": 0.75}
+    assert weights("known") == {}                                      # новость была по делу
+    assert [n["reason"] for n in client.get("/api/feed/fert").json()["news"]] == ["", "known"]
+    assert client.post("/api/feedback", json=body | {"grade": "useful", "reason": "sense"}).status_code == 200
+    assert client.get("/api/feedback/fert").json()["marks"][0]["reason"] == ""       # причина есть только у «неважно»
+
+
+def test_marks_are_explained(client):
+    fact = "term:фосфорные удобрения"
+    add_news([("b2", "TASS", "Фосфорные удобрения подешевели в Бразилии", 3)])
+    for news_id in ("b", "b2"):
+        mark(client, news_id, "useless", [fact])
+    mark(client, "a", "useful", ["name"])
+    found = client.get("/api/feedback/fert").json()
+    assert [m["id"] for m in found["marks"]][0] in ("a", "b2") and len(found["marks"]) == 3
+    first = found["facts"][0]
+    assert first["key"] == fact and first["grades"] == {"useful": 0, "medium": 0, "useless": 2}
+    assert "«фосфорные удобрения»" in first["advice"]
+    assert found["facts"][-1]["key"] == "name" and found["facts"][-1]["advice"] == ""      # одной отметки мало
+
+
+@pytest.mark.parametrize("facts, level, told", [
+    ({"topic:x": ("тема: ставка", "ставка", True)}, 2.0, "Связь только через общее"),
+    ({"term:x": ("станки", "станок", True)}, 0.01, "в другом смысле"),
+    ({"term:x": ("станки", "станок", False)}, 1.0, "только в тексте статьи"),
+    ({"term:x": ("станки", "станок", True)}, 1.0, "это фон"),
+    ({"term:x": ("станки", "станок", True)}, 2.5, "укажите причину"), ({}, None, "Слов профиля в новости нет")])
+def test_supposed_reason_of_useless_mark(facts, level, told):
+    facts = {key: {"name": name, "words": [word], "title": title} for key, (name, word, title) in facts.items()}
+    assert told in reasons.suppose("useless", facts, level)

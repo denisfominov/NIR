@@ -11,7 +11,7 @@ import httpx
 import pytest
 
 from backend import vocabulary
-from backend.company import catalog, checko, draft, load, registry, store
+from backend.company import catalog, checko, draft, load, press, registry, store
 from backend.config import get_settings
 from backend.service import companies, feed, ready
 from tests.test_feed_api import COMPANY, add_news, client, ids  # noqa: F401 – client подключается как фикстура
@@ -507,3 +507,52 @@ def test_profile_shows_when_it_was_checked(client):  # noqa: F811
     year_ago = time.time() - 365 * 24 * 3600
     os.utime(store.folder() / "fert.json", (year_ago, year_ago))
     assert client.get(path).json()["old"]
+
+
+def test_facts_come_from_news_and_every_source_is_reported(client, monkeypatch):  # noqa: F811
+    """Сайт закрыт для программ, вторая страница открылась, а «Тестагро» названа в заголовках двух новостей."""
+    def page(url):
+        if url == "zavod.example":
+            raise draft.SiteError("Сайт не отдает страницы программам (код 403).")
+        return "Компания продает карбамид, экспорт в Казахстан"
+
+    class Reader:
+        def chat(self, messages):
+            text = messages[1]["content"]
+            fact = "карбамид" if "карбамид" in text else "завод" if "Новости о компании:" in text else ""
+            return json.dumps({"products": [{"value": fact, "terms": [], "quote": fact}] if fact else [],
+                               "markets": [{"value": "Казахстан", "terms": [], "quote": "Казахстан"}]})
+    monkeypatch.setattr(draft, "site_text", page)
+    monkeypatch.setattr(companies, "make_client", lambda **settings: Reader())
+    found = client.post("/api/site", json={"name": "Тестагро", "site": "zavod.example, portal.example"}).json()
+    assert {fact["value"]: fact["source"] for fact in found["facts"]["products"]} == {"карбамид": "site2",
+                                                                                       "завод": "news"}
+    assert [(one["facts"], bool(one["problem"])) for one in found["read"]] == [(0, True), (2, False), (1, False)]
+    assert [source["id"] for source in found["sources"]] == ["site2", "news"] and "403" in found["problem"]
+    monkeypatch.setattr(registry, "record", lambda inn: RECORD)
+    body = profile_only(client.get(f"/api/draft/{RECORD.inn}").json())
+    body |= {
+        "products": [{key: fact[key] for key in ("value", "source", "terms")} for fact in found["facts"]["products"]],
+        "sources": body["sources"] + found["sources"]}
+    assert client.put(f"/api/company/{body['id']}", json=body).status_code == 200
+    saved = client.get(f"/api/company/{body['id']}").json()["profile"]
+    assert {fact["source"] for fact in saved["products"]} == {"site2", "news"}
+
+
+def test_only_news_naming_the_company_in_the_title_are_read():
+    news = [{"title": title, "summary": "Анонс", "body": "Статья " * 100, "published_at": at} for title, at in
+            (("Склад открыл «Магнит»", "2026-12-01"), ("Дешевый магнит на холодильник", "2026-12-02"),
+             ("Сеть «Магнит» растет", "2026-12-03"), ("Рынок еды", "2026-12-04"))]
+    text = press.about(["Магнит"], news).splitlines()
+    assert [line.split(".")[0] for line in text] == ["Сеть «Магнит» растет", "Склад открыл «Магнит»"]
+    assert max(map(len, text)) < press.START + 30
+
+
+def test_site_map_replaces_scripted_menu(monkeypatch):
+    monkeypatch.setattr(draft, "_check", lambda url: None)
+    pages = {"/": "<html><body><div></div></body></html>",
+             "/sitemap.xml": "<urlset><url><loc>https://zavod.example/ru/products/</loc></url></urlset>",
+             "/ru/products/": f"<html><body><article><p>{SITE}</p></article></body></html>"}
+    answer = http(lambda request: httpx.Response(200 if request.url.path in pages else 404,
+                                                 html=pages.get(request.url.path, "")))
+    assert "токарные станки" in draft.site_text("zavod.example", answer)
