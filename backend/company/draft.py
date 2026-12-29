@@ -21,7 +21,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 import trafilatura
 
-from backend import factors
+from backend import factors, vocabulary
 from backend.company import catalog, wiki
 from backend.company.registry import HEADERS, Record, tidy
 from backend.company.schema import USUAL
@@ -54,7 +54,7 @@ def from_registry(record: Record) -> dict:
     listed = [{"id": "registry", "title": "Реестр ФНС", "url": record.url, "accessed": date.today().isoformat()}] \
         if record.inn else []
     return {"id": f"inn-{record.inn}" if listed else "new", "name": tidy(record.title),
-            "aliases": [record.title.replace('"', "")] if listed else [], "inn": record.inn or None,
+            "aliases": [" ".join(record.title.replace('"', " ").split())] if listed else [], "inn": record.inn or None,
             "okved": record.okved, "region": record.region, "description": record.activity,
             "topics": [{"key": key, "reason": USUAL, "source": "registry" if listed else catalog.SOURCE}
                        for key in catalog.topics(record.okved)],
@@ -88,7 +88,7 @@ def _page(http: httpx.Client, url: str) -> tuple[str, str]:
         _check(url)
         with http.stream("GET", url) as response:
             if response.is_redirect:
-                url = urljoin(url, response.headers["location"])
+                url = urljoin(url, response.headers["location"]).replace(":443/", "/")
                 continue
             response.raise_for_status()
             content = b""
@@ -145,12 +145,21 @@ def _checked(url: str, name: str, inn: str, http: httpx.Client) -> tuple[bool, s
     return False, ""
 
 
-def find_site(name: str, inn: str, http: httpx.Client | None = None) -> tuple[str, bool]:
+def gone(url: str) -> bool:
+    """Адреса больше нет: в Викиданных остаются сайты, от которых компания отказалась."""
+    with suppress(SiteError):
+        _check(url)
+        return False
+    return True
+
+
+def find_site(name: str, inn: str, http: httpx.Client | None = None, old: str = "") -> tuple[str, bool]:
     """Сайт компании по названию и признак, что на нем указан ее ИНН. Без ИНН сайт – только предположение: lenta.ru
-    принадлежит не торговой сети."""
+    принадлежит не торговой сети. Вместо исчезнувшего адреса `old` проверяется и то же имя в других зонах."""
     http = http or httpx.Client(headers=HEADERS, timeout=6)
     with ThreadPoolExecutor(4) as pool:
-        found = list(pool.map(lambda url: _checked(url, name, inn, http), guess_sites(name)))
+        found = list(pool.map(lambda url: _checked(url, name, inn, http), dict.fromkeys(
+            [*guess_sites(name), *guess_sites(urlsplit(old).netloc.removeprefix("www.").rpartition(".")[0])])))
     sure, url = max(((sure, url) for sure, url in found if url), key=lambda one: one[0], default=(False, ""))
     return url, sure
 
@@ -206,7 +215,8 @@ def _phrases(fact: dict) -> list[str]:
         torn = _adjective(term) or 0 < len(rest) < len(own) and all(map(_adjective, rest))
         if " " in term or not torn:
             phrases.append(term)
-    return [phrase for phrase in dict.fromkeys(phrases) if 2 < len(phrase) < 40]
+    unique = {phrase.lower(): phrase for phrase in reversed(phrases)}          # «Индия» и «индия» – одна фраза
+    return [phrase for phrase in reversed(unique.values()) if 2 < len(phrase) < 40]
 
 
 def read_site(client, name: str, text: str, source: str = "site",
@@ -235,6 +245,12 @@ def _read_part(client, name: str, text: str, source: str, said: str) -> tuple[di
                         or PhraseMatcher({"value": [str(fact["value"])]}).find(text)]
         dropped += len(facts) - len(found[group])
     return found, dropped
+
+
+def is_place(value: str) -> bool:
+    """Страна или регион без уточнения: поставщик «Индия» нашел бы все новости об Индии."""
+    words = vocabulary.load()
+    return value.strip().upper() in words["countries"] or value.strip() in words["regions"]
 
 
 def split_places(markets: list[dict]) -> tuple[list[dict], list[str], list[str]]:

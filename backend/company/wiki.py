@@ -66,6 +66,14 @@ def bare(title: str) -> str:
     return re.sub(r"\s*\([^()]*\)$", "", title)
 
 
+def short(title: str) -> str:
+    """Название, как его пишут в новостях: «Группа «Самолет»» – «Самолет». Другие слова перед кавычками остаются: банк
+    «Санкт-Петербург» без слова «банк» стал бы городом."""
+    group = re.fullmatch(r"(?:группа(?: компаний)?|гк|компания|холдинг|концерн|корпорация)\s+«([^«»]+)»", bare(title),
+                         re.I)
+    return group[1] if group else bare(title)
+
+
 def _names(page: dict, name: str) -> bool:
     """Название компании есть в заголовке статьи или в первом предложении."""
     asked = words_of(name.lower().replace("ё", "е"))

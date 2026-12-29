@@ -23,7 +23,8 @@ export async function watch(company) {
 async function tell() {
   for (const company of Object.keys(localStorage).filter(key => key.startsWith(slot(""))).map(key => key.slice(7))) {
     const since = new URLSearchParams({since: localStorage.getItem(slot(company))});
-    const {ok, body} = await api(`/api/feed/${company}/new?${since}`);
+    const {ok, status, body} = await api(`/api/feed/${company}/new?${since}`);
+    if (status === 404) localStorage.removeItem(slot(company));   // компанию удалили
     if (!ok || !body.events.length || !watched(company)) continue;
     localStorage.setItem(slot(company), body.last);  // вторая открытая вкладка об этих новостях не повторит
     for (const n of body.events.slice(0, MOST)) {

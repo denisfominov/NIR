@@ -72,6 +72,18 @@ def test_fetches_only_needed_pages_once(tmp_path):
     assert fulltext.pending(conn) == []
 
 
+def test_line_under_many_articles_of_one_publisher_is_not_part_of_the_news(tmp_path):
+    conn, teaser = connect(tmp_path / "news.db"), "Роль учетных систем в работе российских магазинов"
+    save_items(conn, [raw(str(n), "kommersant", f"Новость {n}") for n in range(7)] + [raw("x", "vedomosti", "Другая")])
+    with conn:
+        conn.executemany("INSERT INTO bodies VALUES (?, 200, ?, '2026-12-18T12:00:00+00:00')",
+                         [(str(n), f"Текст {n}\n{teaser}\nАвторы") for n in range(5)])
+    lines = fulltext.repeated(conn, "kommersant")
+    assert lines == {teaser} and fulltext.repeated(conn, "vedomosti") == set()     # короткие строки остаются
+    assert fulltext.without(f"Свой текст\n{teaser}", lines) == "Свой текст"
+    assert fulltext.without(teaser, lines) == teaser
+
+
 def test_publisher_that_asks_for_pauses_gives_one_page_per_collection(tmp_path):
     conn = connect(tmp_path / "news.db")
     save_items(conn, [raw(i, "stroygaz", f"Новость {i}", url=f"https://stroygaz.ru/{i}") for i in "ab"] +

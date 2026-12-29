@@ -23,18 +23,18 @@ from backend.news.sources import origin
 PROMPT_VERSION = "context_v2"
 PROMPT = (Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md").read_text(encoding="utf-8")
 STEPS = "0123"
-CHARS = 300                # заголовок и начало новости: в глубине статьи чаще стоят случайные слова
+CHARS = 300                # заголовок и начало новости. Чтение всей новости порядка не улучшило (`results/whole.md`)
 DEPTH = 100                # сколько первых новостей M3 проверяет модель
 ALIEN = 0.02               # при меньшем балле событие считается посторонним
 NEUTRAL = 1.0              # балл новости, о которой модель не ответила
 
 
-def messages(company: CompanyProfile, item, prompt: str = PROMPT) -> list[dict]:
+def messages(company: CompanyProfile, item, prompt: str = PROMPT, text: str = "") -> list[dict]:
     facts = [fact.text for fact in profile_facts(company)]
     if company.competitors:                               # в профилях эксперимента их нет
         facts += [f"конкурент: {name}" for name in matcher_for(company).rivals(item)]
     user = "\n".join([f"Компания: {company.name}", company.description, *facts, "", f"Новость{origin(item)}:",
-                      news_text(item)[1][:CHARS]])
+                      text or news_text(item)[1][:CHARS]])
     return [{"role": "system", "content": prompt}, {"role": "user", "content": user}]
 
 

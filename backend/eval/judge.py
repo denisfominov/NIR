@@ -40,18 +40,19 @@ def load_news(conn: sqlite3.Connection, news_id: str) -> dict | None:
     return translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
 
 
-def messages(company, news: dict, week: str = "") -> list[dict]:
+def messages(company, news: dict, week: str = "", chars: int = BODY_CHARS) -> list[dict]:
     facts = "\n".join(fact.text for fact in profile_facts(company))
-    parts = [news.get("title", ""), news.get("summary", ""), (news.get("body") or "")[:BODY_CHARS]]
+    body = (news.get("full") if chars > BODY_CHARS else "") or news.get("body") or ""
+    parts = [news.get("title", ""), news.get("summary", ""), body[:chars]]
     text = "\n".join(dict.fromkeys(part for part in parts if part))
     user = (f"Компания: {company.name}\n{company.description}\n{facts}\n\n"
             f"Неделя: {week or 'не указана'}\nИсточник: {news.get('source', '')}\n\nНовость:\n{text}")
     return [{"role": "system", "content": PROMPT.read_text(encoding="utf-8")}, {"role": "user", "content": user}]
 
 
-def grade(client, company, news: dict, week: str = "") -> tuple[int | None, str]:
+def grade(client, company, news: dict, week: str = "", chars: int = BODY_CHARS) -> tuple[int | None, str]:
     """Оценка судьи и его пояснение. Ответ без оценки 0–3 – None."""
-    answer = parse_json(client.chat(messages(company, news, week)))
+    answer = parse_json(client.chat(messages(company, news, week, chars)))
     value = answer.get("grade")
     if isinstance(value, str) and value.strip().isdigit():
         value = int(value)

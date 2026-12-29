@@ -1,7 +1,8 @@
 """Держатся ли выводы без новостей РБК, к которым попал текст чужой статьи.
 
 До 25.12.2026 разбор ленты РБК брал вместо ссылки на новость последнюю ссылку «по теме», и страница скачивалась от
-другой статьи. Список таких новостей лежит в `data/labels/wrong-text.json`. Они убираются из сохраненных десяток и из
+другой статьи. Список таких новостей лежит в `data/labels/wrong-text.json`. До 26.12.2026 вместо статьи РБК бралась
+подпись к фотографии, эти новости перечислены в `photo-caption.json`. Те и другие убираются из сохраненных десяток и из
 разметки, метрики считаются теми же функциями, что в основных таблицах. Десятки становятся короче: одиннадцатых
 новостей в файлах нет. Модель и база новостей не нужны:
 
@@ -13,6 +14,7 @@ import json
 from backend.eval import metrics, report, service_check
 
 SAVED = report.LABELS / "wrong-text.json"
+CAPTIONS = SAVED.with_name("photo-caption.json")
 PAIRS = {"dev": [(report.LLM_METHOD, "M1 BM25"), (report.REFERENCE, "M1 BM25")],
          "test": [(report.LLM_METHOD, "M1 BM25"), (report.LLM_METHOD, report.REFERENCE), (report.REFERENCE, "M1 BM25")]}
 
@@ -48,10 +50,12 @@ def service(wrong: set[str]) -> list[str]:
 
 def write() -> str:
     wrong = {name: set(ids) for name, ids in json.loads(SAVED.read_text(encoding="utf-8")).items()}
+    captions = json.loads(CAPTIONS.read_text(encoding="utf-8"))
     lines = ["# Без новостей с чужим текстом", "", "| Новости | Что сравнивается | Убрано новостей | nDCG@10 первого | "
              "nDCG@10 второго | разность (95% интервал) | p |", "|---" * 7 + "|"]
     for name, ids in wrong.items():
-        for title, removed in (("все", set()), ("без чужих текстов", ids)):
+        for title, removed in (("все", set()), ("без чужих текстов", ids),
+                               ("без чужих текстов и подписей", ids | set(captions[name]))):
             for row in service(removed) if name == "service" else methods(name, removed):
                 pair, rest = row.split(" | ", 1)
                 days = "22–23.12" if name == "service" else name

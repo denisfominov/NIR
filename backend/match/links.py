@@ -35,6 +35,7 @@ PROMPT_VERSION = "links_v1"
 PROMPT = Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{PROMPT_VERSION}.md"
 MAX_NEWS_CHARS = 2500
 MIN_QUOTE_CHARS = 3
+PART = 4500                # знаков новости в одном запросе: вместе с профилем больше не поместится в 4096 токенов
 # сколько первых новостей M3 и BM25 читает модель. В сервисе до 24.12 было 20: треть времени при почти том же nDCG@10
 DEPTH, SERVICE_DEPTH = 30, 20
 
@@ -97,6 +98,23 @@ def news_text(item) -> tuple[str, str]:
     parts = [title, item.get("summary", ""), item.get("body", "")]
     text = "\n".join(dict.fromkeys(part for part in parts if part))
     return title, text[:MAX_NEWS_CHARS]
+
+
+def news_parts(item) -> list[str]:
+    """Вся новость до конца. Длинная статья делится по абзацам на части не больше `PART` знаков, каждая начинается с
+    заголовка: сервер модели молча отбрасывает то, что в запрос не помещается."""
+    title, full = item.get("title", ""), item.get("full") or item.get("body", "")
+    text = "\n".join(dict.fromkeys(part for part in (title, item.get("summary", ""), full) if part))
+    if len(text) <= PART:
+        return [text]
+    parts, size = [""], PART - len(title) - 1
+    for line in text.removeprefix(title).strip().splitlines():
+        for start in range(0, len(line), size):
+            piece = line[start:start + size]
+            if parts[-1] and len(parts[-1]) + len(piece) >= size:
+                parts.append("")
+            parts[-1] += ("\n" if parts[-1] else "") + piece
+    return [f"{title}\n{part}" for part in parts]
 
 
 def messages(company: CompanyProfile, item) -> list[dict]:

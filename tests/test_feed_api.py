@@ -69,7 +69,7 @@ def ids(client, **params):
 
 
 def test_companies_and_pages(client):
-    assert client.get("/api/companies").json() == [{"id": "fert", "name": "Тестагро", "inn": None,
+    assert client.get("/api/companies").json() == [{"id": "fert", "name": "Тестагро", "inn": None, "aliases": [],
                                                    "industry": "Химия, фармацевтика и медицина"}]
     for page in ("/", "/feed.html", "/company.html", "/help.html"):
         response = client.get(page)

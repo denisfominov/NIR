@@ -8,7 +8,7 @@ if (!ok) $("companies").textContent = companies.detail;
 function show() {
   const asked = $("q").value.trim().toLowerCase(), groups = {};
   for (const c of ok ? companies : [])
-    if (`${c.name} ${c.inn}`.toLowerCase().includes(asked)) (groups[c.industry || "Отрасль не указана"] ??= []).push(c);
+    if ([c.name, c.inn ?? "", ...c.aliases].some(name => name.toLowerCase().includes(asked))) (groups[c.industry || "Отрасль не указана"] ??= []).push(c);
   $("companies").innerHTML = Object.keys(groups).sort().map(industry => `<tr><th>${esc(industry)}</th><td>` +
     groups[industry].map(c => `<a href="feed.html?company=${esc(c.id)}">${esc(c.name)}</a>`).join(" ") +
     "</td></tr>").join("");
@@ -46,7 +46,7 @@ $("search").onsubmit = async event => {
   $("note").textContent = !ok ? body.detail : (some
     ? "Выберите компанию: сервис соберет профиль, вы сможете его поправить. Если нужной нет, введите ИНН."
     : "Ничего не нашлось. Проверьте название или введите ИНН.") +
-    (body.complete ? "" : " Один из источников сейчас не отвечает, в списке могут быть не все компании. Повторите позже.");
+    (!ok || body.complete ? "" : " Один из источников сейчас не отвечает, в списке могут быть не все компании. Повторите позже.");
   $("found").hidden = !some;
   if (!some) return;
   const link = (one, draft) => one.company ? "feed.html?company=" + esc(one.company)      // уже есть в сервисе

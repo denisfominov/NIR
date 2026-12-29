@@ -285,7 +285,8 @@ $("read").onclick = async () => {
 
 $("form").onsubmit = async event => {
   event.preventDefault();
-  const {chosen, picked, ...saved} = profile;
+  const {chosen, picked, ...saved} = profile, button = $("form").querySelector("button.main");
+  button.disabled = true;                             // второе нажатие создало бы вторую такую же компанию
   const reasons = Object.fromEntries(profile.topics.filter(t => !picked.has(t.key)).map(topic => [topic.key, topic]));
   const {ok, body} = await api("/api/company/" + profile.id, send({...saved, ...chosen,
     name: $("name").value.trim(), aliases: split($("aliases").value), okved: $("okved").value,
@@ -294,6 +295,7 @@ $("form").onsubmit = async event => {
       reason: usual.includes(key) && !picked.has(key) ? USUAL : "указано пользователем"}),
     ...Object.fromEntries(Object.keys(GROUPS).map(group => [group, rows(group).map(read)]))}, "PUT"));
   changed = !ok;
+  button.disabled = ok;
   if (ok) location.href = "feed.html?company=" + body.id;
   else $("problem").textContent = body.detail;
 };
@@ -308,13 +310,13 @@ $("remove").onclick = async () => {
 
 // сайт новой компании сервис ищет сам. Если на нем есть ИНН компании, сразу читает, иначе адрес проверяет пользователь
 async function readSite() {
-  if (known.site) {                                   // официальный сайт из Викиданных
-    $("site").value = known.site;
+  if (!profile.inn) {                                 // сайт ищется по ИНН, без него остаются Викиданные и статья
+    $("site").value = known.site ?? "";
     return $("read").click();
   }
-  if (!profile.inn) return $("read").click();         // сайт ищется по ИНН, без него модель читает статью
   say("Ищу сайт компании…");
-  const {ok, body} = await api("/api/find-site?" + new URLSearchParams({name: profile.name, inn: profile.inn}));
+  const {ok, body} = await api("/api/find-site?" + new URLSearchParams({name: profile.name, inn: profile.inn,
+    known: known.site ?? ""}));
   if ($("site").value) return;                        // пользователь уже указал адрес
   if (!ok || !body.site) {
     if (known.article) return $("read").click();

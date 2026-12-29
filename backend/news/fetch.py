@@ -52,7 +52,8 @@ def parse_feed(source, content, fetched_at):
         # у РБК после своей ссылки идут ссылки «по теме», и feedparser берет последнюю из них. Верная стоит и в pdalink
         url = entry.get("pdalink") or entry.get("link")
         title = entry.get("title", "")
-        body = entry["content"][0].get("value", "") if entry.get("content") else ""
+        # у РБК статья лежит в своем поле, а в общем для лент `content` – подпись к фотографии
+        body = entry.get("rbc_news_full-text") or (entry["content"][0].get("value", "") if entry.get("content") else "")
         items.append({
             "id": hashlib.sha1((url or title).encode("utf-8")).hexdigest()[:16],
             "source_id": source["id"],

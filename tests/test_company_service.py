@@ -119,8 +119,8 @@ def test_draft_can_be_saved_and_gives_news(client, monkeypatch):  # noqa: F811
     found = profile_only(client.get(f"/api/draft/{RECORD.inn}").json())
     assert found["name"] == "Станкозавод" and "commodities:metals" in {topic["key"] for topic in found["topics"]}
     assert client.put(f"/api/company/{found['id']}", json=found).json() == {"id": "inn-5904038293"}
-    assert {"id": "inn-5904038293", "name": "Станкозавод", "inn": "5904038293", "industry": "Металлы и добыча"} \
-        in client.get("/api/companies").json()
+    saved = next(c for c in client.get("/api/companies").json() if c["id"] == "inn-5904038293")
+    assert (saved["name"], saved["inn"], saved["industry"]) == ("Станкозавод", "5904038293", "Металлы и добыча")
     add_news([("m", "TASS", "Выпуск станков вырос", 3)])
     assert [news["id"] for news in client.get("/api/feed/inn-5904038293").json()["news"]] == ["m"]
     assert client.delete("/api/company/inn-5904038293").json() == {"ok": True}
@@ -162,6 +162,7 @@ def test_fact_named_in_the_text_needs_no_exact_quote():
 @pytest.mark.parametrize("value, terms, phrases", [
     ("малый и средний бизнес", ["малый", "средний"], ["малый и средний бизнес"]),
     ("электронная подпись", ["подпись", "ЭЦП"], ["электронная подпись", "ЭЦП"]),
+    ("Вакцины", ["вакцины", "Вакцины"], ["вакцины"]),
     ("крупы и хлопья", ["крупы", "хлопья"], ["крупы и хлопья", "крупы", "хлопья"]),
     ("оборудование для добычи нефти и газа", ["буровая установка"], ["буровая установка"]),
 ])
@@ -179,6 +180,20 @@ def test_facts_from_site(client, monkeypatch):  # noqa: F811
     assert [fact["value"] for fact in found["facts"]["markets"]] == ["судостроение"]
     assert found["countries"] == ["КИТАЙ"] and found["operating_regions"] == ["Пермский край"]
     assert found["dropped"] == 2 and found["sources"][0]["url"] == "https://zavod.example"
+
+
+def test_country_among_suppliers_is_a_place(client, monkeypatch):  # noqa: F811
+    """По поставщику «Индия» нашлись бы все новости об Индии, у стран в профиле есть свое поле."""
+    text = "Лекарства поставляют Индия и заводы Германии."
+
+    class Reader:
+        def chat(self, messages):
+            return json.dumps({"suppliers": [{"value": value, "terms": [value], "quote": value}
+                                             for value in ("Индия", "заводы Германии")]})
+    monkeypatch.setattr(companies, "make_client", lambda **settings: Reader())
+    found = client.post("/api/site", json={"name": "Аптека", "site": "", "report": text}).json()
+    assert found["countries"] == ["ИНДИЯ"]
+    assert [fact["value"] for fact in found["facts"]["suppliers"]] == ["заводы Германии"]
 
 
 def test_one_phrase_belongs_to_one_fact():
@@ -387,6 +402,20 @@ def test_site_without_inn_is_only_a_guess(monkeypatch):
     assert draft.find_site("Стан", "5904038293", http(answer)) == ("https://stan.com", True)
     assert draft.find_site("Стан", "7700000000", http(answer)) == ("https://stan.ru", False)
     assert draft.find_site("Станок", "7700000000", http(answer)) == ("", False)
+    assert draft.find_site("Группа Стан", "7700000000", http(answer), old="http://www.stan.net/")[0] == ""
+    assert draft.find_site("Группа Стан", "5904038293", http(answer), old="http://www.stan.net/")[1]
+
+
+def test_site_is_searched_again_when_its_address_is_gone(client, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(draft, "find_site", lambda name, inn, old: ("https://new.example", False))
+    asked = {"name": "Стан", "inn": "5904038293", "known": "https://old.example"}
+    monkeypatch.setattr(draft, "_check", lambda url: None)
+    assert client.get("/api/find-site", params=asked).json() == {"site": "https://old.example", "sure": True}
+
+    def refuse(url):
+        raise draft.SiteError("Такого сайта нет.")
+    monkeypatch.setattr(draft, "_check", refuse)
+    assert client.get("/api/find-site", params=asked).json() == {"site": "https://new.example", "sure": False}
 
 
 def test_long_site_is_read_in_parts():

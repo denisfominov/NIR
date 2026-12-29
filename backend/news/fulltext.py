@@ -11,7 +11,8 @@
 
 Страницы не скачиваются:
 - у зарубежных лент: текст пришлось бы переводить моделью целиком, переводятся только заголовок и анонс;
-- у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403;
+- у лент из `NO_PAGE`: ТАСС отдает страницу проверки браузера, Финам и Совет ЕС отвечают 403,
+  New Retail 401;
 - у фотогалерей РБК: их закрывает robots.txt. Остальные страницы статей он разрешает у всех изданий (проверка 24.12.2026
   по 80 последним ссылкам каждого), а паузы, о которых просят издания, соблюдаются (`SLOW`).
 
@@ -21,6 +22,7 @@
 import argparse
 import re
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
@@ -33,7 +35,7 @@ from trafilatura.deduplication import LRU_TEST
 from backend.news.sources import ENGLISH
 from backend.news.store import connect, utc_now
 
-NO_PAGE = {"tass", "finam", "eu_council"}
+NO_PAGE = {"tass", "finam", "eu_council", "newretail"}
 LEAD_CHARS = 1500
 PAUSE_SECONDS = 0.3
 # robots.txt этих изданий просит паузу от 1 до 30 секунд, а новостей у них до 30 в день: за один сбор скачивается одна
@@ -41,6 +43,10 @@ SLOW = {"stroygaz.ru", "pharmvestnik.ru", "www.comnews.ru", "aviation21.ru"}
 # анонсы других новостей под статьей: у Anti-Malware они длиннее самой статьи, и извлекались вместо нее
 TEASERS = ['//div[contains(@class, "region-bottom-content")]']
 PAYWALL = "Станьте нашим подписчиком"        # SeaNews: вместо закрытой статьи страница предлагает подписку
+# под статьями одного издания стоят одни и те же анонсы и реклама: строка из `LINE` знаков и длиннее, которая есть
+# хотя бы в `REPEATED` из последних `RECENT` статей издания, к новости не относится. В первых статьях она остается, по
+# ним и видна
+LINE, REPEATED, RECENT = 30, 5, 200
 USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per article)"
 
 
@@ -50,13 +56,26 @@ def pending(conn, since: str = "") -> list[dict]:
     skip = sorted(ENGLISH | NO_PAGE)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     rows = conn.execute(
-        f"SELECT i.id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
+        f"SELECT i.id, i.source_id, i.url, i.title FROM news_items i LEFT JOIN bodies b ON b.item_id = i.id "
         f"WHERE (b.item_id IS NULL OR (b.status IN (0, 429) OR b.status >= 500) AND b.fetched_at < ?) "
         f"AND i.body = '' AND i.url != '' AND i.url NOT LIKE '%rbc.ru/photoslider/%' "
         f"AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
         f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
         (hour_ago, *skip, since)).fetchall()
     return [dict(row) for row in rows]
+
+
+def repeated(conn, source_id: str) -> set[str]:
+    """Служебные строки издания, см. `REPEATED`."""
+    rows = conn.execute("SELECT b.text FROM bodies b JOIN news_items i ON i.id = b.item_id WHERE i.source_id = ? AND "
+                        "b.text != '' ORDER BY b.fetched_at DESC LIMIT ?", (source_id, RECENT))
+    counts = Counter(line for (text,) in rows for line in set(text.split("\n")) if len(line) >= LINE)
+    return {line for line, count in counts.items() if count >= REPEATED}
+
+
+def without(text: str, lines: set[str]) -> str:
+    """Текст без служебных строк. Если кроме них ничего нет, он остается как есть."""
+    return "\n".join(line for line in text.split("\n") if line not in lines) or text
 
 
 def extract(html: str, title: str = "") -> str:
@@ -96,6 +115,8 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
         site = urlsplit(item["url"]).netloc
         if site not in SLOW or site not in by_site:
             by_site.setdefault(site, []).append(item)
+    service = {source: repeated(conn, source) for source in {item["source_id"] for items in by_site.values()
+                                                             for item in items}}
     done = found = 0
     with ThreadPoolExecutor(max(len(by_site), 1)) as pool:
         for batch in zip_longest(*by_site.values()):
@@ -103,6 +124,7 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
             pages = list(pool.map(lambda item: download(http, item["url"]), batch))
             for item, (status, html) in zip(batch, pages):
                 text = extract(html, item["title"]) if html else ""      # общий кэш trafilatura: только в одном потоке
+                text = without(text, service[item["source_id"]])
                 with conn:
                     # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается
                     conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
@@ -134,7 +156,8 @@ def apply(conn, items: list[dict]) -> list[dict]:
     result = []
     for item in items:
         text = own.get(item["id"]) or by_group.get(item.get("group_id") or "")
-        result.append({**item, "body": text[:LEAD_CHARS]} if text and item["id"] in need_ids else item)
+        # `full` читает только языковая модель, остальным методам хватает начала статьи
+        result.append({**item, "body": text[:LEAD_CHARS], "full": text} if text and item["id"] in need_ids else item)
     return result
 
 

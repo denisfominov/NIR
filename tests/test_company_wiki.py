@@ -101,6 +101,13 @@ def test_company_is_found_while_wikipedia_is_silent(client, monkeypatch):  # noq
     assert (found["complete"], found["articles"], found["found"][0]["exact"]) == (False, [], True)
 
 
+@pytest.mark.parametrize("title, name", [("Группа «Самолет»", "Самолет"), ("DNS (компания)", "DNS"),
+                                         ("Банк «Санкт-Петербург»", "Банк «Санкт-Петербург»")])
+def test_company_is_called_as_in_the_news(title, name):
+    """Заголовки пишут «Самолет», по словам «группа Самолет» эти новости не нашлись бы."""
+    assert wiki.short(title) == name
+
+
 def test_draft_is_built_from_an_article(client, monkeypatch):  # noqa: F811
     known = {"title": "Полюс (компания)", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT, "names": ["Polus"],
              "products": ["хлеб"], "spheres": ["розничная торговля"], "site": "https://p.example"}

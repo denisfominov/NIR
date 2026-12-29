@@ -20,7 +20,9 @@ export function digestActions(feed) {
     impact: feed.impact(n) ? {kind: KINDS[feed.impact(n).kind], lines: lines(feed.impact(n))} : null}))});
   say(START);
 
+  const empty = () => !feed.news().length && (say("В ленте сейчас нет новостей."), true);
   $("copy").onclick = async () => {
+    if (empty()) return;
     const d = digest(), html = toHtml(d), blob = (text, type) => new Blob([text], {type});
     try {
       await navigator.clipboard.write([new ClipboardItem({"text/html": blob(html, "text/html"),
@@ -37,6 +39,7 @@ export function digestActions(feed) {
   };
 
   $("word").onclick = async () => {
+    if (empty()) return;
     const d = digest(), response = await fetch("/api/digest.docx", send(d)).catch(() => null);
     if (!response?.ok) return say("Файл не собрался: " + (response ? `ошибка сервера ${response.status}.`
                                                                    : "сервер не отвечает."));
@@ -44,6 +47,7 @@ export function digestActions(feed) {
                                                              download: `Дайджест ${d.company}.docx`});
     link.click();
     URL.revokeObjectURL(link.href);
+    say(`Скачан файл «${link.download}», новостей: ${d.entries.length}.`);
   };
 
   $("assess").onclick = async () => {

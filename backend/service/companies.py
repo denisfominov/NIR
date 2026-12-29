@@ -28,7 +28,7 @@ COMMON_FROM = 20           # новостей: в только что созда
 # слова о любом бизнесе и о любой программе: по отдельности они слишком общие, даже если за три дня встретились редко
 GENERAL = {"выручка", "прибыль", "убыток", "доход", "расход", "продажа", "цена", "спрос", "рынок", "акция",
            "отчетность", "компания", "бизнес", "производство", "товар", "услуга", "клиент", "поставка", "инвестиция",
-           "сотрудник", "приложение", "сервис", "программа", "платформа", "сайт"}
+           "закупка", "сотрудник", "приложение", "сервис", "программа", "платформа", "сайт"}
 ADDRESSES = 3              # сайт компании и еще две страницы о ней
 MONTHS = timedelta(days=90)                           # за сколько дней читаются новости о самой компании
 FIELDS = {"name": "название", "okved": "ОКВЭД", "region": "регион", "operating_regions": "регионы",
@@ -44,7 +44,8 @@ def company_or_404(company_id: str) -> CompanyProfile:
 
 @router.get("/api/companies")
 def companies():
-    return [{"id": c.id, "name": c.name, "inn": c.inn, "industry": feed.plain(factors.industry_label(c.industry) or "")}
+    return [{"id": c.id, "name": c.name, "inn": c.inn, "aliases": c.aliases,
+             "industry": feed.plain(factors.industry_label(c.industry) or "")}
             for c in sorted(store.profiles().values(), key=lambda c: c.name.lower())]
 
 
@@ -125,7 +126,8 @@ def find_company(q: str = Query(min_length=2, max_length=100)):
         raise HTTPException(503, str(refusal))
     ours = {name.lower(): one.id for one in store.profiles().values() for name in (one.name, one.inn or "")}
     return {"complete": complete,
-            "articles": [{**one, "company": ours.get(wiki.bare(one["title"]).lower(), "")} for one in articles],
+            "articles": [{**one, "company": ours.get(registry.tidy(wiki.short(one["title"])).lower(), "")}
+                         for one in articles],
             "found": [{"inn": one.inn, "company": ours.get(one.inn, ""), "name": one.title, "region": one.region,
                        "active": one.active, "exact": registry.exact(asked, one),
                        "industry": _industry(one.okved)}
@@ -217,10 +219,13 @@ def company_from_article(article: str = Query(min_length=1, max_length=200)):
         raise HTTPException(503, f"{error} Повторите через минуту.") from error
     if not about:
         raise HTTPException(404, "Статьи о такой компании нет.")
-    record, about = draft.with_article(registry.Record("", wiki.bare(about["title"]), "", True), about)
+    record, about = draft.with_article(registry.Record("", wiki.short(about["title"]), "", True), about)
     sphere = f"По ней же определена сфера «{_industry(record.okved)}», проверьте ее" if record.okved else \
         "Сферу по ней определить не удалось, выберите ее сами"
-    return compose(record, about, {}) | {
+    found, full = compose(record, about, {}), registry.tidy(wiki.bare(about["title"]))
+    if full != found["name"]:
+        found["aliases"].insert(0, full)
+    return found | {
         "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и укажите регион."}
 
 
@@ -262,11 +267,15 @@ def _what_to_check(listed: str, okved: str, about: dict) -> str:
 
 
 @router.get("/api/find-site")
-def find_site(name: str = Query(min_length=2, max_length=200), inn: str = Query(pattern=r"^\d{10}(\d{2})?$")):
-    """Вероятный сайт компании или пустая строка. `sure` – адрес известен Чекко или на сайте указан ИНН компании."""
+def find_site(name: str = Query(min_length=2, max_length=200), inn: str = Query(pattern=r"^\d{10}(\d{2})?$"),
+              known: str = Query("", max_length=300)):
+    """Вероятный сайт компании или пустая строка. `sure` – адрес известен Чекко или на сайте указан ИНН компании.
+    `known` – сайт из Викиданных, другой ищется, только если такого адреса уже нет."""
+    if known and not draft.gone(known):
+        return {"site": known, "sure": True}
     if site := checko.card(inn).get("site"):
         return {"site": site, "sure": True}
-    site, sure = draft.find_site(name, inn)
+    site, sure = draft.find_site(name, inn, old=known)
     return {"site": site, "sure": sure}
 
 
@@ -349,6 +358,9 @@ def facts_from_site(body: Site):
                 facts[group] += found[group]
     except LLMUnavailable as error:
         raise HTTPException(503, str(error)) from error
+    for group in ("products", "inputs", "customers", "suppliers"):     # страна среди поставщиков – это тоже место
+        facts["markets"] += [fact for fact in facts[group] if draft.is_place(fact["value"])]
+        facts[group] = [fact for fact in facts[group] if not draft.is_place(fact["value"])]
     places = {}                                          # страна или регион и источник, который назвал их первым
     for fact in facts["markets"]:
         for place in chain(*draft.split_places([fact])[1:]):

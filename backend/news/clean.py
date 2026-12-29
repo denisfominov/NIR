@@ -4,10 +4,12 @@ import html
 import re
 
 TAG = re.compile(r"<[^>]+>")
+LEFT = re.compile(r"</?[a-z][^<>]*(>|$)", re.I)       # тег, который был экранирован или обрезан вместе с анонсом
 BLOCK_TAG = re.compile(r"</?(p|br|div|li|h[1-6])\b[^>]*>", re.I)
 SCRIPT = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
 SPACES = re.compile(r"[ \t\u00a0\u200b]+")
 BREAKS = re.compile(r"\s*\n\s*")
+PROMO = re.compile(r"^Оставайтесь на связи с РБК.*$", re.M)             # стоит под каждой статьей в ленте РБК
 BEFORE_PUNCT = re.compile(r" +([,.;:!?)»])")
 
 
@@ -17,7 +19,7 @@ def clean_text(value):
     text = SCRIPT.sub(" ", value)
     text = BLOCK_TAG.sub("\n", text)
     text = TAG.sub(" ", text)
-    text = html.unescape(html.unescape(text))
+    text = LEFT.sub(" ", html.unescape(html.unescape(text)))
     text = SPACES.sub(" ", text)
     text = BREAKS.sub("\n", text)
     text = BEFORE_PUNCT.sub(r"\1", text)
@@ -25,9 +27,9 @@ def clean_text(value):
 
 
 def clean_item(item):
-    title = clean_text(item["title"]).replace("\n", " ")
+    title = clean_text(item["title"]).replace("\n", " ").removesuffix(f" | {item.get('source')}")
     summary = clean_text(item["summary"])
-    body = clean_text(item["body"])
+    body = PROMO.sub("", clean_text(item["body"])).strip()
     if summary == title:
         summary = ""
     if body == summary:

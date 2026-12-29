@@ -35,6 +35,15 @@ def test_rbc_link_is_its_own_and_not_a_related_one():
     assert [item["url"] for item in fetch_source(SOURCE, get=lambda url: feed)[0]] == ["https://www.rbc.ru/finances/new"]
 
 
+def test_rbc_article_comes_from_its_own_field_and_not_from_a_photo_caption():
+    feed = """<rss version="2.0" xmlns:rbc_news="https://www.rbc.ru"
+xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><title>R</title><item><title>New</title>
+<content:encoded>Photo caption</content:encoded><rbc_news:full-text>Whole article</rbc_news:full-text></item>
+<item><title>Other</title><content:encoded>Text of another feed</content:encoded></item></channel></rss>"""
+    items, _ = fetch_source(SOURCE, get=lambda url: feed.encode())
+    assert [item["body"] for item in items] == ["Whole article", "Text of another feed"]
+
+
 def test_feed_without_entries_is_a_failure():
     status = fetch_source(SOURCE, get=lambda url: b'<rss version="2.0"><channel><title>X</title></channel></rss>')[1]
     assert not status["ok"] and status["error"] == "empty feed"

@@ -8,8 +8,8 @@ const ABOUT = {
   profile: `<b>Какие новости касаются компании.</b> Сервис ищет в новостях слова и фразы из профиля, конкурентов и то,
     что близко к профилю по смыслу. Затем языковая модель читает начало каждой новости и решает, о делах ли компании
     событие или слова из профиля стоят в нем случайно. Случайные новости убраны в конец.`,
-  impact: `<b>Что новость даст компании.</b> Языковая модель подробнее читает первые 20 новостей ленты «По профилю»,
-    до 1500 знаков каждой статьи, и продумывает последствия: на чем компания заработает, на чем потеряет, при каком
+  impact: `<b>Что новость даст компании.</b> Языковая модель читает до конца первые 20 новостей ленты «По профилю»
+    и продумывает последствия: на чем компания заработает, на чем потеряет, при каком
     условии и когда. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
   learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на отметках
     «полезно», «средне», «неважно».`,
@@ -167,6 +167,7 @@ function lastVisit(company, now) {
 
 async function load() {
   const request = ++last, company = $("company").value;
+  if (!company) return $("progress").innerHTML = 'Такой компании в сервисе нет. <a href="/">Выберите другую</a>.';
   newSheet(null);
   const query = new URLSearchParams({method: state.method, hours: state.hours});
   searched = $("q").value.trim();
@@ -182,7 +183,7 @@ async function load() {
   $("method").classList.toggle("idle", Boolean(searched));  // поиск от режима не зависит
   $("panel").hidden = true;
   $("feed").innerHTML = "";
-  $("summary").textContent = "";
+  $("summary").textContent = $("said").textContent = "";
   const say = html => { $("progress").innerHTML = html; };
   say("Загружаю новости…");
   if (state.method === "learned" && !searched) showMarks();
@@ -330,9 +331,10 @@ function fold(all, byTopic) {
   const tail = (topic, found) => unfolded.has(topic) || !found.length ? found.flatMap(group)
     : {topic, hidden: found.length};
   const seen = {}, folded = {}, rows = [];
-  for (const n of main.filter(n => !harmless(n))) {
+  for (const n of main) {                               // счет по теме такой же, как у сервера в feed.visible
     const topic = byTopic && n.topic;
     if (topic) seen[topic] = (seen[topic] || 0) + 1;
+    if (harmless(n)) continue;
     if (!topic || seen[topic] <= 2 || unfolded.has(topic)) rows.push(...group(n));
     else {
       if (!folded[topic]) rows.push(folded[topic] = {topic, hidden: 0});
@@ -437,6 +439,8 @@ function reply({running, error, points, missing}) {
 // События стоят раньше прогнозов и заявлений, дальше порядок по тому, насколько прямо новость касается компании
 function overview() {
   if (items.answer) return $("overview").innerHTML = reply(items.answer);
+  if (searched.endsWith("?") && health.model === false) return $("overview").innerHTML = `<p>Языковая модель недоступна,
+    поэтому ответа нет. Ниже новости, самые близкие к вопросу.</p>`;
   if (state.method === "learned" && !searched) return;      // здесь разбор отметок, его рисует showMarks
   const read = state.method === "impact" && !searched ? items.filter(n => impact(n) && !n.market && !n.unrelated) : [];
   const kind = name => read.filter(n => impact(n).kind === name).length;
@@ -469,7 +473,7 @@ $("summary").onclick = event => {
   const {group, value} = event.target.closest("button")?.dataset ?? {};
   if (group === "watch") return watch($("company").value).then(said => {
     refresh();
-    $("progress").textContent = said;
+    $("said").textContent = said;
   });
   if (group === "digest") $("panel").hidden = !$("panel").hidden;
   else if (group === "reload") load();
@@ -633,6 +637,7 @@ async function status() {
     + (body.dense_from && Date.parse(body.dense_from) > (moment() ? new Date($("at").value) : Date.now())
       - state.hours * 3.6e6 + 864e5 ? `Новости собираются подряд с ${new Date(body.dense_from).toLocaleDateString("ru",
         {day: "numeric", month: "long"})}, за более ранние дни в базе есть только отдельные записи. ` : "")
+    + (moment() && new Date($("at").value) > Date.now() ? "Выбранный момент еще не наступил. " : "")
     + (body.model ? "" : "Языковая модель недоступна: проверка новостей и разбор влияния не работают.");
 }
 $("status").onclick = event => {
@@ -644,8 +649,8 @@ $("status").onclick = event => {
 const {ok, body: companies} = await api("/api/companies");
 if (ok) {
   $("company").innerHTML = companies.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
-  if (companies.some(c => c.id === params.get("company"))) $("company").value = params.get("company");
-  showProfile();
+  if (params.has("company")) $("company").value = params.get("company");   // компании из ссылки может уже не быть
+  if ($("company").value) showProfile();
   await status();
   setInterval(status, 60000);
   load();

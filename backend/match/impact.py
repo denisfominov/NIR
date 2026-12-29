@@ -17,7 +17,7 @@ from pathlib import Path
 from backend.company.schema import CompanyProfile
 from backend.llm.client import parse_json
 from backend.match import ruble
-from backend.match.links import news_text, profile_facts
+from backend.match.links import news_parts, profile_facts
 from backend.match.quotes import confirmed, numbers, tidy
 from backend.match.text import inside
 from backend.news.sources import origin
@@ -47,10 +47,10 @@ def facts_of(company: CompanyProfile) -> dict[str, str]:
     return facts | {f"k{n}": f"конкурент: {fact.value}" for n, fact in enumerate(company.competitors or [], 1)}
 
 
-def messages(company: CompanyProfile, item) -> list[dict]:
+def messages(company: CompanyProfile, item, text: str) -> list[dict]:
     facts = "\n".join(f"{key} – {text}" for key, text in facts_of(company).items())
     user = (f"Компания: {company.name}\n{company.description}\n\nФакты профиля:\n{facts}\n\n"
-            f"Новость{origin(item)}:\n{news_text(item)[1]}")
+            f"Новость{origin(item)}:\n{text}")
     return [{"role": "system", "content": PROMPT}, {"role": "user", "content": user}]
 
 
@@ -67,9 +67,15 @@ def _side(raw, facts: dict[str, str], text: str, known: set[str], name: str) -> 
     return {"how": how, "if": condition, "quote": quote, "fact": fact}
 
 
+def strongest(found: list[dict]) -> dict:
+    """Разбор длинной статьи, прочитанной по частям: тот, где влияние сильнее, при равенстве – более ранний."""
+    return max(found, key=lambda one: one["strength"]) | {"dropped": sum(one["dropped"] for one in found)}
+
+
 def ask(client, company: CompanyProfile, item) -> dict:
-    """Разбор модели."""
-    return checked(client.chat(messages(company, item)), company, item)
+    """Разбор модели. Она читает новость до конца."""
+    answers = [checked(client.chat(messages(company, item, text)), company, text) for text in news_parts(item)]
+    return strongest(answers)
 
 
 def assess(client, company: CompanyProfile, item) -> dict:
@@ -81,14 +87,18 @@ def known(client, company: CompanyProfile, item) -> dict | None:
     """Готовый разбор: по правилу или из кэша. None, если модель эту новость еще не разбирала."""
     if ready := ruble.effect(company, item):
         return ready
-    answer = client.known(messages(company, item))
-    return None if answer is None else checked(answer, company, item)
+    texts = news_parts(item)
+    answers = [client.known(messages(company, item, text)) for text in texts]
+    if None in answers:
+        return None
+    return strongest([checked(answer, company, text) for answer, text in zip(answers, texts)])
 
 
-def checked(answer: str, company: CompanyProfile, item) -> dict:
-    """Разбор после проверки. `kind`: opportunity, risk, both (и выигрыш, и потери) или none (заметного влияния нет),
+def checked(answer: str, company: CompanyProfile, text: str) -> dict:
+    """Разбор после проверки по тексту, который видела модель. `kind`: opportunity, risk, both (и выигрыш, и потери) или
+    none (заметного влияния нет),
     `dropped` – сколько вариантов отброшено."""
-    raw, text = parse_json(answer), news_text(item)[1]
+    raw = parse_json(answer)
     facts = facts_of(company)
     known_numbers = numbers(" ".join([text, company.description, *facts.values()]))
     strength = raw.get("strength") if raw.get("strength") in (1, 2, 3) else 0

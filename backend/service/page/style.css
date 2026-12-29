@@ -40,7 +40,7 @@ dd { margin: 2px 0 0; }
 
 /* лента: слева профиль, справа список новостей */
 .feed { display: grid; grid-template-columns: 290px minmax(0, 1fr); }
-aside { border-right: 1px solid var(--line); }
+aside { border-right: 1px solid var(--line); overflow-wrap: anywhere; }
 #profile { position: sticky; top: 0; max-height: 100vh; overflow-y: auto; padding: 18px 20px 30px 24px; }
 aside h3 { font-size: 13px; font-weight: normal; color: var(--muted); margin: 14px 0 2px; }
 .fact { display: flex; gap: 8px; width: calc(100% + 12px); padding: 2px 6px; margin-left: -6px; border: 0;
@@ -142,11 +142,13 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
   #profile { position: static; max-height: none; }
 }
 @media (max-width: 600px) {                          /* факт профиля столбиком: значение, слова, под ними число новостей */
+  #sources, .examples { font-size: 13px; hyphens: auto; }
+  #sources :is(td, th), .examples :is(td, th) { padding-right: 8px; }
   .facts, .facts thead, .facts tbody, .facts tfoot { display: block; }
   .facts tr { display: flex; flex-wrap: wrap; padding-bottom: 8px; }
   .facts th, .facts td:nth-child(-n+2) { width: 100%; padding-right: 0; }
 }
-#read-sources:empty { display: none; }
+#read-sources:empty, #said:empty { display: none; }
 .marks summary { cursor: pointer; font-weight: bold; }
 .marks h3 { font-size: 15px; margin: 12px 0 4px; }
 .marks ul { margin: 0; padding-left: 18px; max-width: 78ch; }
