@@ -485,7 +485,8 @@ def test_ready_value_is_known_in_another_form_and_stays_removed(client):  # noqa
 
     def remember(*names):
         ready.remember({"suppliers": [{"value": name, "terms": [name]} for name in names]})
-    remember("производители стройсмесей", "строительных смесей производители", "медные рудники")
+    remember("производители стройсмесей", "строительных смесей производители", "медные рудники",
+             "сеть «Ромашка» (куплена в 2025 году)")     # сведение об одной компании другим не предлагается
     assert values() == ["производители стройсмесей", "медные рудники"]
     assert client.post("/api/ready/forget", json={"group": "suppliers", "value": "медные рудники"}).status_code == 200
     remember("Медный рудник")                          # убранное следующая сборка профиля не возвращает

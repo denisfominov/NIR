@@ -169,7 +169,7 @@ def test_search_puts_news_linked_with_profile_first(client):
 def test_search_says_where_the_news_stands_in_the_feed(client):
     def where(query, **params):
         return [n.get("where") for n in client.get("/api/feed/fert", params={"q": query, **params}).json()["news"]]
-    assert where("цены") == ["В ленте на 2 месте"] and where("завод") == ["В ленте на 1 месте"]
+    assert where("цены") == ["В ленте на 2-м месте"] and where("завод") == ["В ленте на 1-м месте"]
     assert where("погода") == ["В ленте нет: слов профиля в новости нет"]
     assert where("погода", method="learned") == [None]        # порядок M5 считается отдельно, его здесь нет
 
@@ -183,7 +183,11 @@ def test_search_finds_every_form_of_a_word(client):
     assert {n["id"] for n in found} == {"g", "e"}
     assert {n["why"][0]["quote"] for n in found} == {"Сталь подорожала", "Производство стали выросло"}
     assert ids(client, q="производство стали") == ["e"] and ids(client, q="самолет") == ["f"]
-    assert ids(client, q="судно") == ["i"]                   # форма есть и у слова «суд», ее значение не проверяется
+    title = "Порт принял судно с зерном " + "и удобрениями для хозяйств " * 20
+    add_news([("j", "TASS", title, 6)])
+    long = client.get("/api/feed/fert", params={"q": "порт"}).json()["news"][0]["why"][0]["quote"]
+    assert len(long) <= 201 and title.startswith(long[:-1] + " ")   # длинная фраза обрывается на целом слове
+    assert ids(client, q="судно", hours=6) == ["i"]          # форма есть и у слова «суд», ее значение не проверяется
 
 
 def test_search_shows_news_with_part_of_the_words_when_none_has_all(client):
@@ -235,12 +239,13 @@ class Answer:
 
 
 def test_impact_of_one_news(client, monkeypatch):
-    answer = {"sense": "Ещё один завод", "strength": 2, "term": "месяцы", "type": "производство", "check": "объем",
+    answer = {"sense": "Ещё один завод", "strength": 2, "term": "месяцы", "type": "производство",
+              "check": "Проверить, вырос ли объем",
               "gain": {"fact": "p1", "how": "Вырастет выпуск", "if": "завод загрузят", "quote": "открыла завод"}}
     monkeypatch.setattr(main, "make_client", lambda: Answer(json.dumps(answer, ensure_ascii=False)))
     found = client.get("/api/impact/fert/a").json()
     assert found["kind"] == "opportunity" and found["sense"] == "Еще один завод" and found["loss"] is None
-    assert found["gain"]["fact"] == "продукт: фосфорные удобрения"
+    assert found["gain"]["fact"] == "продукт: фосфорные удобрения" and found["check"] == "вырос ли объем"
     assert client.get("/api/impact/fert/none").status_code == 404
 
 
@@ -910,6 +915,7 @@ def test_answer_may_name_only_the_day_of_the_news(text, shown):
 def test_question_without_the_model_is_a_search(client):
     body = client.get("/api/feed/fert", params={"q": "цены на удобрения?"}).json()
     assert "answer" not in body and body["news"][0]["id"] == "b"
+    assert ids(client, q="?") == ids(client, q=" ?? ") == []        # вопроса без слов нет
 
 
 def test_long_feed_keeps_old_news_visible(client):

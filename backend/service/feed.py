@@ -215,13 +215,13 @@ def by_query(company, items, now: datetime, query: str, any_word: int = 0,
     for item, similarity, sentence in found:
         match, fresh = matches.get(item["id"]), freshness(item["published_at"], now, weights.half_life_hours)
         entry = _matched(item, match, similarity * (fresh + (match.score if match else 0.0)))
-        entry["why"].insert(0, {"reason": "слова запроса", "quote": sentence[:200], "fact": "query"})
+        entry["why"].insert(0, {"reason": "слова запроса", "quote": _short(sentence, 200), "fact": "query"})
         news.append(entry)
     return sorted(news, key=lambda entry: (entry["score"], entry["published_at"]), reverse=True)
 
 
 def is_question(query: str) -> bool:
-    return query.rstrip().endswith("?")
+    return bool(re.search(r"\w.*\?\s*$", query, re.S))
 
 
 def by_question(company, items, now: datetime, question: str, weights: Weights = Weights()) -> list[dict]:
@@ -237,7 +237,7 @@ def by_question(company, items, now: datetime, question: str, weights: Weights =
     news = []
     for news_id, score in scores.most_common(ask.NEWS):
         entry = _matched(by_id[news_id], matches.get(news_id), score)
-        entry["why"].insert(0, {"reason": "вопрос", "quote": words.get(news_id, "")[:200], "fact": "query"})
+        entry["why"].insert(0, {"reason": "вопрос", "quote": _short(words.get(news_id, ""), 200), "fact": "query"})
         news.append(entry)
     return news
 

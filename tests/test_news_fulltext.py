@@ -36,6 +36,21 @@ def test_extract_drops_menu_and_title():
     assert "Аналитики" in text and "Войти" not in text and "права защищены" not in text
 
 
+def test_text_of_the_article_itself_in_its_own_encoding():
+    other = "Совсем о другом событии на рынке. " * 30
+    teasers = "".join(f"<div><h2>Другая новость {i}</h2><p>{other}</p></div>" for i in range(9))
+    page = PAGE.replace("<footer>", f'<div class="region region-bottom-content">{teasers}</div><footer>')
+    assert "другом событии" not in fulltext.extract(page) and "Аналитики" in fulltext.extract(page)
+    closed = PAGE.replace("<p>Компания", "<p>Станьте нашим подписчиком, чтобы получить доступ. Компания")
+    assert fulltext.extract(closed, "Северсталь подняла цены") == ""
+    # сервер не назвал кодировку, она указана в странице
+    old = PAGE.replace("<head>", '<head><meta charset="windows-1251">').encode("windows-1251")
+    answer = httpx.Response(200, content=old, headers={"content-type": "text/html"})
+    with httpx.Client(transport=httpx.MockTransport(lambda request: answer),
+                      default_encoding=fulltext.client()._default_encoding) as http:
+        assert "Северсталь" in fulltext.download(http, "https://example.org/a")[1]
+
+
 def test_fetches_only_needed_pages_once(tmp_path):
     conn = connect(tmp_path / "news.db")
     save_items(conn, [raw("a", "kommersant", "Северсталь подняла цены"), raw("b", "vedomosti", "Закрытая страница"),

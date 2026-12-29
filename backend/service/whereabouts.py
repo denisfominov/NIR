@@ -22,7 +22,8 @@ def in_feed(page: dict) -> dict[str, str]:
             where = f"В ленте под похожей новостью «{titles[entry['under']]}»"
         else:
             place += 1
-            where = f"В ленте на {place} месте" if entry["settled"] else "Место в ленте еще не известно: идет проверка"
+            where = (f"В ленте на {place}-м месте" if entry["settled"]
+                     else "Место в ленте еще не известно: идет проверка")
         found[entry["id"]] = where
     return found
 

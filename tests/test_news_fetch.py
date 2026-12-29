@@ -27,6 +27,14 @@ def test_parse_items():
     assert a["id"] != b["id"]
 
 
+def test_rbc_link_is_its_own_and_not_a_related_one():
+    feed = b"""<rss version="2.0" xmlns:rbc_news="https://www.rbc.ru"><channel><title>R</title><item><title>New</title>
+<link>https://www.rbc.ru/finances/new</link><pdalink>https://www.rbc.ru/finances/new</pdalink><rbc_news:related_links>
+<link url="https://www.rbc.ru/economics/old"><rbc_news:title>Old</rbc_news:title></link></rbc_news:related_links>
+</item></channel></rss>"""
+    assert [item["url"] for item in fetch_source(SOURCE, get=lambda url: feed)[0]] == ["https://www.rbc.ru/finances/new"]
+
+
 def test_feed_without_entries_is_a_failure():
     status = fetch_source(SOURCE, get=lambda url: b'<rss version="2.0"><channel><title>X</title></channel></rss>')[1]
     assert not status["ok"] and status["error"] == "empty feed"

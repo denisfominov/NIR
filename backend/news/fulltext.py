@@ -19,6 +19,7 @@
 """
 
 import argparse
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -37,6 +38,9 @@ LEAD_CHARS = 1500
 PAUSE_SECONDS = 0.3
 # robots.txt этих изданий просит паузу от 1 до 30 секунд, а новостей у них до 30 в день: за один сбор скачивается одна
 SLOW = {"stroygaz.ru", "pharmvestnik.ru", "www.comnews.ru", "aviation21.ru"}
+# анонсы других новостей под статьей: у Anti-Malware они длиннее самой статьи, и извлекались вместо нее
+TEASERS = ['//div[contains(@class, "region-bottom-content")]']
+PAYWALL = "Станьте нашим подписчиком"        # SeaNews: вместо закрытой статьи страница предлагает подписку
 USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per article)"
 
 
@@ -61,11 +65,12 @@ def extract(html: str, title: str = "") -> str:
     # Тогда текст статьи зависит от того, какие страницы скачивались раньше. Кэш сбрасывается, повторы ищутся только
     # внутри страницы
     LRU_TEST.clear()
-    text = trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True) or ""
+    text = trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True,
+                               prune_xpath=TEASERS) or ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while lines and (lines[0].startswith("http") or _same_heading(lines[0], title)):
         lines.pop(0)
-    return "\n".join(lines)
+    return "" if lines and lines[0].startswith(PAYWALL) else "\n".join(lines)
 
 
 def _same_heading(line: str, title: str) -> bool:
@@ -133,8 +138,15 @@ def apply(conn, items: list[dict]) -> list[dict]:
     return result
 
 
+def _encoding(page: bytes) -> str:
+    """Кодировка из самой страницы, если сервер ее не назвал: спортивный сайт Интерфакса отдает windows-1251."""
+    found = re.search(rb"charset=[\"']?(windows-1251|koi8-r)", page[:3000], re.I)
+    return found[1].decode() if found else "utf-8"
+
+
 def client() -> httpx.Client:
-    return httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT})
+    return httpx.Client(timeout=15, follow_redirects=True, headers={"User-Agent": USER_AGENT},
+                        default_encoding=_encoding)
 
 
 def fetch_recent(conn, hours: int = 24) -> dict:

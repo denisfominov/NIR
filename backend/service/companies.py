@@ -128,7 +128,7 @@ def find_company(q: str = Query(min_length=2, max_length=100)):
             "articles": [{**one, "company": ours.get(wiki.bare(one["title"]).lower(), "")} for one in articles],
             "found": [{"inn": one.inn, "company": ours.get(one.inn, ""), "name": one.title, "region": one.region,
                        "active": one.active, "exact": registry.exact(asked, one),
-                       "industry": feed.plain(factors.industry_label(factors.industry_of(one.okved)) or "")}
+                       "industry": _industry(one.okved)}
                       for one in found]}
 
 
@@ -218,10 +218,15 @@ def company_from_article(article: str = Query(min_length=1, max_length=200)):
     if not about:
         raise HTTPException(404, "Статьи о такой компании нет.")
     record, about = draft.with_article(registry.Record("", wiki.bare(about["title"]), "", True), about)
-    sphere = "Сфера определена по ней же и бывает неверной, проверьте ее" if record.okved else \
+    sphere = f"По ней же определена сфера «{_industry(record.okved)}», проверьте ее" if record.okved else \
         "Сферу по ней определить не удалось, выберите ее сами"
     return compose(record, about, {}) | {
         "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и укажите регион."}
+
+
+def _industry(okved: str) -> str:
+    """Название отрасли по коду ОКВЭД."""
+    return feed.plain(factors.industry_label(factors.industry_of(okved)) or "")
 
 
 def compose(record: registry.Record, about: dict, facts: dict) -> dict:
@@ -251,8 +256,8 @@ def _what_to_check(listed: str, okved: str, about: dict) -> str:
         return hint + "По реестру не видно, чем занимается компания. Выберите сферу сами."
     if okved != listed:
         code = f"стоит код {listed}, по нему" if listed else "нет кода ОКВЭД, поэтому"
-        return hint + (f"В реестре {code} не видно, чем занимается компания. Сфера определена по Википедии, "
-                       "проверьте ее.")
+        return hint + (f"В реестре {code} не видно, чем занимается компания. По Википедии определена "
+                       f"сфера «{_industry(okved)}», проверьте ее.")
     return hint
 
 

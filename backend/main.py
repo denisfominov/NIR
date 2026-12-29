@@ -9,6 +9,7 @@
 """
 
 import json
+import re
 import threading
 import time
 from contextlib import asynccontextmanager, closing
@@ -269,7 +270,9 @@ def _study(company, news: list[dict], first: list[str]) -> dict:
 
 
 def _plain(found: dict) -> dict:
-    """Разбор с «е» вместо «ё», цитаты остаются как в новости."""
+    """Разбор с «е» вместо «ё», цитаты остаются как в новости. На странице перед `check` стоит «Проверить:», повтор
+    этого слова в начале ответа убирается."""
+    found = found | {"check": re.sub(r"^проверить[,:]?\s+", "", found.get("check") or "", flags=re.I)}
     sides = {side: {name: text if name == "quote" else feed.plain(text) for name, text in found[side].items()}
              for side in impact.SIDES if found[side]}
     return {name: feed.plain(value) if isinstance(value, str) else value for name, value in found.items()} | sides

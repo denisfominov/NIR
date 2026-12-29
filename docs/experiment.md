@@ -12,6 +12,7 @@
 ```bash
 uv run python -m backend.eval.run report --set test --from-runs
 uv run python -m backend.eval.service_check --from-runs
+uv run python -m backend.eval.wrong_text
 uv run python -m backend.eval.personal
 uv run python -m backend.eval.answers
 ```
@@ -145,6 +146,7 @@ uv run uvicorn backend.eval.label_app:app --port 8010
 - `backend.eval.sides` – верную ли сторону называет модель в новостях о курсе, нефти и ставке, где ответ следует из
   профиля. Пишет `results/sides.md`.
 - `backend.eval.feeds` – сколько новостей с прямой связью добавили отраслевые издания. Пишет `results/feeds.md`.
+- `backend.eval.wrong_text` – держатся ли выводы без новостей РБК, к которым попал текст чужой статьи.
 - `backend.eval.service_check` – лента сервиса против M3 на новостях 22–23 декабря, которых нет ни в dev, ни в test. С
   ключом `--from-runs` таблица считается по сохраненным лентам и оценкам, без базы новостей и моделей. Пишет
   `results/service-check.md`.

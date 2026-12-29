@@ -7,6 +7,7 @@
 """
 
 import json
+import re
 from contextlib import closing
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from backend.match.text import lemmas, morph
 from backend.service import feedback
 
 LONGEST = 60               # знаков: более длинное – описание, а не значение для списка
+OWN = re.compile(r"[\d«(]")   # числа, кавычки и пояснения в скобках: сведение об одной компании, другим оно не нужно
 SHORT = {"сельхоз": "сельскохозяйственный", "строй": "строительный", "спец": "специальный", "мед": "медицинский",
          "гос": "государственный", "пром": "промышленный", "электро": "электрический"}
 
@@ -56,12 +58,13 @@ def remember(facts: dict[str, list[dict]]) -> None:
 
 
 def added() -> dict[str, list[dict]]:
-    """Накопленные значения по группам профиля."""
+    """Накопленные значения по группам профиля, без сведений об одной компании."""
     found = {group: [] for group in FACT_GROUPS}
     with closing(feedback.connect()) as conn:
         for row in conn.execute("SELECT * FROM ready_values WHERE value <> ''"):
-            found[row["part"]].append({"value": row["value"], "source": catalog.SOURCE,
-                                       "terms": json.loads(row["terms"])})
+            if not OWN.search(row["value"]):
+                found[row["part"]].append({"value": row["value"], "source": catalog.SOURCE,
+                                           "terms": json.loads(row["terms"])})
     return found
 
 

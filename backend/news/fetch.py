@@ -49,7 +49,8 @@ def parse_feed(source, content, fetched_at):
         raise RuntimeError("not a valid RSS feed" if feed.bozo else "empty feed")
     items = []
     for entry in feed.entries:
-        url = entry.get("link")
+        # у РБК после своей ссылки идут ссылки «по теме», и feedparser берет последнюю из них. Верная стоит и в pdalink
+        url = entry.get("pdalink") or entry.get("link")
         title = entry.get("title", "")
         body = entry["content"][0].get("value", "") if entry.get("content") else ""
         items.append({

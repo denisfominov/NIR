@@ -187,7 +187,8 @@ def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F81
     monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ПОЛЮС"', "", True, "68.20"))
     found = client.get("/api/draft/5904038293").json()
     assert found["okved"] == "47" and found["description"] == "Российская сеть супермаркетов."
-    assert "68.20" in found["hint"] and found["site"] == "https://p.example"
+    assert "68.20" in found["hint"] and "сфера «Оптовая и розничная торговля»" in found["hint"]
+    assert found["site"] == "https://p.example"
     assert "wiki" in {source["id"] for source in found["sources"]} and "Polus" in found["aliases"]
     assert found["products"][0] == {"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}
 
