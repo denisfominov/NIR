@@ -1,4 +1,6 @@
 """Проверки автоматического профиля и оценки последствий: сбор черновика, таблицы, выбор пар."""
+
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -80,6 +82,19 @@ def test_answer_is_kept_for_every_pair(monkeypatch):
     model = SimpleNamespace(chat=lambda messages: next(answers))
     found = impact.assess([("magnit", "a"), ("lenta", "b")], model, None)
     assert found == {("magnit", "a"): ("risk", 2), ("lenta", "b"): ("none", 0)}
+
+
+def test_steps_of_important_news_are_listed(monkeypatch, tmp_path):
+    monkeypatch.setattr(report, "RESULTS", tmp_path)
+    monkeypatch.setattr(impact, "choose", lambda: [("magnit", "a", 2), ("lenta", "b", 1)])
+    monkeypatch.setattr(impact.judge, "load_news",
+                        lambda conn, news: {"id": news, "title": "Подорожал сахар | прогноз"})
+    study = {"strength": 2, "loss": {"fact": "p1", "how": "Затраты вырастут", "quote": "Подорожал сахар"}}
+    answers = iter([study, {"do": [{"for": "loss", "what": "Закупить сахар до роста, пока сахар подорожал"}]}])
+    text = impact.steps(SimpleNamespace(chat=lambda messages: json.dumps(next(answers), ensure_ascii=False)), None)
+    assert "найдены у 1, действие показано у 1." in text
+    assert "| Магнит | Подорожал сахар / прогноз | риск | Закупить сахар до роста, пока сахар подорожал |" in text
+    assert (tmp_path / "steps.md").read_text(encoding="utf-8") == text
 
 
 @pytest.mark.parametrize("answers, expected", [([], 0), ([("risk", 2), ("none", 0)], 0.5), ([("both", 1)], 0)])

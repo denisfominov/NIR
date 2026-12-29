@@ -5,12 +5,13 @@ export const KINDS = {opportunity: "Возможность", risk: "Риск", b
 const START = "В дайджест попадают новости, которые сейчас видны в ленте, кроме отмеченных «неважно», вместе с готовыми " +
   "разборами влияния.";
 
-// предложение с условием и точкой: модель ставит их по-разному
+// предложение с условием и точкой: модель ставит их по-разному, а условие бывает уже в самом выводе
 export const ended = (text, condition = "") => (text.replace(/[\s.]+$/, "") +
-  (condition ? ", если " + condition.replace(/[\s.]+$/, "") : "") + ".").replace(/^./, first => first.toUpperCase());
+  (condition && !text.includes(", если ") ? ", если " + condition.replace(/[\s.]+$/, "") : "") + ".").replace(/^./, first => first.toUpperCase());
 // разбор строками «подпись, текст», одинаково для письма, мессенджера и Word
-const lines = r => [["Выигрыш.", r.gain], ["Потери.", r.loss]].filter(([, side]) => side)
-  .map(([title, side]) => [title, ended(side.how, side.if)]).concat(r.check ? [["Проверить:", r.check]] : []);
+const lines = r => [["Возможность.", r.gain], ["Риск.", r.loss]].filter(([, side]) => side)
+  .map(([title, side]) => [title, ended(side.how, side.if)]).concat(r.do.map(step => ["Что сделать.", ended(step.what)]),
+    r.check ? [["Проверить:", r.check]] : []);
 
 // `feed` – что взять из ленты: новости, оценку влияния новости, запрос новой оценки, номер ленты, название и период
 export function digestActions(feed) {

@@ -67,6 +67,50 @@ def test_no_influence_without_strength():
     assert impact.checked("не JSON", COMPANY, TEXT)["kind"] == "none"
 
 
+class Adviser:
+    """Модель, которая сначала разбирает новость, а потом советует. Запоминает разговоры."""
+    def __init__(self, *steps):
+        self.steps, self.talks = steps, []
+
+    def chat(self, messages):
+        self.talks.append(messages)
+        return json.dumps({"do": [*self.steps]} if len(messages) > 2 else {"strength": 2, "gain": GAIN})
+
+    def known(self, messages):
+        return self.chat(messages) if len(messages) == 2 else None
+
+
+def test_steps_are_asked_in_the_same_talk():
+    step = {"for": "gain", "what": "Предложить заводу токарные станки со склада"}
+    model = Adviser(step)
+    found = impact.assess(model, COMPANY, NEWS)
+    assert found["do"] == [{"side": "gain", "what": step["what"]}] and found["kind"] == "opportunity"
+    first, second = model.talks
+    assert second[:2] == first and [one["role"] for one in second[2:]] == ["assistant", "user"]
+    assert f"- gain (возможность): {GAIN['how']}" in second[3]["content"] and "{found}" not in second[3]["content"]
+    assert impact.known(model, COMPANY, NEWS) is None                # шагов в кэше еще нет, разбор не готов
+    spoken = Adviser(step | {"what": "Предложить заводу договор о установке токарных станков"})
+    assert "договор об установке" in impact.assess(spoken, COMPANY, NEWS)["do"][0]["what"]
+
+
+@pytest.mark.parametrize("change", [
+    {"for": "loss"},                                                 # такого вывода в разборе нет
+    {"what": "Увеличить продажи токарных станков заводу"},           # это цель, а не действие
+    {"what": "Предложить покупателям новые условия"},                # ни слова из новости и профиля
+    {"what": "Предложить заводу токарные станки со скидкой 15%"}])   # такого числа нет
+def test_general_advice_is_dropped(change):
+    step = {"for": "gain", "what": "Предложить заводу токарные станки"} | change
+    assert impact.assess(Adviser(step), COMPANY, NEWS)["do"] == []
+
+
+def test_no_advice_without_consequences():
+    class Empty(Adviser):
+        def chat(self, messages):
+            assert len(messages) == 2                                # второй вопрос не задается
+            return json.dumps({"strength": 0})
+    assert impact.assess(Empty(), COMPANY, NEWS)["do"] == []
+
+
 def test_competitors_are_facts_too():
     company = COMPANY.model_copy(update={"competitors": [Fact(value="Пумори", source="s", terms=["Пумори"])]})
     assert "k1 – конкурент: Пумори" in impact.messages(company, NEWS, TEXT)[1]["content"]

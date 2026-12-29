@@ -227,6 +227,7 @@ def is_question(query: str) -> bool:
 def by_question(company, items, now: datetime, question: str, weights: Weights = Weights()) -> list[dict]:
     """Новости, по которым модель ответит на вопрос. Вопрос редко повторяет слова новостей, поэтому складываются места
     новости в трех списках: по словам вопроса, по близости к нему и по профилю компании (reciprocal rank fusion)."""
+    items = ask.without_reviews(question, items)
     by_id = {item["id"]: item for item in items}
     matches = {match.news_id: match for match in rank(company, items, now, len(items), weights)}
     words = {item["id"]: sentence for item, _, sentence in search(items, question, any_word=FUSED)}

@@ -13,6 +13,7 @@ const split = text => text.split(",").map(part => part.trim()).filter(Boolean);
 let known = {article: "", site: ""};                  // статья Википедии и сайт новой компании
 let report = {text: "", title: ""};                   // выбранные страницы годового отчета
 let options, profile, usual;                          // usual – темы, типичные для выбранной сферы деятельности
+let offers = [];                                      // темы, которые стоит добавить, судя по деньгам компании
 let changed = false;                                  // есть несохраненные правки: браузер переспросит перед уходом
 window.onbeforeunload = () => changed || undefined;
 $("form").oninput = () => { changed = true; };
@@ -42,6 +43,8 @@ async function open() {
     " Темы, сырье, покупатели и поставщики " +
     (body.okved ? "подставлены по отрасли, проверьте их." : "подставятся по ней.");
   const {hint, article, site, ...draft} = body;
+  offers = draft.offers ?? [];
+  delete draft.offers;
   known = {article, site};
   return draft;
 }
@@ -53,7 +56,7 @@ function fail(text) {
 }
 
 function fill() {
-  for (const field of ["name", "description"]) $(field).value = profile[field] || "";
+  for (const field of ["name", "description", "finance"]) $(field).value = profile[field] || "";
   $("aliases").value = (profile.aliases || []).join(", ");
   $("exclude").value = (profile.exclude || []).join(", ");
   // отрасль и подотрасль с самым длинным подходящим началом кода, как на сервере
@@ -130,6 +133,21 @@ $("okved").onchange = async () => {
   check();
 };
 
+// темы, на которые указывают деньги компании: их добавляет пользователь
+function offer() {
+  const fresh = offers.filter(one => !profile.chosen.topics.includes(one.key));
+  $("offers").innerHTML = fresh.map(one => `<p class="note">${esc(options.topics[one.key])}: ${esc(one.reason)}.
+    <button type="button" class="link" data-key="${esc(one.key)}">Добавить тему</button></p>`).join("");
+}
+$("offers").onclick = ({target}) => {
+  const found = offers.find(one => one.key === target.dataset.key);
+  if (!found) return;
+  profile.topics = [...profile.topics.filter(topic => topic.key !== found.key), found];
+  profile.chosen.topics.push(found.key);
+  changed = true;
+  picker("topics", options.topics);
+};
+
 function pickers() {
   picker("topics", options.topics);
   picker("operating_regions", Object.fromEntries(options.regions.map(name => [name, name])));
@@ -149,6 +167,7 @@ function picker(id, all) {
     picker(id, all);
   };
   $(id).onchange = ({target}) => { chosen.push(target.value); profile.picked.add(target.value); picker(id, all); };
+  if (id === "topics") offer();
 }
 
 function addRow(group, fact = {value: "", terms: []}) {
@@ -193,7 +212,7 @@ async function check() {
     row.cells[2].textContent = !terms.length ? "укажите слова для поиска"
       : common.length ? `слишком общее, в поиске не участвует: ${common.join(", ")}`
       : (guessed(row) ? "типично для отрасли, " : {checko: "по данным Чекко, ", site: "с сайта, ", wiki: "из Википедии, ",
-          report: "из отчета, ", news: "из новостей, "}[
+          report: "из отчета, ", news: "из новостей, ", payments: "из выписки банка, "}[
           read(row).source.replace(/\d$/, "")] ?? "") +
         (count ? `новостей: ${count}` : "пока не встречалось");
   }
@@ -234,6 +253,29 @@ $("report").onchange = async () => {
   if (!ok) return tell(body.detail);
   report = {text: body.text, title: "Годовой отчет: " + file.name.slice(0, 150)};
   tell(`Выбраны страницы ${body.pages.join(", ")} из ${body.total}. Нажмите «Дополнить из источников».`);
+};
+$("bank").onchange = async () => {
+  const file = $("bank").files[0], tell = text => { $("bank-note").textContent = text; };
+  if (!file) return tell("Файл не выбран.");
+  const {ok, body} = await api("/api/payments?okved=" + $("okved").value,
+    {method: "POST", body: file, headers: {"Content-Type": "text/plain"}});
+  if (!ok) return tell(body.detail);
+  let added = 0;
+  for (const group in body.facts) {
+    const told = new Set(body.facts[group].map(fact => fact.value.toLowerCase()));
+    rows(group).filter(row => guessed(row) && told.has(read(row).value.toLowerCase())).forEach(row => row.remove());
+    const present = new Set(rows(group).map(row => read(row).value.toLowerCase()));
+    for (const fact of body.facts[group].filter(fact => !present.has(fact.value.toLowerCase()))) added += !!addRow(group, fact);
+  }
+  if (body.finance)                                    // доли из выписки точнее отчетности, сведения о долге остаются
+    $("finance").value = `${body.finance} ${$("finance").value.replace(/Платежи[^.]*\.\s*/g, "")}`.trim();
+  offers = [...offers.filter(one => !body.offers.some(fresh => fresh.key === one.key)), ...body.offers];
+  profile.sources = [...profile.sources.filter(source => source.id !== body.source.id), body.source];
+  changed = true;
+  offer();
+  sources();
+  check();
+  tell(`Добавлено фактов: ${added}. ${body.finance} Уберите контрагентов, новости о которых не нужны.`);
 };
 $("read").onclick = async () => {
   const offer = reason => {
@@ -290,7 +332,7 @@ $("form").onsubmit = async event => {
   const reasons = Object.fromEntries(profile.topics.filter(t => !picked.has(t.key)).map(topic => [topic.key, topic]));
   const {ok, body} = await api("/api/company/" + profile.id, send({...saved, ...chosen,
     name: $("name").value.trim(), aliases: split($("aliases").value), okved: $("okved").value,
-    description: $("description").value.trim(), region: $("region").value, exclude: split($("exclude").value),
+    description: $("description").value.trim(), finance: $("finance").value.trim(), region: $("region").value, exclude: split($("exclude").value),
     topics: chosen.topics.map(key => reasons[key] ?? {key, source: USER,
       reason: usual.includes(key) && !picked.has(key) ? USUAL : "указано пользователем"}),
     ...Object.fromEntries(Object.keys(GROUPS).map(group => [group, rows(group).map(read)]))}, "PUT"));

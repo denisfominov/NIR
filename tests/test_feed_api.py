@@ -15,12 +15,12 @@ from docx import Document
 from fastapi.testclient import TestClient
 
 from backend import main
-from backend.company import store, wiki
+from backend.company import registry, store, wiki
 from backend.company.schema import CompanyProfile
 from backend.config import get_settings
-from backend.eval import report
+from backend.eval import m5, report
 from backend.llm.client import CachedClient
-from backend.match import ask, context, impact
+from backend.match import ask, context, impact, learned
 from backend.match.score import Evidence, Match
 from backend.news import collect
 from backend.news.sources import SOURCES
@@ -57,6 +57,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "WAIT", 0.0)
     monkeypatch.setattr(main, "KEEP", -1)                     # тесты меняют новости и сразу смотрят ленту
     monkeypatch.setattr(wiki, "card", lambda name: {})        # тесты в сеть не ходят
+    monkeypatch.setattr(registry, "activities", lambda inn: [])
     jobs.JOBS.clear()
     add_news([("a", "TASS", "Тестагро открыла завод", 2), ("b", "TASS", "Цены на фосфорные удобрения выросли", 5),
               ("c", "TASS", "Прогноз погоды", 1), ("d", "TASS", "Тестагро отчиталась", 24 * 10)])
@@ -315,7 +316,8 @@ def test_digest_is_word_file(client):
     body = {"company": "Тестагро", "period": "Лента за 3 дня", "entries": [
         {"title": "Тестагро открыла завод", "url": "https://tass.example/a", "source": "ТАСС",
          "published_at": "2026-12-17T10:00:00+00:00", "reasons": ["названа компания"],
-         "impact": {"kind": "Возможность", "lines": [["Выигрыш.", "Вырастет выпуск."], ["Проверить:", "объем"]]}}]}
+         "impact": {"kind": "Возможность",
+                    "lines": [["Возможность.", "Вырастет выпуск."], ["Что сделать.", "Закупить газ"]]}}]}
     response = client.post("/api/digest.docx", json=body)
     assert response.status_code == 200
     document = Document(BytesIO(response.content))
@@ -440,7 +442,7 @@ def test_first_news_are_studied_before_the_rest_are_checked(client, model, monke
     assert [n["id"] for n in body["news"] if n["settled"]] == ["a"]
     gate.set()
     wait(client, method="impact")
-    assert calls == ["проверка", "проверка", "разбор", "проверка", "проверка"]
+    assert calls == ["проверка", "проверка", "разбор", "разбор", "проверка", "проверка"]   # разбор и шаги
 
 
 def test_abandoned_reading_stops_and_starts_again(client, model, monkeypatch):
@@ -720,10 +722,20 @@ def test_error_from_thread_is_shown_once(client, tmp_path):
 
 
 def test_learned_feed(client, tmp_path):
-    assert client.get("/api/feed/fert", params={"method": "learned"}).status_code == 503
+    assert client.get("/api/feed/fert", params={"method": "learned"}).status_code == 503       # нет и строк dev
     save_m5(tmp_path, Model())
     news = wait(client, method="learned", k=2).json()["news"]
     assert news[0]["id"] == "a" and news[0]["level"] == "company"
+
+
+def test_learned_feed_works_right_after_installation(client, tmp_path, monkeypatch):
+    """Файла модели в репозитории нет, она обучается на сохраненных строках dev один раз."""
+    calls = []
+    monkeypatch.setattr(m5, "saved_data", lambda: ("X", "y", "groups"))
+    monkeypatch.setattr(learned, "train", lambda *data: calls.append(data) or SimpleNamespace(model=Model()))
+    assert wait(client, method="learned").json()["news"][0]["id"] == "a"
+    assert wait(client, method="learned", k=1).status_code == 200 and calls == [("X", "y", "groups")]
+    assert (tmp_path / "m5-start.pkl").exists() and not (tmp_path / "m5.pkl").exists()
 
 
 def test_unwanted_words_hide_news_except_in_search(client, monkeypatch):
@@ -910,6 +922,46 @@ def test_answer_may_name_only_the_day_of_the_news(text, shown):
             "published_at": "2026-12-18T10:30:00+00:00"}
     reply = json.dumps({"points": [{"text": text, "news": 1, "quote": "ставка снижена"}]}, ensure_ascii=False)
     assert len(ask.checked(reply, "Когда снизили ставку?", [item])["points"]) == shown
+
+
+PRICES = [("review", "2026-12-25T06:28", "Июль 2026. На 1 июля 2026 года доллар стоил ₽78, Brent – $71,5 за баррель."),
+          ("old", "2026-12-24T11:34", "Brent торгуется у $90,5 за баррель."),
+          ("fresh", "2026-12-25T05:23", "Цены на нефть слабо изменились, Brent закрылась на отметке $90,8 за баррель.")]
+
+
+def answers(question, *points):
+    """Что покажет сервис: `points` – утверждение модели, номер новости и цитата."""
+    items = [{"id": name, "title": text, "summary": "", "body": "", "published_at": f"{at}:00+00:00"}
+             for name, at, text in PRICES]
+    reply = {"points": [{"text": text, "news": number, "quote": quote} for text, number, quote in points]}
+    found = ask.checked(json.dumps(reply, ensure_ascii=False), question, items)
+    return [(point["text"], point["news"]) for point in found["points"]], found["dropped"]
+
+
+def test_current_price_comes_first_and_past_one_is_dated():
+    """На вопрос о цене нефти сервис первым называл июльское значение из обзора и дату не писал."""
+    said = [("Brent стоит $71,5", 1, "Brent – $71,5"), ("Brent стоит $90,5", 2, "у $90,5 за баррель"),
+            ("Brent стоит $90,8", 3, "на отметке $90,8")]
+    past = ("Brent стоит $71,5 (на 1 июля 2026 года)", "review")
+    assert answers("Сколько стоит баррель Brent?", *said) == (
+        [("Brent стоит $90,8", "fresh"), ("Brent стоит $90,5", "old"), past], 0)
+    # в вопросе с датой порядок не меняется, прогноз выше текущей цены сам не поднимается
+    assert answers("Сколько стоила нефть 24 декабря?", *said)[0][0] == past
+    later = ("Цены на нефть слабо изменились", 3, "Цены на нефть слабо изменились")
+    assert answers("Почем нефть?", said[1], later)[0] == [("Brent стоит $90,5", "old"), (later[0], "fresh")]
+
+
+def test_month_reviews_answer_only_questions_about_the_past():
+    news = [{"title": title} for title in ("Июль 2026: перебои с топливом", "Топливный кризис: итоги июня 2026-го",
+                                           "Рынок жилья в 2026 году: итоги года", "Brent подорожала")]
+    assert ask.without_reviews("Сколько стоит нефть?", news) == news[2:]
+    assert ask.without_reviews("Сколько стоила нефть в июле?", news) == news
+
+
+def test_quote_with_a_wrong_number_is_found_in_another_news():
+    said = ("Brent стоит $90,8", 2, "на отметке $90,8 за баррель")
+    assert answers("Почем нефть?", said, said) == ([("Brent стоит $90,8", "fresh")], 0)
+    assert answers("Почем нефть?", ("Brent стоит $95", 2, "на отметке $90,8 за баррель")) == ([], 1)
 
 
 def test_question_without_the_model_is_a_search(client):

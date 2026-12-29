@@ -93,6 +93,7 @@ class CompanyProfile(BaseModel):
     suppliers: list[Fact] = []
     competitors: list[Fact] | None = None             # None – не указаны, сервис предложит их по виду деятельности
     topics: list[Topic] = []
+    finance: str = Field(default="", max_length=600)  # куда уходят деньги. На отбор не влияет, нужно разбору влияния
     exclude: list[str] = []                           # новости с этими фразами сервис не показывает
     sources: list[Source] = Field(min_length=1)
 

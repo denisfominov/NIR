@@ -36,9 +36,16 @@ def model_path() -> Path:
     return get_settings().news_db_path.with_name("m5-service.pkl")
 
 
-def current_model() -> Path | None:
-    """Модель M5 для ленты: дообученная на отметках, а если ее нет – модель эксперимента."""
-    return next((path for path in (model_path(), report.RESULTS / "m5.pkl") if path.exists()), None)
+def current_model() -> Path:
+    """Модель M5 для ленты: дообученная на отметках, а если ее нет – модель эксперимента. В репозитории файла модели
+    нет, поэтому после установки она за несколько секунд обучается заново на тех же строках dev."""
+    first = model_path().with_name("m5-start.pkl")
+    with LOCK:
+        for path in (model_path(), report.RESULTS / "m5.pkl", first):
+            if path.exists():
+                return path
+        first.write_bytes(pickle.dumps({"training": learned.train(*m5.saved_data())}))
+    return first
 
 
 def untaught(marks) -> int:

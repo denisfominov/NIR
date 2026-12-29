@@ -13,7 +13,7 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from backend import factors, vocabulary
-from backend.company import catalog, checko, document, draft, press, registry, store, wiki
+from backend.company import catalog, checko, document, draft, payments, press, registry, store, wiki
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
@@ -103,13 +103,24 @@ def remove_profile(company_id: str):
     return {"ok": True}
 
 
+def _asked(query: str) -> str:
+    """Запрос для реестра. ИНН копируют с пробелами, дефисами, словом «ИНН» и вместе с КПП, лишнее убирается."""
+    digits = re.sub(r"[\W_]+|инн|кпп", "", query, flags=re.IGNORECASE)
+    if re.fullmatch(r"\d{10}(\d{9})?", digits):
+        return digits[:10]
+    return digits if re.fullmatch(r"\d{12,13}", digits) else query.strip()
+
+
 @router.get("/api/registry")
 def find_company(q: str = Query(min_length=2, max_length=100)):
     """Компании реестров ФНС по названию или ИНН и `articles` – статьи Википедии о компаниях, которые так называются.
     `complete` – ответили ли все источники, `company` – id компании, если она в сервисе уже есть."""
-    asked = q.strip()
-    if len(asked) < 2:
+    asked = _asked(q)
+    if len(re.findall(r"[^\W_]", asked)) < 2:
         raise HTTPException(422, "Введите хотя бы две буквы названия или ИНН.")
+    if re.fullmatch(r"\d{12}", asked):
+        raise HTTPException(422, "ИНН из 12 цифр у предпринимателей и физических лиц. Сервис составляет профили "
+                                 "организаций, их ИНН из 10 цифр.")
     if re.fullmatch(r"\d{10}", asked) and not registry.right_inn(asked):
         raise HTTPException(422, "Такого ИНН не бывает: не сходится контрольная цифра. Проверьте номер.")
     with ThreadPoolExecutor(1) as pool:
@@ -124,13 +135,15 @@ def find_company(q: str = Query(min_length=2, max_length=100)):
         articles, complete = [], False
     if refusal and not articles:
         raise HTTPException(503, str(refusal))
-    ours = {name.lower(): one.id for one in store.profiles().values() for name in (one.name, one.inn or "")}
+    known = store.profiles()
+    ours = {name.lower(): one.id for one in known.values() for name in (one.name, one.inn or "")}
+    checked = {one.inn: one.okved for one in known.values()}        # в реестре у «Магнита» аренда, в профиле розница
     return {"complete": complete,
             "articles": [{**one, "company": ours.get(registry.tidy(wiki.short(one["title"])).lower(), "")}
                          for one in articles],
             "found": [{"inn": one.inn, "company": ours.get(one.inn, ""), "name": one.title, "region": one.region,
                        "active": one.active, "exact": registry.exact(asked, one),
-                       "industry": _industry(one.okved)}
+                       "industry": _industry(checked.get(one.inn, one.okved))}
                       for one in found]}
 
 
@@ -188,26 +201,36 @@ def distinct(facts: dict[str, list[dict]], known: list[str] = ()) -> dict[str, l
 def new_company(inn: str):
     """Черновик профиля по записи реестра, данным Чекко, статье Википедии и справочнику отрасли. Он не сохраняется:
     пользователь сначала видит его в форме. `article` и `site` – статья и адрес сайта, которые прочтет модель, `hint` –
-    что пользователю стоит проверить."""
+    что пользователю стоит проверить, `offers` – темы, которые стоит добавить, судя по отчетности."""
     try:
         record = registry.record(inn)
     except registry.RegistryError as error:
         raise HTTPException(503, str(error)) from error
     if record is None:
         raise HTTPException(404, "Такого ИНН нет в реестре.")
-    known = checko.card(inn, record.okved)
-    if not record.okved and known:
-        record = replace(record, okved=known["okved"], activity=known["activity"])
-    listed = record.okved
+    with ThreadPoolExecutor(4) as pool:                 # источники друг от друга не зависят и спрашиваются разом
+        contracts = pool.submit(checko.card, inn, record.okved)
+        reading = pool.submit(wiki.card, registry.tidy(record.title))
+        codes = pool.submit(lambda: [] if wiki.clear(record.okved) else registry.activities(inn))
+        money = pool.submit(payments.statement, record)
+    known, listed = contracts.result(), record.okved
+    # в выписке ЕГРЮЛ основной код есть и у компании с закрытой отчетностью
+    for okved, activity in [*codes.result()[:1], (known.get("okved", ""), known.get("activity", ""))]:
+        if okved and not wiki.clear(record.okved):
+            record = replace(record, okved=okved, activity=activity)
+    code = record.okved
     try:
-        about, silent = wiki.card(registry.tidy(record.title)), ""
+        about, silent = reading.result(), ""
     except wiki.WikiError as error:                   # черновик собирается из остальных источников
         about, silent = {}, f"{error} Чтобы добавить описание, сферу и другие названия, откройте форму еще раз. "
     record, about = draft.with_article(record, about)
     if not wiki.clear(record.okved):                  # по коду холдинга «Инарктике» достались бы конкуренты Сбербанка
         record = replace(record, okved="", activity="")
-    found = compose(record, about, known.get("facts", {}))
-    return found | {"hint": silent + _what_to_check(listed, record.okved, about)}
+    found, rows = compose(record, about, known.get("facts", {})), money.result()
+    text, offers = payments.money(rows)
+    if text:
+        found |= {"finance": text, "sources": [*found["sources"], payments.statement_source(record, rows["year"])]}
+    return found | {"offers": offers, "hint": silent + _what_to_check(listed, code, record.okved, about)}
 
 
 @router.get("/api/draft")
@@ -254,16 +277,19 @@ def compose(record: registry.Record, about: dict, facts: dict) -> dict:
     return found | kept | {"article": about.get("title", ""), "site": about.get("site", "")}
 
 
-def _what_to_check(listed: str, okved: str, about: dict) -> str:
-    """Подсказка над формой: откуда взята сфера деятельности и та ли компания в статье."""
+def _what_to_check(listed: str, code: str, okved: str, about: dict) -> str:
+    """Подсказка над формой: откуда взята сфера деятельности и та ли компания в статье. `listed` – код из отчетности,
+    `code` – с учетом выписки ЕГРЮЛ, `okved` – выбранный."""
     hint = f"Описание взято из статьи Википедии «{about['title']}», проверьте, что она об этой компании. " if about \
         else ""
     if not okved:
         return hint + "По реестру не видно, чем занимается компания. Выберите сферу сами."
-    if okved != listed:
-        code = f"стоит код {listed}, по нему" if listed else "нет кода ОКВЭД, поэтому"
-        return hint + (f"В реестре {code} не видно, чем занимается компания. По Википедии определена "
+    if okved != code:
+        why = f"стоит код {code}, по нему" if code else "нет кода ОКВЭД, поэтому"
+        return hint + (f"В реестре {why} не видно, чем занимается компания. По Википедии определена "
                        f"сфера «{_industry(okved)}», проверьте ее.")
+    if code != listed:
+        return hint + f"Сфера «{_industry(okved)}» определена по основному коду выписки ЕГРЮЛ, проверьте ее."
     return hint
 
 
@@ -307,6 +333,20 @@ def read_document(content: bytes = Body(media_type="application/pdf")):
     return {"text": text, "pages": pages, "total": total}
 
 
+@router.post("/api/payments")
+def read_payments(okved: str = Query("", max_length=12), content: bytes = Body(media_type="text/plain")):
+    """Поставщики, покупатели, закупки и темы из выписки банка в формате 1С. Файл и суммы не сохраняются."""
+    try:
+        found = payments.from_bank(content)
+    except payments.PaymentsError as error:
+        raise HTTPException(422, str(error)) from error
+    offered = catalog.options(catalog.field(okved)).get("inputs", []) if okved else []
+    bought = PhraseMatcher({fact["value"]: fact["terms"] for fact in offered}).find(found.pop("purposes"))
+    facts = found["facts"] | {"inputs": [{**fact, "source": payments.BANK} for fact in offered
+                                         if fact["value"] in bought]}
+    return {**found, "facts": drop_common(facts), "source": payments.bank_source()}
+
+
 def _news_about(names: list[str]) -> str:
     now = datetime.now(timezone.utc)
     with closing(connect()) as conn:
@@ -314,25 +354,29 @@ def _news_about(names: list[str]) -> str:
 
 
 def _texts(body: Site) -> list[tuple[dict, str, str]]:
-    """Источники, из которых просили взять факты: запись для профиля, текст и почему его нет."""
-    found = []
-    if body.report.strip():
-        found.append((document.source(body.report_title), body.report.strip(), ""))
-    for number, site in enumerate(re.split(r"[\s,;]+", body.site.strip())[:ADDRESSES] if body.site.strip() else []):
-        source, text, problem = draft.site_source(site, number), "", ""
-        if not number and body.text.strip():                          # текст главного сайта пользователь вставил сам
-            text = body.text.strip()[:draft.SITE_CHARS]
-        else:
-            try:
-                text = draft.site_text(site)
-            except draft.SiteError as error:
-                problem = str(error)
-        found.append((source, text, problem))
-    if body.text.strip() and not body.site.strip():
+    """Источники, из которых просили взять факты: запись для профиля, текст и почему его нет. Страницы загружаются
+    одновременно."""
+    sites = re.split(r"[\s,;]+", body.site.strip())[:ADDRESSES] if body.site.strip() else []
+    own = body.text.strip()[:draft.SITE_CHARS]                         # текст главного сайта пользователь вставил сам
+
+    def read(place: tuple[int, str]) -> tuple[dict, str, str]:
+        number, site = place
+        source = draft.site_source(site, number)
+        try:
+            return source, own if own and not number else draft.site_text(site), ""
+        except draft.SiteError as error:
+            return source, "", str(error)
+
+    with ThreadPoolExecutor(ADDRESSES + 1) as pool:
+        pages = pool.map(read, enumerate(sites))
+        article = pool.submit(wiki.article, body.article) if body.article else None
+    found = [(document.source(body.report_title), body.report.strip(), "")] if body.report.strip() else []
+    found += pages
+    if own and not sites:
         found.append(({"id": "site", "title": "Текст о компании", "url": None, "accessed": date.today().isoformat()},
-                      body.text.strip()[:draft.SITE_CHARS], ""))
-    if body.article:
-        text = wiki.article(body.article)
+                      own, ""))
+    if article:
+        text = article.result()
         found.append(({"id": wiki.SOURCE, "title": "Википедия"}, text, "" if text else "Статья не открылась."))
     text = _news_about([body.name, *body.aliases])
     return [*found, (press.source(), text, "" if text else "За три месяца в заголовках новостей компания не названа.")]

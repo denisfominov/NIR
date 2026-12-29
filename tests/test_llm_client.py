@@ -67,7 +67,9 @@ def test_same_question_from_two_processes_does_not_lock_the_cache(tmp_path):
         model = "m"
 
         def chat(self, messages):
-            CachedClient(HttpClient("http://llm.local/v1", "m", transport=server("первый")[0]), path).chat(messages)
+            transport, _ = server("первый")
+            first = HttpClient("http://llm.local/v1", "m", transport=transport)
+            CachedClient(first, path).chat(messages)
             return "второй"
 
     assert CachedClient(Racing(), path).chat(MESSAGES) == "второй"

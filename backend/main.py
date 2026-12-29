@@ -201,10 +201,10 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(ah
     if query or method != "learned":
         found = _collected(company, hours, at, query)
     else:
-        model = training.current_model()
-        if model is None:
-            raise HTTPException(503, "Алгоритм этого режима еще не обучен. Отметьте несколько новостей и нажмите "
-                                     "«Обучить на моих отметках».")
+        try:
+            model = training.current_model()
+        except ValueError as error:                    # в папке results нет сохраненной разметки
+            raise HTTPException(503, f"Алгоритм этого режима не обучен: {error}") from None
         profile = hash(company.model_dump_json())      # после правки профиля лента считается заново
         key = (method, company_id, profile, hours, at and now, model.name, model.stat().st_mtime)
         job = jobs.poll(key, lambda job: feed.build(company, method, now, hours, job=job),
@@ -275,6 +275,7 @@ def _plain(found: dict) -> dict:
     found = found | {"check": re.sub(r"^проверить[,:]?\s+", "", found.get("check") or "", flags=re.I)}
     sides = {side: {name: text if name == "quote" else feed.plain(text) for name, text in found[side].items()}
              for side in impact.SIDES if found[side]}
+    sides["do"] = [step | {"what": feed.plain(step["what"])} for step in found["do"]]
     return {name: feed.plain(value) if isinstance(value, str) else value for name, value in found.items()} | sides
 
 

@@ -25,10 +25,15 @@ MOVES = [(re.compile(pattern, re.IGNORECASE), sign) for pattern, sign in MOVES]
 RUBLE = re.compile(rf"\bрубл|^{BANK} |официальн\w+ курс", re.IGNORECASE)
 UNSURE = re.compile(r"прогноз|ожида|мо(?:же|гу)т|буд[еу]т|станет|если|почему|аналитик|эксперт|\bриск|\bно\b|\?|цифров|"
                     r"бел[ао]рус|казахстан|узбекистан|киргиз|турц|украин", re.IGNORECASE)
-EFFECTS = {("sells", 1): ("gain", "Валютная выручка в рублях растет, а рублевые затраты остаются прежними"),
-           ("sells", -1): ("loss", "Валютная выручка в рублях уменьшается, а рублевые затраты остаются прежними"),
-           ("buys", 1): ("loss", "Закупки за валюту обходятся в рублях дороже"),
-           ("buys", -1): ("gain", "Закупки за валюту обходятся в рублях дешевле")}
+# (роль, знак): сторона, почему и что можно сделать
+EFFECTS = {("sells", 1): ("gain", "Валютная выручка в рублях растет, а рублевые затраты остаются прежними",
+                          "Договориться с банком о фиксации курса для ближайших валютных поступлений"),
+           ("sells", -1): ("loss", "Валютная выручка в рублях уменьшается, а рублевые затраты остаются прежними",
+                           "Пересчитать рублевую рентабельность экспортных заказов и цены новых контрактов"),
+           ("buys", 1): ("loss", "Закупки за валюту обходятся в рублях дороже",
+                         "Пересчитать цены на товары с импортной частью и сроки ближайших закупок"),
+           ("buys", -1): ("gain", "Закупки за валюту обходятся в рублях дешевле",
+                          "Перенести на более ранний срок закупки и платежи в валюте")}
 ROLES = {"sells": ("продает за валюту", "доля валютной выручки и условия ее защиты от курса"),
          "buys": ("закупает за валюту", "валюта контрактов и даты ближайших платежей")}
 
@@ -57,11 +62,12 @@ def effect(company: CompanyProfile, item) -> dict | None:
     (way, quote), part = move(item.get("title", "")), role(company)
     if not way or not part:
         return None
-    side, how = EFFECTS[part, way]
+    side, how, step = EFFECTS[part, way]
     does, check = ROLES[part]
     fact = next(fact.text for fact in profile_facts(company) if fact.key == "fx")
     condition = f"рубль останется {'слабым' if way > 0 else 'крепким'} до расчетов"
     return {"kind": "opportunity" if side == "gain" else "risk", "gain": None, "loss": None,
             "sense": f"Рубль {'ослаб' if way > 0 else 'укрепился'}, компания {does}",
             side: {"how": how, "if": condition, "quote": quote, "fact": fact},
-            "strength": 1, "term": "месяцы", "check": check, "type": "цены и курсы", "dropped": 0}
+            "strength": 1, "term": "месяцы", "check": check, "type": "цены и курсы", "dropped": 0,
+            "do": [{"side": side, "what": step}]}

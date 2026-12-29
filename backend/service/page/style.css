@@ -103,7 +103,7 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
 .risk { color: var(--risk); }
 .opportunity { color: var(--good); }
 
-/* итог разбора влияния: слева выигрыш, справа потери */
+/* итог разбора влияния: слева возможности, справа риски */
 #overview:not(:empty) { padding: 14px 0 6px; border-bottom: 1px solid var(--line); }
 .sides { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 0 30px; }
 .sides h3 { font-size: 15px; margin: 0 0 4px; }

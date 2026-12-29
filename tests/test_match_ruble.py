@@ -2,6 +2,7 @@
 import pytest
 
 from backend.company.schema import USUAL, CompanyProfile
+from backend.llm.client import OffClient
 from backend.match import impact, ruble
 
 
@@ -38,10 +39,11 @@ def test_way_of_the_ruble(title, way):
     (("fx", "foreign_trade"), "Рубль ослаб к доллару", "risk"),
     (("fx", "foreign_trade"), "Рубль укрепился к доллару", "opportunity")])
 def test_side_follows_from_the_profile(topics, title, kind):
-    found = impact.assess(None, company(*topics), news(title))          # модель не нужна
+    found = impact.assess(OffClient(), company(*topics), news(title))          # модель не нужна
     side = found["gain" if kind == "opportunity" else "loss"]
     assert found["kind"] == kind and side["quote"] in title and side["fact"].startswith("тема: Курс рубля")
-    assert found == impact.known(None, company(*topics), news(title))
+    assert [step["side"] for step in found["do"]] == ["gain" if kind == "opportunity" else "loss"]
+    assert found == impact.known(OffClient(), company(*topics), news(title))
 
 
 def test_typical_topics_do_not_tell_the_role():

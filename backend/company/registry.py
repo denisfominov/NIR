@@ -9,8 +9,11 @@ import re
 import time
 from dataclasses import dataclass
 from functools import partial
+from io import BytesIO
 
 import httpx
+from pypdf import PdfReader
+from pypdf.errors import PyPdfError
 
 from backend import vocabulary
 
@@ -23,6 +26,8 @@ FORMS = re.compile(r"^(?:(?:(?:МК)?(?:ООО|ПАО|АО)|ОАО|ЗАО|НАО
                    r"(?:(?:ТД|КЗ|УК|ГК|ГМК|НПО|НПП|НПК|ПО|ПКФ|АК|СЗ)\s+(?=\S{4}))?")
 TAIL = re.compile(r"\s+(?:СЗ|ИМ\.?\s.+)$", re.I)     # «ПИК СЗ», «Татнефть им. В.Д. Шашина»: в новостях так не пишут
 COMMON = {"республика", "область", "край", "автономная", "народная", "федеральная", "территория"}
+ACTIVITY = re.compile(r"вида\s+деятельности\s+(\d\d(?:\.\d{1,2}){0,3})\s+(.+?)\s+\d+\s+ГРН", re.S)      # строка выписки
+FOOTER = re.compile(r"Страница\s+\d+\s+из\s+Выписка из ЕГРЮЛ\s+\S+\s+\S+\s+ОГРН\s+\d+\s+\d+")       # между страницами
 LATER = "Повторите через несколько минут или введите данные вручную."
 _seen: dict[str, "Record"] = {}                       # найденное в поиске: при выборе компании реестр не спрашивается
 
@@ -144,3 +149,29 @@ def record(inn: str, http: httpx.Client | None = None) -> Record | None:
         except (httpx.HTTPError, ValueError):
             pass                                      # без названия кода профиль все равно можно собрать
     return found
+
+
+def activities(inn: str, http: httpx.Client | None = None) -> list[tuple[str, str]]:
+    """Коды и названия видов деятельности из выписки ЕГРЮЛ, первым стоит основной. Выписка есть у любой компании, в том
+    числе у той, чья отчетность закрыта и о которой нет статьи в Википедии. Из файла берутся только коды: остальное, в
+    том числе сведения о людях, не читается и не сохраняется. Пустой список, если ФНС не ответила."""
+    http = http or httpx.Client(headers=HEADERS, timeout=15, follow_redirects=True)
+    try:
+        asked = http.post(EGRUL, data={"query": inn}).raise_for_status().json()
+        for _ in range(10):
+            found = http.get(f"{EGRUL}/search-result/{asked['t']}").raise_for_status().json()
+            if "rows" in found:
+                break
+            time.sleep(0.5)
+        paper = next(row["t"] for row in found["rows"] if row.get("i") == inn)
+        if http.get(f"{EGRUL}/vyp-request/{paper}").raise_for_status().json().get("captchaRequired"):
+            return []
+        for _ in range(15):
+            time.sleep(1)
+            if http.get(f"{EGRUL}/vyp-status/{paper}").raise_for_status().json().get("status") == "ready":
+                break
+        content = http.get(f"{EGRUL}/vyp-download/{paper}", headers={"Accept": "*/*"}).raise_for_status().content
+        text = "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(content)).pages)
+    except (httpx.HTTPError, PyPdfError, ValueError, KeyError, StopIteration):
+        return []
+    return [(code, " ".join(name.split())) for code, name in ACTIVITY.findall(FOOTER.sub(" ", text))]

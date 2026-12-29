@@ -24,7 +24,7 @@ SITE = "Завод выпускает токарные станки для ма�
 
 def profile_only(answer: dict) -> dict:
     """Профиль без подсказок форме, их страница убирает перед сохранением."""
-    return {key: value for key, value in answer.items() if key not in ("article", "site", "hint")}
+    return {key: value for key, value in answer.items() if key not in ("article", "site", "hint", "offers")}
 
 
 def http(answer):
@@ -79,10 +79,28 @@ def test_company_is_found_among_namesakes():
         'ПАО "СТАНКОЗАВОД"', 'ООО "СТАНКОЗАВОД"', 'ООО "СТАНКОЗАВОД-СЕРВИС"', 'АО "СТАНКОЗАВОД"']
 
 
-@pytest.mark.parametrize("asked", ["    ", "0000000000", "5904038294"])
+@pytest.mark.parametrize("asked", ["    ", "!!!", "0000000000", "5904038294", "500100732259"])
 def test_impossible_query_is_not_sent_to_registry(client, monkeypatch, asked):  # noqa: F811
     monkeypatch.setattr(registry, "search", lambda query: pytest.fail("запрос ушел в реестр"))
     assert isinstance(client.get("/api/registry", params={"q": asked}).json()["detail"], str)
+
+
+@pytest.mark.parametrize("asked", ["5904038293", " 59 0403 8293", "ИНН: 5904038293", "5904-038-293",
+                                   "ИНН/КПП 5904038293/590401001"])
+def test_copied_inn_is_understood(client, monkeypatch, asked):  # noqa: F811
+    """Раньше ИНН с пробелами искался как название и находил посторонние компании."""
+    queries = []
+    monkeypatch.setattr(registry, "search", lambda query: (queries.append(query) or [RECORD], True))
+    found = client.get("/api/registry", params={"q": asked}).json()
+    assert queries == ["5904038293"] and len(found["found"]) == 1 and found["articles"] == []
+
+
+def test_known_company_is_shown_with_its_checked_industry(client, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(store, "load_profiles", lambda folder=None: {} if folder else {
+        "fert": COMPANY.model_copy(update={"inn": RECORD.inn, "okved": "47.11"})})
+    monkeypatch.setattr(registry, "search", lambda query: ([RECORD], True))
+    found = client.get("/api/registry", params={"q": RECORD.inn}).json()["found"][0]
+    assert found["company"] == "fert" and found["industry"] == "Розничная торговля"
 
 
 def test_registry_errors_are_explained(monkeypatch):
@@ -382,6 +400,8 @@ def test_draft_is_filled_with_typical_facts(client, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.parametrize("okved, activity, products", [
+    ("10.51.3", "Производство сыра и сырных продуктов", ["сыр"]),
+    ("27.32", "Производство прочих проводов и кабелей", ["кабели и провода"]),
     ("15.20", "Производство обуви", ["обувь"]), ("42.11", "Строительство автомобильных дорог", ["дороги и мосты"]),
     ("08.11", "Добыча декоративного камня", []),
     ("06.10", "Добыча сырой нефти и нефтяного (попутного) газа", ["нефть"])])
@@ -587,3 +607,37 @@ def test_site_map_replaces_scripted_menu(monkeypatch):
     answer = http(lambda request: httpx.Response(200 if request.url.path in pages else 404,
                                                  html=pages.get(request.url.path, "")))
     assert "токарные станки" in draft.site_text("zavod.example", answer)
+
+
+def test_activity_comes_from_the_register_extract(client, monkeypatch):  # noqa: F811
+    """Код из выписки берется, если в отчетности его нет или по нему не видно, чем занимается компания."""
+    for okved, asked in (("", 1), ("70.10", 1), ("25.62", 0)):
+        calls = []
+        record = registry.Record("5904038293", 'АО "СТАН"', "", True, okved, "Обработка изделий" if okved else "")
+        monkeypatch.setattr(registry, "record", lambda inn, record=record: record)
+        monkeypatch.setattr(registry, "activities", lambda inn, calls=calls: calls.append(inn) or [
+            ("28.41", "Производство станков"), ("46.62", "Торговля станками")])
+        found = client.get("/api/draft/5904038293").json()
+        assert found["okved"] == ("28.41" if asked else "25.62") and len(calls) == asked
+        assert ("выписки ЕГРЮЛ" in found["hint"]) == bool(asked)
+
+
+def test_register_extract_gives_only_codes(monkeypatch):
+    page = ("Генеральный директор ИВАНОВ ИВАН\n60 Код и наименование вида деятельности 28.41 Производство\n"
+            "Страница 3 из Выписка из ЕГРЮЛ 27.12.2026 02:04 ОГРН 1025900000000 52\n"
+            "металлообрабатывающего оборудования\n61 ГРН и дата внесения\n"
+            "63 Код и наименование вида деятельности 46.62.1 Торговля станками\n64 ГРН и дата")
+    monkeypatch.setattr(registry, "PdfReader", lambda file: SimpleNamespace(
+        pages=[SimpleNamespace(extract_text=lambda: page)]))
+    monkeypatch.setattr(registry.time, "sleep", lambda seconds: None)
+    answers = {"search-result": {"rows": [{"i": "5904038293", "t": "лист"}]}, "vyp-request": {"captchaRequired": False},
+               "vyp-status": {"status": "ready"}}
+
+    def answer(request):
+        step = request.url.path.split("/")[1]
+        return httpx.Response(200, json={"t": "вопрос"} if request.method == "POST" else answers[step]) \
+            if step in answers or request.method == "POST" else httpx.Response(200, content=b"%PDF")
+    assert registry.activities("5904038293", http(answer)) == [
+        ("28.41", "Производство металлообрабатывающего оборудования"), ("46.62.1", "Торговля станками")]
+    answers["vyp-request"] = {"captchaRequired": True}               # ФНС просит картинку: дальше сервис не идет
+    assert registry.activities("5904038293", http(answer)) == []

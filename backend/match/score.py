@@ -151,7 +151,8 @@ def score(matcher: CompanyMatcher, item, now: datetime, weights: Weights = Weigh
             bonus = weights.title_bonus if any(e.in_title for e in of_kind) else 1.0
             total += getattr(weights, kind) * bonus
     doubts = matcher.doubts(item, any(e.kind == "name" for e in evidence))
-    total *= freshness(published(item), now, weights.half_life_hours) * weights.doubt ** len(doubts)
+    fresh = freshness(published(item), now, weights.half_life_hours)
+    total *= fresh * weights.doubt ** len(doubts)
     return Match(item["id"], total, evidence, doubts)
 
 

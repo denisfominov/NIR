@@ -9,8 +9,8 @@ const ABOUT = {
     что близко к профилю по смыслу. Затем языковая модель читает начало каждой новости и решает, о делах ли компании
     событие или слова из профиля стоят в нем случайно. Случайные новости убраны в конец.`,
   impact: `<b>Что новость даст компании.</b> Языковая модель читает до конца первые 20 новостей ленты «По профилю»
-    и продумывает последствия: на чем компания заработает, на чем потеряет, при каком
-    условии и когда. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
+    и продумывает последствия: какие возможности и риски они несут, при каком условии и когда, что компания может
+    сделать. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
   learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на отметках
     «полезно», «средне», «неважно».`,
   search: `Сервис ищет новости, где есть все слова запроса в любой форме. Выше те, что лучше подходят к запросу и связаны
@@ -448,13 +448,14 @@ function overview() {
     const fact = n => impact(n)[side].fact;
     const found = read.filter(n => impact(n)[side]).sort((a, b) => a.said - b.said || b.context - a.context)
       .filter((n, place, all) => all.findIndex(other => fact(other) === fact(n)) === place).slice(0, 4);
-    return found.length ? `<div><h3>${title}</h3><ol>${found.map(n => `<li>${esc(ended(impact(n)[side].how))}
+    return found.length ? `<div><h3>${title}</h3><ol>${found.map(n => `<li>${esc(ended(impact(n)[side].how))}${
+      impact(n).do.filter(step => step.side === side).slice(0, 1).map(step => ` <b>${esc(ended(step.what))}</b>`)}
       <button class="link" data-go="${esc(n.id)}">новость ${n.rank}</button></li>`).join("")}</ol></div>` : "";
   };
-  $("overview").innerHTML = read.length ? `<p>Разобрано новостей: ${read.length}. Только выигрыш обещают
-    ${kind("opportunity")}, только потери ${kind("risk")}, и то и другое ${kind("both")}, без последствий
-    ${kind("none")}.</p><div class="sides">${list("gain", "Где компания может заработать")}${
-    list("loss", "Где может потерять")}</div>` : "";
+  $("overview").innerHTML = read.length ? `<p>Разобрано новостей: ${read.length}. Возможность – в ${
+    kind("opportunity")}, риск – в ${kind("risk")}, и то и другое – в ${kind("both")}, без последствий – ${
+    kind("none")}.</p><div class="sides">${list("gain", "Возможности")}${
+    list("loss", "Риски")}</div>` : "";
 }
 const refresh = () => { if (items.length) render(); };  // пока лента загружается, рисовать нечего
 const ALL = {level: "", mark: "", fact: "", type: ""};
@@ -524,14 +525,15 @@ function news(n) {
       n.where ? `<p class="note">${esc(n.where)}.</p>` : ""}</div></div>`;
 }
 
-// последствия новости: в каком смысле она о компании, на чем компания выиграет и на чем потеряет
+// последствия новости: в каком смысле она о компании, какие в ней возможность и риск и что можно сделать
 function impactHtml(n) {
   const r = impact(n), note = notes[key(n)] || (waiting.has(n.id) ? "Модель продумает последствия этой новости…" : "");
   if (!r) return note ? `<p class="impact note">${esc(note)}</p>` : "";
   const side = (name, title, s) => s ? `<p><b class="${name}">${title}.</b> ${esc(ended(s.how, s.if))}
     <span class="note">Основание: ${esc(short(s.fact))}, «${esc(short(s.quote, 110))}».</span></p>` : "";
-  return `<div class="impact"><p>${esc(ended(r.sense))}</p>${side("opportunity", "Выигрыш", r.gain)}${
-    side("risk", "Потери", r.loss)}</div>`;
+  return `<div class="impact"><p>${esc(ended(r.sense))}</p>${side("opportunity", "Возможность", r.gain)}${
+    side("risk", "Риск", r.loss)}${r.do.length ? `<p><b>Что можно сделать.</b> ${
+      r.do.map(step => esc(ended(step.what))).join(" ")}</p>` : ""}</div>`;
 }
 const verdict = r => `<b class="${r.kind}">${KINDS[r.kind]}</b><p>${r.kind === "none" ? "" :
   `${r.term ? TERMS[r.term] + ".<br>" : ""}Вид события: ${esc(r.type)}.${

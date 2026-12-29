@@ -39,7 +39,14 @@
     <span class="note" id="report-note">Файл PDF, если он есть. Сервис выберет страницы о продукции, сырье, покупателях и
     рынках, модель прочитает их вместе с сайтом. Сам файл не сохраняется.</span></div>
   <div id="groups"></div>
-  <div class="field"><span>Темы</span><div id="topics"></div>
+  <div class="field"><label for="finance">Куда уходят деньги</label>
+    <textarea id="finance" rows="2" maxlength="600"></textarea>
+    <span class="note">Из открытой отчетности ФНС, если компания ее не закрыла. Это поле видит модель в режиме «Разбор
+    влияния», на отбор новостей оно не влияет.</span></div>
+  <div class="field"><label for="bank">Выписка банка</label><input type="file" id="bank" accept=".txt,text/plain">
+    <span class="note" id="bank-note">Файл «1С» (kl_to_1c.txt) из интернет-банка. Сервис возьмет из него крупнейших
+    поставщиков и покупателей и доли платежей. Файл и суммы не сохраняются, платежи людям пропускаются.</span></div>
+  <div class="field"><span>Темы</span><div><div id="topics"></div><div id="offers"></div></div>
     <span class="note">О чем еще важно знать компании: ставки, курсы, пошлины, цены на сырье.</span></div>
   <div class="field"><span>Регион</span><select id="region"></select></div>
   <div class="field"><span>Где еще работает</span><div id="operating_regions"></div></div>
