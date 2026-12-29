@@ -49,6 +49,16 @@ def http(monkeypatch):
     return httpx.Client(transport=httpx.MockTransport(answer))
 
 
+@pytest.mark.parametrize("spheres, about, okved", [
+    (["общественное питание", "розничная торговля"], "Сеть кофеен.", "56"),          # первая сфера главная
+    (["пивоваренная промышленность"], "Пивоваренная компания, работает с 1990 года.", "01"),
+    (["телекоммуникационная индустрия"], "Торговая марка оператора, оказывает услуги мобильной связи.", "61"),
+    (["лесная промышленность"], "Холдинг, торгующийся на Московской бирже.", "13")])
+def test_sphere_is_named_by_the_editor(spheres, about, okved):
+    """«Торговая марка» не делает оператора связи торговой компанией, а «биржа» – финансовой."""
+    assert wiki.sphere({"spheres": spheres, "about": about}) == okved
+
+
 def test_company_is_told_from_other_articles(http):
     found = wiki.card("Полюс", http)
     assert (found["title"], found["site"], found["spheres"]) == ("Полюс (компания)", "https://polus.example/",
@@ -194,7 +204,7 @@ def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F81
     monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ПОЛЮС"', "", True, "68.20"))
     found = client.get("/api/draft/5904038293").json()
     assert found["okved"] == "47" and found["description"] == "Российская сеть супермаркетов."
-    assert "68.20" in found["hint"] and "сфера «Оптовая и розничная торговля»" in found["hint"]
+    assert "68.20" in found["hint"] and "сфера «Розничная торговля»" in found["hint"]
     assert found["site"] == "https://p.example"
     assert "wiki" in {source["id"] for source in found["sources"]} and "Polus" in found["aliases"]
     assert found["products"][0] == {"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}

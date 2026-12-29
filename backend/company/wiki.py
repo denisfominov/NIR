@@ -30,6 +30,10 @@ GROUP = "Группа "                                     # «Группа Р�
 LABELS = 50                                           # больше объектов за один запрос Викиданные не отдают
 # коды, по которым не видно, чем занимается холдинг: аренда и управление недвижимостью, холдинги, управление компаниями
 UNCLEAR = ("64.2", "64.9", "68", "70.1", "70.2", "82.9")
+# названия сфер, которых нет среди слов для новостей, и код отрасли
+CALLED = ((r"пищев\w+ промышл|пивовар|производство (пива|напитк)|рыбо(лов|промышл)|аквакульт", "10"),
+          (r"лесн\w+ промышл|целлюлоз|древесин", "16"), (r"телекоммуникац", "61"), (r"компьютерн\w+ безопасн", "62"))
+ASIDE = re.compile(r"торгов\w+ марк\w+|\w*торгу\w+ на \w+ бирж\w+", re.I)      # «торгуется на бирже» сферы не называет
 SECTIONS = re.compile(r"деятельн|продук|производств|рынк|структур|описани|актив", re.I)
 TEXT_CHARS = 5000                                     # одна часть для модели
 TIMEOUT, PATIENCE, HURRY = 5, 15, 4                   # секунд на один ответ, на вопрос с повторами и в поиске компании
@@ -172,15 +176,28 @@ def first_sentence(about: str) -> str:
     return says[:1].upper() + says[1:] + "." if says else ""
 
 
+def _told(text: str) -> Counter:
+    """Факторы отраслей и подотраслей, о которых говорит текст, и число слов о каждом."""
+    text = ASIDE.sub(" ", text)
+    seen = Counter({factor: sum(word not in ("промышленность", "производство") for word in found)      # у любого завода
+                    for factor, found in text_factors(text).items() if factor.startswith(("industry:", "branch:"))})
+    for said, code in CALLED:
+        seen[factors.field_of(code)] += bool(re.search(said, text, re.I))
+    return +seen
+
+
 def sphere(known: dict) -> str:
-    """Код ОКВЭД сферы, слова которой чаще встречаются в сферах из Викиданных, в первом предложении и в начале статьи.
-    Сначала выбирается отрасль вместе с ее подотраслями, затем подотрасль внутри нее."""
+    """Код ОКВЭД сферы, о которой чаще говорят сферы из Викиданных, первое предложение и начало статьи. Сначала
+    выбирается отрасль вместе с ее подотраслями, затем подотрасль внутри нее. Сфера из Викиданных – один голос, сколько
+    бы слов в ней ни совпало, а первая весит больше остальных."""
     words = vocabulary.load()
     count, parent = Counter(), {key: factors.industry_of(entry["okved"][0]) for key, entry in words["branches"].items()}
-    texts = (("\n".join(known["spheres"]), 2), (first_sentence(known["about"]), 1), (known["about"], 1))
-    for text, weight in texts:                        # сферу в Викиданных указал редактор, это надежнее отдельных слов
-        for factor, seen in text_factors(text).items():
-            count[factor] += weight * sum(word != "промышленность" for word in seen)      # слово есть у любого завода
+    for number, name in enumerate(known["spheres"]):  # сферу указал редактор, это надежнее отдельных слов
+        told = _told(name)
+        for factor in told:
+            count[factor] += (2 if number else 3) / len(told)
+    for text in (first_sentence(known["about"]), known["about"]):
+        count += _told(text)
     totals = Counter({key: count[factors.industry(key)] for key in words["industries"]})
     for key, industry in parent.items():
         totals[industry] += count[factors.branch(key)]

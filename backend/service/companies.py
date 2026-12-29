@@ -230,8 +230,9 @@ def company_from_article(article: str = Query(min_length=1, max_length=200)):
 
 
 def _industry(okved: str) -> str:
-    """Название отрасли по коду ОКВЭД."""
-    return feed.plain(factors.industry_label(factors.industry_of(okved)) or "")
+    """Название подотрасли, а если ее нет – отрасли по коду ОКВЭД."""
+    field = factors.field_of(okved)
+    return feed.plain(factors.field_label(field)) if field else ""
 
 
 def compose(record: registry.Record, about: dict, facts: dict) -> dict:

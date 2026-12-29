@@ -332,6 +332,7 @@ def test_options_for_form(client):  # noqa: F811
 def test_topics_of_a_neighbour_industry_are_not_suggested():
     """Химия и медицина в словаре – одна отрасль, но цены на нефть аптекам не нужны, а законы о лекарствах – заводу."""
     assert "commodities:oil_gas" in catalog.topics("20.15") and "commodities:oil_gas" not in catalog.topics("21.20")
+    assert "tourism" in catalog.topics("55.10") and "tourism" not in catalog.topics("56.10")
     assert "healthcare_regulation" in catalog.topics("21.20") and "healthcare_regulation" not in catalog.topics("20.15")
 
 

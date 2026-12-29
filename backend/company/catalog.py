@@ -20,7 +20,7 @@ from backend.match.text import lemmas
 SOURCE = "industry"
 WIDE = {"transport_logistics": "freight", "it_telecom": "it", "power_utilities": "power",
         "chemicals_pharma": "chemicals"}              # у отрасли, разбитой на подотрасли, своего раздела нет
-ALIEN = {"pharma": "commodities:oil_gas", "chemicals": "healthcare_regulation"}
+ALIEN = {"pharma": "commodities:oil_gas", "chemicals": "healthcare_regulation", "restaurants": "tourism"}
 GUESSED = ("inputs", "customers", "suppliers")        # одинаковы у многих компаний отрасли, продукция – нет
 # слова из названий кодов ОКВЭД, которые о продукции не говорят: «производство обуви» и «производство бумаги»
 COMMON = {"производство", "добыча", "строительство", "перевозка", "образование", "услуга", "продукт", "продукция",
@@ -43,7 +43,8 @@ def field(okved: str) -> str:
 
 
 def topics(okved: str) -> list[str]:
-    """Темы, типичные для отрасли. Химия и медицина в словаре – одна отрасль, поэтому тема соседней части убирается."""
+    """Темы, типичные для отрасли. Химия и медицина в словаре – одна отрасль, рестораны и туризм тоже,
+    поэтому тема соседней части убирается."""
     return [key for key in factors.industry_factors(factors.industry_of(okved))
             if key != ALIEN.get(factors.branch_of(okved))]
 
