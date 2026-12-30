@@ -1,3 +1,5 @@
+"""Словарь отраслей, тем, стран, регионов и служебных слов, `vocabulary.json`."""
+
 import json
 from functools import lru_cache
 from pathlib import Path

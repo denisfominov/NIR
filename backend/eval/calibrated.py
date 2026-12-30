@@ -1,4 +1,4 @@
-"""Второй судья, откалиброванный по оценкам человека, и сравнение лент по нему. Пишет `results/judge.md`.
+"""Судья, откалиброванный по оценкам человека, и сравнение лент по нему. Пишет `results/judge.md`.
 
     uv run python -m backend.eval.calibrated                # таблицы по сохраненным баллам, модель не нужна
     uv run python -m backend.eval.calibrated ask test       # спросить судью о недостающих парах
@@ -6,7 +6,7 @@
 Основной судья (`judge_v3`) строже человека в несколько раз. Здесь вопрос переписан (`judge_v4`), модель отвечает одной
 цифрой, а балл – среднее по вероятностям цифр 0–3. Границы ступеней подобраны на 12 компаниях, на других 12 судья
 проверен один раз. Условия и порядок проверки записаны в журнале `data/labels/README.md` 27.12.2026 до расчета. Таблицы
-отчета остаются по прежнему судье, этот показывает, не держатся ли выводы на его строгости.
+отчета остаются по основному судье, этот показывает, не держатся ли выводы на его строгости.
 """
 
 import json
@@ -27,11 +27,18 @@ PROMPT = judge.PROMPT.with_name("judge_v4.md")
 LIMITS = (1.0, 1.77, 1.91)                                 # с каких баллов ставятся 1, 2 и 3
 WEEKS = {"test": "18.12–21.12", "service": "22.12–23.12"}
 TITLES = {"test": "test, 18–21.12", "service": "сервис, 22–23.12", "others": "случайные отложенные, 24–26.12"}
-JUDGES = {"old": "прежний, `judge_v3`", "new": "откалиброванный, `judge_v4`"}
+JUDGES = {"old": "основной, `judge_v3`", "new": "откалиброванный, `judge_v4`"}
 
 
 def step(score: float) -> int:
     return int(np.digitize(score, LIMITS))
+
+
+def score(client, company, news: dict, week: str) -> float:
+    """Балл судьи от 0 до 3: среднее по вероятностям цифр."""
+    said = judge.messages(company, news, week)
+    said[0]["content"] = PROMPT.read_text(encoding="utf-8").rstrip()
+    return round(value(client.choose(said, "0123")), 3)
 
 
 def by_human(saved: dict) -> list[dict]:
@@ -46,7 +53,7 @@ def by_human(saved: dict) -> list[dict]:
 
 
 def closer(rows: list[dict], draws: int = 3000) -> tuple[float, float, float]:
-    """На сколько каппа с человеком у нового судьи выше, и 95% интервал, бутстреп по компаниям."""
+    """На сколько каппа с человеком у откалиброванного судьи выше, и 95% интервал, бутстреп по компаниям."""
     def gap(found: list[dict]) -> float:
         human = [row["human"] for row in found]
         new, old = (labels.cohen_kappa([row[name] for row in found], human) for name in ("new", "old"))
@@ -79,7 +86,7 @@ def feeds() -> dict[str, tuple[dict, list[tuple[str, str]]]]:
             "service": (json.loads(service_check.SAVED.read_text(encoding="utf-8"))["tops"],
                         [(service_check.SERVICE, service_check.WORDS), (service_check.CHECKED, service_check.PLAIN)]),
             "others": ({one["name"]: random["feeds"][one["name"]] for one in random["companies"]
-                        if one["part"] == "held"}, [("model", "BM25")])}
+                        if one["part"] == "held"}, [("model", "BM25"), ("model", "words")])}
 
 
 def graded(scores: dict[str, float], tops: dict) -> dict[str, dict[str, int]]:
@@ -111,14 +118,35 @@ def compared(saved: dict) -> list[str]:
                 alien = [f"{found.count(0) / len(found):.0%}" for found in shown]
                 diff, low, high = metrics.paired_bootstrap_difference(ours, theirs)
                 p = metrics.paired_permutation_test(ours, theirs)
-                lines.append(f"| {TITLES[part]} | {len(names)} | {one} и {other} | {np.mean(ours):.3f} и "
+                titles = " и ".join(others.FEEDS.get(name, name) for name in (one, other))
+                lines.append(f"| {TITLES[part]} | {len(names)} | {titles} | {np.mean(ours):.3f} и "
                              f"{np.mean(theirs):.3f} | {diff:+.3f} ({low:+.3f}…{high:+.3f}) | {p:.4f} | "
                              f"{good[0]} и {good[1]} | {alien[0]} и {alien[1]} |")
     return lines
 
 
+def parts(saved: dict) -> list[str]:
+    """M3 на test без одной из частей: те же ленты, что в `results/test.md`, оценки этого судьи."""
+    if "test" not in saved:
+        return []
+    runs = report.read_runs("test")
+    tops = {cid: {report.REFERENCE: found[report.REFERENCE], **runs["ablation"][cid, week]}
+            for (cid, week), found in runs["methods"].items()}
+    grades = graded(saved["test"], tops)
+    scores = {name: [metrics.ndcg_at_k(tops[cid][name], grades[cid], 10) for cid in tops]
+              for name in tops[min(tops)] if name.startswith("M3")}
+    base = scores.pop(report.REFERENCE)
+    p = metrics.holm({name: metrics.paired_permutation_test(found, base) for name, found in scores.items()})
+    lines = [f"Среднее {report.REFERENCE} {np.mean(base):.3f}, p с поправкой Холма.", "",
+             "| Вариант | nDCG@10 | Разность с M3 (95% интервал) | p |", "|---" * 4 + "|"]
+    for name, found in sorted(scores.items(), key=lambda one: np.mean(one[1])):
+        diff, low, high = metrics.paired_bootstrap_difference(found, base)
+        lines.append(f"| {name} | {np.mean(found):.3f} | {diff:+.3f} ({low:+.3f}…{high:+.3f}) | {p[name]:.3f} |")
+    return lines
+
+
 def wanted(part: str) -> list[str]:
-    """Какие пары оцениваются: на test те же, что у прежнего судьи, на остальных – все новости сохраненных лент."""
+    """Какие пары оцениваются: на test те же, что у основного судьи, на остальных – все новости сохраненных лент."""
     if part == "test":
         return [f"{cid}/{news_id}" for (cid, _), found in report.read_labeled("test")[1].items() for news_id in found]
     return [f"{cid}/{news_id}" for cid, tops in feeds()[part][0].items()
@@ -128,15 +156,12 @@ def wanted(part: str) -> list[str]:
 def ask(part: str) -> None:
     saved = json.loads(SAVED.read_text(encoding="utf-8"))
     client, profiles = make_client(model=get_settings().judge_model), load_profiles()
-    prompt = PROMPT.read_text(encoding="utf-8").rstrip()
     with closing(connect()) as conn:
         for key in wanted(part):
             cid, news_id = key.split("/")
             if key in saved.setdefault(part, {}) or (news := judge.load_news(conn, news_id)) is None:
                 continue
-            said = judge.messages(profiles[cid], news, WEEKS[part])
-            said[0]["content"] = prompt
-            saved[part][key] = round(value(client.choose(said, "0123")), 3)
+            saved[part][key] = score(client, profiles[cid], news, WEEKS[part])
             SAVED.write_text(json.dumps(saved, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -147,7 +172,8 @@ def write() -> str:
     text = "\n".join(["# Судья, откалиброванный по оценкам человека", "",
                       f"Границы ступеней подобраны на 12 компаниях: {', '.join(map(str, LIMITS))}.", "",
                       *agreement(rows), "", f"На проверке каппа выше на {diff:.2f}, 95% интервал {low:.2f}…{high:.2f}.",
-                      *(["", "## Те же ленты, новые оценки", "", *found] if (found := compared(saved)) else []), ""])
+                      *(["", "## Те же ленты, новые оценки", "", *found] if (found := compared(saved)) else []),
+                      *(["", "## Что дает каждая часть M3, test", "", *found] if (found := parts(saved)) else []), ""])
     SAVED.with_suffix(".md").write_text(text, encoding="utf-8")
     return text
 

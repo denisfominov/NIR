@@ -1,3 +1,5 @@
+"""Настройки сервиса: переменные окружения и файл `.env`, описание каждой в `docs/setup.md`."""
+
 from functools import lru_cache
 from pathlib import Path
 

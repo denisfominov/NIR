@@ -448,7 +448,9 @@ function overview() {
     поэтому ответа нет. Ниже новости, самые близкие к вопросу.</p>`;
   if (state.method === "learned" && !searched) return;      // здесь разбор отметок, его рисует showMarks
   const read = state.method === "impact" && !searched ? items.filter(n => impact(n) && !n.market && !n.unrelated) : [];
-  const kind = name => read.filter(n => impact(n).kind === name).length;
+  const kinds = Object.entries({opportunity: "возможность – в ", risk: "риск – в ", both: "и то и другое – в ",
+    none: "без последствий – "}).map(([name, text]) => [text, read.filter(n => impact(n).kind === name).length])
+    .filter(([, count]) => count).map(([text, count]) => text + count).join(", ");
   const list = (side, title) => {
     const fact = n => impact(n)[side].fact;
     const found = read.filter(n => impact(n)[side]).sort((a, b) => a.said - b.said || b.context - a.context)
@@ -460,9 +462,8 @@ function overview() {
   const more = state.method === "impact" && !searched && items.left ? `<p><button class="link" data-deep="1">Разобрать
     еще ${plural(items.left, "новость", "новости", "новостей")}</button> <span class="note">до ${
     plural(Math.ceil(items.left * 35 / 60), "минуты", "минут", "минут")}</span></p>` : "";
-  $("overview").innerHTML = (read.length ? `<p>Разобрано новостей: ${read.length}. Возможность – в ${
-    kind("opportunity")}, риск – в ${kind("risk")}, и то и другое – в ${kind("both")}, без последствий – ${
-    kind("none")}.</p><div class="sides">${list("gain", "Возможности")}${
+  $("overview").innerHTML = (read.length ? `<p>Разобрано новостей: ${read.length}. ${
+    kinds.charAt(0).toUpperCase()}${kinds.slice(1)}.</p><div class="sides">${list("gain", "Возможности")}${
     list("loss", "Риски")}</div>` : "") + more;
 }
 const refresh = () => { if (items.length) render(); };  // пока лента загружается, рисовать нечего

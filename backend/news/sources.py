@@ -1,3 +1,5 @@
+"""Новостные ленты: адрес, страна и признак официального источника."""
+
 SOURCES = [
     {"id": "cbr", "name": "Bank of Russia", "url": "https://www.cbr.ru/rss/eventrss", "country": "RU",
      "official": True},
