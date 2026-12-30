@@ -39,7 +39,10 @@ MIGRATIONS = ["""CREATE TABLE IF NOT EXISTS marks (company_id TEXT, news_id TEXT
             place INTEGER, score REAL, context REAL, version TEXT, created_at TEXT,
             PRIMARY KEY (company_id, news_id, action, method, at))""",
               # почему новость неважна, см. reasons.py
-              "ALTER TABLE marks ADD COLUMN reason TEXT NOT NULL DEFAULT ''"]
+              "ALTER TABLE marks ADD COLUMN reason TEXT NOT NULL DEFAULT ''",
+              # последний балл связи каждой пары, см. pairs.py
+              """CREATE TABLE pairs (company_id TEXT, news_id TEXT, question TEXT, model TEXT, profile TEXT, score REAL,
+            created_at TEXT, PRIMARY KEY (company_id, news_id, question, model))"""]
 
 
 def connect(path=None) -> sqlite3.Connection:

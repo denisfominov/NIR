@@ -26,7 +26,7 @@ from backend.match.text import PhraseMatcher, lemmas
 from backend.news.sources import TITLES, safe_url
 from backend.news.store import connect, members
 from backend.news.window import load_window
-from backend.service import check, feedback, meaning, training
+from backend.service import check, feedback, meaning, pairs, training
 
 # уровень связи по самому прямому признаку
 LEVELS = {"name": "company", "term": "business"}
@@ -431,10 +431,11 @@ def guess_weights(company) -> dict[str, float]:
     return {f"{kind}:{fact.value}": GUESS for kind, fact in facts if fact.source == catalog.SOURCE}
 
 
-def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> dict:
+def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0, recall: bool = False) -> dict:
     """Первые `k` новостей для страницы: с поправкой порядка (`taught`), отметками и другими изданиями. С `depth` в
     ленте остаются столько первых новостей, найденные по смыслу и биржевые сводки, пометки новостей описаны в `arrange`.
-    `first` – новости для проверки, `unread` – еще не проверенные."""
+    `first` – новости для проверки, `unread` – еще не проверенные. С `recall` непроверенные стоят по ответам, которые
+    модель дала до правки профиля, `earlier` – сколько таких."""
     with closing(connect()) as conn, closing(feedback.connect()) as saved:
         weights = feedback.fact_weights(saved, company_id)
         company = store.profiles().get(company_id)
@@ -446,6 +447,9 @@ def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> 
             grades.update(dict.fromkeys(members(conn, mark["news_id"]), (mark["grade"], mark["reason"])))
         scores = check.scores(conn, company, first) if first else {}
         unread = [news_id for news_id in first if news_id not in scores]
+        earlier = pairs.remember(saved, company, first, scores) if first else {}
+        if recall:
+            scores = earlier | scores
         for news_id in set(scores) & {news_id for news_id, (grade, _) in grades.items() if grade != "useless"}:
             scores[news_id] = max(scores[news_id], NEUTRAL)     # пользователь видит связь, которой не нашла модель
         news = arrange(news, near, first, scores, taught, vectors=found.get("vectors"))[:k]
@@ -453,4 +457,4 @@ def page(found: dict, company_id: str, k: int, taught: bool, depth: int = 0) -> 
             n["grade"], n["reason"] = grades.get(n["id"], ("", ""))
         _add_outlets(conn, news, found["at"])
     return {"at": found["at"], "found": found["found"], "news": news, "weights": weights, "first": first,
-            "unread": unread, "loose": found.get("loose", False)}
+            "unread": unread, "earlier": len(earlier) if recall else 0, "loose": found.get("loose", False)}

@@ -13,14 +13,14 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from backend import factors, vocabulary
-from backend.company import catalog, checko, document, draft, payments, press, registry, store, wiki
+from backend.company import catalog, checko, document, draft, intro, payments, press, registry, store, wiki
 from backend.company.schema import FACT_GROUPS, CompanyProfile
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
 from backend.match.text import PhraseMatcher, ambiguous, lemmas
 from backend.news.store import connect
 from backend.news.window import load_window
-from backend.service import feed, feedback, ready
+from backend.service import feed, feedback, pairs, ready
 
 router = APIRouter()
 COMMON_SHARE = 0.015       # фраза, которая есть в большей доле новостей, слишком общая: приведет в ленту чужие новости
@@ -100,6 +100,7 @@ def remove_profile(company_id: str):
     if origin == "added":                             # компании больше нет, и ее отметки обучению не нужны
         with closing(feedback.connect()) as saved:
             feedback.clear(saved, company_id)
+            pairs.forget(saved, company_id)
     return {"ok": True}
 
 
@@ -210,7 +211,7 @@ def new_company(inn: str):
         raise HTTPException(404, "Такого ИНН нет в реестре.")
     with ThreadPoolExecutor(4) as pool:                 # источники друг от друга не зависят и спрашиваются разом
         contracts = pool.submit(checko.card, inn, record.okved)
-        reading = pool.submit(wiki.card, registry.tidy(record.title))
+        reading = pool.submit(lambda: intro.read(wiki.card(registry.tidy(record.title))))
         codes = pool.submit(lambda: [] if wiki.clear(record.okved) else registry.activities(inn))
         money = pool.submit(payments.statement, record)
     known, listed = contracts.result(), record.okved
@@ -237,19 +238,23 @@ def new_company(inn: str):
 def company_from_article(article: str = Query(min_length=1, max_length=200)):
     """Черновик профиля по статье Википедии: у торговой марки записи в реестре нет."""
     try:
-        about = wiki.card(article)
+        about = intro.read(wiki.card(article, chosen=True))
     except wiki.WikiError as error:
         raise HTTPException(503, f"{error} Повторите через минуту.") from error
     if not about:
         raise HTTPException(404, "Статьи о такой компании нет.")
-    record, about = draft.with_article(registry.Record("", wiki.short(about["title"]), "", True), about)
+    places = wiki.regions(about)                      # один регион – там компания и находится, несколько – где работает
+    home = places[0] if len(places) == 1 else ""
+    record, about = draft.with_article(registry.Record("", wiki.short(about["title"]), home, True), about)
     sphere = f"По ней же определена сфера «{_industry(record.okved)}», проверьте ее" if record.okved else \
         "Сферу по ней определить не удалось, выберите ее сами"
     found, full = compose(record, about, {}), registry.tidy(wiki.bare(about["title"]))
     if full != found["name"]:
         found["aliases"].insert(0, full)
     return found | {
-        "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и укажите регион."}
+        "operating_regions": places if len(places) > 1 else [],
+        "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и "
+                f"{'проверьте' if home else 'укажите'} регион."}
 
 
 def _industry(okved: str) -> str:

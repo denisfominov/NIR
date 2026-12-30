@@ -22,7 +22,7 @@ from backend.eval import m5, report
 from backend.llm.client import CachedClient
 from backend.match import ask, context, impact, learned
 from backend.match.score import Evidence, Match
-from backend.news import collect
+from backend.news import collect, silence
 from backend.news.sources import SOURCES
 from backend.news.store import connect, regroup, save_items
 from backend.service import ahead, check, feed, feedback, jobs, meaning, reasons, shown, training
@@ -388,12 +388,26 @@ def test_impact_feed_studies_news_that_passed_the_check(client, model):
     model(Reading)
     body = wait(client, method="impact").json()
     assert body["checked"] == {"done": 2, "total": 2, "running": False}
-    assert body["studied"] == {"done": 1, "total": 1, "waiting": [], "running": False}
+    assert body["studied"] == {"done": 1, "total": 1, "waiting": [], "left": 0, "running": False}
     about, alien = body["news"]
     assert about["id"] == "a" and about["impact"]["kind"] == "opportunity" and about["impact"]["strength"] == 2
     assert alien["unrelated"] and "impact" not in alien
     # в ленте «По профилю» тех же разборов нет
     assert "studied" not in (plain := wait(client).json()) and "impact" not in plain["news"][0]
+
+
+def test_only_first_news_are_studied_until_the_user_asks(client, model, monkeypatch):
+    """Разбор двадцати новостей занимал 11 минут, даже если пользователь прочтет три."""
+    add_news([("e", "TASS", "Тестагро строит порт", 2), ("f", "TASS", "Тестагро купила вагоны", 3)])
+    monkeypatch.setattr(impact, "AHEAD", 1)
+    model(Reading)
+    body = wait(client, method="impact").json()
+    assert (body["studied"]["done"], body["studied"]["left"]) == (1, 2)
+    assert sum("impact" in n for n in body["news"]) == 1
+    body = wait(client, method="impact", deep=True).json()
+    assert (body["studied"]["done"], body["studied"]["left"]) == (3, 0)
+    # готовые разборы остаются на странице и без просьбы
+    assert sum("impact" in n for n in wait(client, method="impact").json()["news"]) == 3
 
 
 def test_places_are_settled_when_the_rest_cannot_rise_above():
@@ -433,7 +447,8 @@ def test_first_news_are_studied_before_the_rest_are_checked(client, model, monke
     monkeypatch.setattr(impact, "SOON", 1)
     model(Slow)
     first = client.get("/api/feed/fert", params={"method": "impact"}).json()
-    assert first["studied"] == {"done": 0, "total": 20, "waiting": [], "running": False} and first["checked"]["running"]
+    assert first["studied"] == {"done": 0, "total": 5, "waiting": [], "left": 0, "running": False}
+    assert first["checked"]["running"]
     while not calls:
         time.sleep(0.01)
     while not (body := client.get("/api/feed/fert", params={"method": "impact"}).json())["studied"]["running"]:
@@ -763,7 +778,16 @@ def test_sources_show_fresh_news_and_last_error(client):
     rows = {row["name"]: row for row in client.get("/api/sources").json()}
     assert len(rows) == len(SOURCES) and rows["ТАСС"]["day"] == 3 and rows["ТАСС"]["error"] == ""
     assert rows["ТАСС"]["gaps"] == [["2026-12-23T10:00:00+00:00", "2026-12-23T12:00:00+00:00"]]
-    assert rows["Известия"] == {"name": "Известия", "last": "", "day": 0, "error": "HTTP 429", "gaps": []}
+    assert rows["Известия"] == {"name": "Известия", "last": "", "day": 0, "error": "HTTP 429", "gaps": [],
+                                "silent": None}
+
+
+def test_silent_source_is_named(client, monkeypatch):
+    """ComNews с четверга отвечал пустой лентой, и справка писала, что так и должно быть."""
+    monkeypatch.setattr(silence, "silent", lambda conn, now: {"comnews": {"hours": 45, "usual": 10.0}})
+    assert client.get("/api/health").json()["silent"] == ["ComNews"]
+    rows = {row["name"]: row["silent"] for row in client.get("/api/sources").json()}
+    assert rows["ComNews"] == {"hours": 45, "usual": 10.0} and rows["ТАСС"] is None
 
 
 def test_health_counts_only_runs_that_reached_a_source(client):

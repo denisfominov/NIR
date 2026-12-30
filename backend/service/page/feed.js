@@ -8,8 +8,8 @@ const ABOUT = {
   profile: `<b>Какие новости касаются компании.</b> Сервис ищет в новостях слова и фразы из профиля, конкурентов и то,
     что близко к профилю по смыслу. Затем языковая модель читает начало каждой новости и решает, о делах ли компании
     событие или слова из профиля стоят в нем случайно. Случайные новости убраны в конец.`,
-  impact: `<b>Что новость даст компании.</b> Языковая модель читает до конца первые 20 новостей ленты «По профилю»
-    и продумывает последствия: какие возможности и риски они несут, при каком условии и когда, что компания может
+  impact: `<b>Что новость даст компании.</b> Языковая модель читает до конца первые новости ленты «По профилю» и
+    продумывает последствия: какие возможности и риски они несут, при каком условии и когда, что компания может
     сделать. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
   learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на отметках
     «полезно», «средне», «неважно».`,
@@ -48,6 +48,7 @@ let items = [], shown = [];               // новости ленты и те �
 let names = {}, weights = {}, health = {};  // названия фактов профиля, их веса после отметок, состояние сервиса
 let feedAt = "", searched = "", limit = PAGE, unfolded = new Set(), stale = false;
 let waiting = new Set(), drawn = [];      // новости, которые модель разберет следующими, и HTML показанных блоков
+let deep = "";                            // лента, все первые новости которой пользователь попросил разобрать
 let last = 0;                             // номер запроса: ответ на устаревший (сменили компанию) не показывается
 
 // состояние ленты в адресе: ссылку можно сохранить или переслать. На странице время местное, в адресе – UTC
@@ -175,6 +176,7 @@ async function load() {
   if (searched) query.set("q", searched);
   history.replaceState(null, "", `?company=${company}&${query}`);
   query.set("k", 200);
+  if (deep === `${company}/${state.hours}/${moment()}`) query.set("deep", true);
   items = [];  // счетчики фактов в профиле не должны показывать прежнюю ленту
   [limit, unfolded, stale] = [PAGE, new Set(), false];
   $("overview").innerHTML = "";
@@ -250,6 +252,8 @@ function progress({checked, studied, answer}, stuck) {
   if (stuck) return "Модель занята или недоступна, часть новостей она еще не прочитала: " + bar(checked ?? studied);
   if (studied?.running) return `Модель разбирает новости по порядку: ${bar(studied)} На одну уходит 20–40 секунд,
     готовые можно читать.${checked.running ? " Остальные новости она проверит следом." : ""}`;
+  if (checked.earlier) return "Профиль изменился, модель проверяет новости заново. Пока лента стоит по прежним ответам: "
+    + bar(checked);
   return (items.length ? "Первые новости готовы. Модель проверяет остальные, подходящие добавятся снизу: "
     : "Модель проверяет, какие новости относятся к компании: ") + bar(checked);
 }
@@ -296,7 +300,8 @@ function show(body, company, all = !body.checked?.running) {
   for (const n of body.news) if (n.impact) impacts[`${company}/${n.id}`] = n.impact;
   waiting = new Set(body.studied?.running ? body.studied.waiting : []);
   // для ленты с проверкой число найденных новостей пишет outcome
-  Object.assign(items, {found: body.checked ? 0 : body.found, partial: !all, answer: body.answer, loose: body.loose});
+  Object.assign(items, {found: body.checked ? 0 : body.found, partial: !all, answer: body.answer, loose: body.loose,
+                        left: body.checked?.running || body.studied?.running ? 0 : body.studied?.left ?? 0});
   steady(render);
 }
 
@@ -452,14 +457,21 @@ function overview() {
       impact(n).do.filter(step => step.side === side).slice(0, 1).map(step => ` <b>${esc(ended(step.what))}</b>`)}
       <button class="link" data-go="${esc(n.id)}">новость ${n.rank}</button></li>`).join("")}</ol></div>` : "";
   };
-  $("overview").innerHTML = read.length ? `<p>Разобрано новостей: ${read.length}. Возможность – в ${
+  const more = state.method === "impact" && !searched && items.left ? `<p><button class="link" data-deep="1">Разобрать
+    еще ${plural(items.left, "новость", "новости", "новостей")}</button> <span class="note">до ${
+    plural(Math.ceil(items.left * 35 / 60), "минуты", "минут", "минут")}</span></p>` : "";
+  $("overview").innerHTML = (read.length ? `<p>Разобрано новостей: ${read.length}. Возможность – в ${
     kind("opportunity")}, риск – в ${kind("risk")}, и то и другое – в ${kind("both")}, без последствий – ${
     kind("none")}.</p><div class="sides">${list("gain", "Возможности")}${
-    list("loss", "Риски")}</div>` : "";
+    list("loss", "Риски")}</div>` : "") + more;
 }
 const refresh = () => { if (items.length) render(); };  // пока лента загружается, рисовать нечего
 const ALL = {level: "", mark: "", fact: "", type: ""};
 $("overview").onclick = event => {
+  if (event.target.dataset.deep) {                     // остальные новости разбираются только по просьбе
+    deep = `${$("company").value}/${state.hours}/${moment()}`;
+    return load();
+  }
   const {go} = event.target.dataset, find = () => document.querySelector(`.news[data-id="${CSS.escape(go)}"]`);
   if (!go) return;
   if (!find()) {                                       // новость скрыта фильтром или стоит ниже показанных
@@ -640,6 +652,8 @@ async function status() {
       - state.hours * 3.6e6 + 864e5 ? `Новости собираются подряд с ${new Date(body.dense_from).toLocaleDateString("ru",
         {day: "numeric", month: "long"})}, за более ранние дни в базе есть только отдельные записи. ` : "")
     + (moment() && new Date($("at").value) > Date.now() ? "Выбранный момент еще не наступил. " : "")
+    + (!moment() && body.silent?.length ? `Молчат дольше обычного: ${esc(body.silent.join(", "))}.
+      <a href="help.html#sources">Источники</a> ` : "")
     + (body.model ? "" : "Языковая модель недоступна: проверка новостей и разбор влияния не работают.");
 }
 $("status").onclick = event => {

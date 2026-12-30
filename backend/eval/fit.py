@@ -6,6 +6,9 @@
 по прежнему вопросу (`old`), по новому (`new`) и по прежнему, но со всей новостью (`whole`). Поэтому модель и база
 новостей не нужны. Порог и вопрос выбирались по 12 компаниям и проверялись на других 12, правила записаны в журнале
 разметки 26.12.2026 до расчета.
+
+В `fit-again.csv` 45 пар из тех же 200, которые человек через сутки оценил еще раз, не видя прежних оценок. Согласие
+человека с самим собой показывает, какого согласия вообще можно ждать от судьи.
 """
 
 import csv
@@ -13,10 +16,10 @@ import csv
 import numpy as np
 from scipy.stats import spearmanr
 
-from backend.eval import metrics, report
+from backend.eval import labels, metrics, report
 from backend.match.context import ALIEN
 
-SAVED = report.LABELS / "fit.csv"
+SAVED, AGAIN = report.LABELS / "fit.csv", report.LABELS / "fit-again.csv"
 LIMITS = (ALIEN, 0.1, 0.25, 0.5, 0.75, 1.0)
 SHOWN = ("верх", "граница")                               # новости, которые были в ленте при пороге `ALIEN`
 PARTS = {False: "для настройки", True: "для проверки"}
@@ -60,6 +63,21 @@ def closeness(rows: list[dict], other: str, draws: int = 5000) -> tuple[float, f
     return rho(by_company, "old"), rho(by_company, other), *np.percentile(spread, [2.5, 97.5])
 
 
+def repeated(draws: int = 5000) -> dict:
+    """Согласие первой и второй оценки человека: сколько совпало, сколько раз совпало «важна или нет», каппа с
+    квадратичными весами и ее 95% интервал, бутстреп по парам."""
+    first = {(row["company"], row["news_id"]): row["grade"] for row in read()}
+    with AGAIN.open(encoding="utf-8", newline="") as file:
+        pairs = np.array([(first[row["company"], row["news_id"]], int(row["grade"])) for row in csv.DictReader(file)])
+    rng = np.random.default_rng(0)
+    chosen = (pairs[rng.integers(len(pairs), size=len(pairs))] for _ in range(draws))
+    spread = [labels.cohen_kappa(*map(list, one.T)) for one in chosen if len(set(one.flat)) > 1]
+    important = pairs >= metrics.RELEVANT_FROM
+    return {"pairs": len(pairs), "same": int((pairs[:, 0] == pairs[:, 1]).sum()),
+            "important": int((important[:, 0] == important[:, 1]).sum()),
+            "kappa": labels.cohen_kappa(*map(list, pairs.T)), "interval": tuple(np.percentile(spread, [2.5, 97.5]))}
+
+
 def write() -> str:
     parts = {held: [row for row in read() if row["held"] == held] for held in PARTS}
     lines = ["# Настройка ленты по 200 оценкам человека", "",
@@ -76,6 +94,9 @@ def write() -> str:
                                        ("вся новость вместо 300 знаков", "whole", "все 24", read())]:
         now, then, low, high = closeness(rows, other)
         lines.append(f"| {change} | {title} | {now:.3f} | {then:.3f} | {then - now:+.3f} ({low:+.3f}…{high:+.3f}) |")
+    same = repeated()
+    lines += ["", f"Повторная оценка через сутки: {same['pairs']} пар, совпало {same['same']}, «важна или нет» – "
+              f"{same['important']}, каппа {same['kappa']:.2f} ({same['interval'][0]:.2f}–{same['interval'][1]:.2f})."]
     text = "\n".join([*lines, ""])
     (report.RESULTS / "fit.md").write_text(text, encoding="utf-8")
     return text

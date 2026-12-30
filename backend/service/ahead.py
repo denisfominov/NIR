@@ -89,7 +89,7 @@ def study_feed(company, hours: int, client) -> int:
     shown = feed.page(feed.build(company, "profile", datetime.now(timezone.utc), hours), company.id, feed.LONGEST,
                       taught=True, depth=context.DEPTH)["news"]
     with closing(connect()) as conn:
-        chosen = feed.visible(shown, impact.FIRST)
+        chosen = feed.visible(shown, impact.AHEAD)
         ready = check.impacts(conn, company, chosen)
         news = check.load(conn, [news_id for news_id in chosen if news_id not in ready])
     read(client, company, news, impact.assess)

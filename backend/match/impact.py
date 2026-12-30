@@ -30,7 +30,8 @@ from backend.news.sources import origin
 PROMPT_VERSION, ACTIONS_VERSION = "impact_v2", "actions_v1"
 PROMPT, ACTIONS = ((Path(__file__).resolve().parents[1] / "llm" / "prompts" / f"{name}.md").read_text(encoding="utf-8")
                    for name in (PROMPT_VERSION, ACTIONS_VERSION))
-FIRST = 20                 # сколько первых новостей ленты разбирает модель
+# Первые пять новостей модель разбирает заранее и сама, остальные до двадцатой – по кнопке: на одну уходит полминуты
+AHEAD, FIRST = 5, 20
 # первые десять разбираются, не дожидаясь проверки остальных. Если после сорока ответов десяти нет, то первые пять
 SOON, FEW, ENOUGH = 10, 5, 40
 SIDES = {"gain": "возможность", "loss": "риск"}

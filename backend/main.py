@@ -27,7 +27,7 @@ from backend.company import store
 from backend.config import get_settings
 from backend.llm.client import MODEL_OFF, LLMUnavailable, make_client
 from backend.match import context, impact
-from backend.news import fulltext, translate
+from backend.news import fulltext, silence, translate
 from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
 from backend.service import (
@@ -126,23 +126,26 @@ def _dense_from(conn) -> str:
 def health():
     """Состояние сервиса: когда последний раз собирались новости, сколько их за сутки, доступна ли языковая модель и
     занята ли она лентами пользователя, сколько отметок поставлено и сколько из них M5 еще не учла (`untaught`),
-    с какого дня новости собраны подряд (`dense_from`)."""
+    с какого дня новости собраны подряд (`dense_from`), какие источники замолчали (`silent`)."""
     with closing(connect()) as conn:
         last = conn.execute("SELECT MAX(finished_at) FROM collect_runs WHERE sources_ok > 0").fetchone()[0]
         day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
         fresh = conn.execute("SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM news_items "
                              "WHERE COALESCE(published_at, fetched_at) >= ?", (day,)).fetchone()[0]
         dense = _dense_from(conn)
+        quiet = [TITLES[source] for source in silence.silent(conn, datetime.now(timezone.utc)) if source in TITLES]
     with closing(feedback.connect()) as saved:
         marks = feedback.marks(saved)
     return {"status": "ok", "last_collected": last, "news_last_day": fresh, "dense_from": dense,
-            "model": _model_available(), "busy": jobs.busy(), "marks": len(marks), "untaught": training.untaught(marks)}
+            "model": _model_available(), "busy": jobs.busy(), "marks": len(marks), "untaught": training.untaught(marks),
+            "silent": sorted(quiet)}
 
 
 @app.get("/api/sources")
 def sources():
     """Откуда берутся новости: сколько новых записей дала каждая лента за сутки, когда вышла последняя, ответила ли
-    лента при последнем сборе и за какие часы последних суток новости могли пропасть (`gaps`)."""
+    лента при последнем сборе, за какие часы последних суток новости могли пропасть (`gaps`) и молчит ли она дольше
+    обычного (`silent` – сколько рабочих часов и какой перерыв для нее обычный)."""
     day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     with closing(connect()) as conn:
         found = {row[0]: row[1:] for row in conn.execute(
@@ -151,10 +154,12 @@ def sources():
         run = conn.execute("SELECT errors FROM collect_runs WHERE sources_ok > 0 ORDER BY id DESC LIMIT 1").fetchone()
         gaps = [json.loads(row[0]) for row in conn.execute(
             "SELECT gaps FROM collect_runs WHERE started_at >= ? AND gaps != '{}' ORDER BY id", (day,))]
+        quiet = silence.silent(conn, datetime.now(timezone.utc))
     failed = json.loads(run["errors"]) if run else {}
     rows = [{"name": TITLES[source["id"]], "last": found.get(source["id"], ("", 0))[0],
              "day": found.get(source["id"], ("", 0))[1], "error": failed.get(source["id"], ""),
-             "gaps": [gap[source["id"]] for gap in gaps if source["id"] in gap]} for source in SOURCES]
+             "gaps": [gap[source["id"]] for gap in gaps if source["id"] in gap], "silent": quiet.get(source["id"])}
+            for source in SOURCES]
     return sorted(rows, key=lambda row: -row["day"])
 
 
@@ -187,13 +192,13 @@ def new_in_feed(company_id: str, since: datetime):
 @app.get("/api/feed/{company_id}")
 def company_feed(company_id: str, method: str = "profile", hours: int = Query(ahead.HOURS, ge=1, le=LONGEST),
                  k: int = Query(20, ge=1, le=feed.LONGEST), at: datetime | None = None,
-                 q: str = Query("", max_length=200)):
+                 q: str = Query("", max_length=200), deep: bool = False):
     """Лента за `hours` часов до `at` (по умолчанию до текущего момента). С `q` – поиск по словам за тот же период,
     порядок в нем всегда по профилю. В ленте по профилю балл поправлен на отметки пользователя, M5 учитывает их при
     обучении. `checked` – сколько новостей ленты модель уже проверила на связь с компанией и идет ли проверка,
-    `studied` – то же о разборе влияния: первые десять новостей разбираются, как только известны их места, следующие –
-    после проверки."""
-    company, now, query = company_or_404(company_id), _moment(at), q.strip()
+    `studied` – то же о разборе влияния. Первые пять новостей разбираются сразу, с `deep` – двадцать: десять, как только
+    известны их места, следующие после проверки. `left` – сколько из двадцати еще не разобрано и не заказано."""
+    company, query = company_or_404(company_id), q.strip()
     if method not in ("profile", "impact", "learned"):
         raise HTTPException(400, "method – profile, impact или learned")
     if method == "impact" and not query and get_settings().llm_backend == "off":
@@ -201,16 +206,7 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(ah
     if query or method != "learned":
         found = _collected(company, hours, at, query)
     else:
-        try:
-            model = training.current_model()
-        except ValueError as error:                    # в папке results нет сохраненной разметки
-            raise HTTPException(503, f"Алгоритм этого режима не обучен: {error}") from None
-        profile = hash(company.model_dump_json())      # после правки профиля лента считается заново
-        key = (method, company_id, profile, hours, at and now, model.name, model.stat().st_mtime)
-        job = jobs.poll(key, lambda job: feed.build(company, method, now, hours, job=job),
-                        max_age=FRESH if at is None else float("inf"))
-        if job.error:
-            raise HTTPException(503, f"лента не построилась: {job.error}")
+        job = _learned(company, hours, at)
         if job.result is None:
             return JSONResponse({"pending": True, "done": job.done, "total": job.total, "label": job.label,
                                  "ahead": jobs.ahead(job)},
@@ -219,8 +215,10 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(ah
     depth = 0 if query else checked_depth()
     if depth and at is None:
         ahead.opened(company_id, hours)
-    shown = feed.page(found, company_id, k, taught=not query and method != "learned", depth=depth)
-    first, unread = shown.pop("first"), shown.pop("unread")
+    # разбор влияния долгий, поэтому ждет новых ответов, а не идет по прежним
+    shown = feed.page(found, company_id, k, taught=not query and method != "learned", depth=depth,
+                      recall=method != "impact")
+    first, unread, earlier = shown.pop("first"), shown.pop("unread"), shown.pop("earlier")
     if query and method != "learned":
         _explain_places(company, hours, at, shown["news"])
     if query and feed.is_question(query) and get_settings().llm_backend != "off":
@@ -232,13 +230,31 @@ def company_feed(company_id: str, method: str = "profile", hours: int = Query(ah
         chosen = feed.visible([n for n in shown["news"] if n["settled"]], impact.FIRST)
         if unread:
             chosen = impact.ready_part(chosen, len(first) - len(unread))
-        shown["studied"] = _study(company, shown["news"], chosen)
+        most = impact.FIRST if deep else impact.AHEAD
+        shown["studied"] = _study(company, shown["news"], chosen, most)
         if unread:                                    # сколько новостей разбирать, до конца проверки не известно
-            shown["studied"]["total"] = impact.FIRST
+            shown["studied"]["total"] = most
         studying = shown["studied"]["running"]
     running = bool(unread) and (studying or check.start("check", company, first, unread))
     shown["checked"] = {"done": len(first) - len(unread), "total": len(first), "running": running}
+    if earlier:                                       # столько новостей стоит по ответам до правки профиля
+        shown["checked"]["earlier"] = earlier
     return shown
+
+
+def _learned(company, hours: int, at: datetime | None) -> jobs.Job:
+    """Расчет ленты «По отметкам» в очереди. Он начинается заново после правки профиля и после обучения."""
+    try:
+        model = training.current_model()
+    except ValueError as error:                        # в папке results нет сохраненной разметки
+        raise HTTPException(503, f"Алгоритм этого режима не обучен: {error}") from None
+    now, profile = _moment(at), hash(company.model_dump_json())
+    job = jobs.poll(("learned", company.id, profile, hours, at and now, model.name, model.stat().st_mtime),
+                    lambda job: feed.build(company, "learned", now, hours, job=job),
+                    max_age=FRESH if at is None else float("inf"))
+    if job.error:
+        raise HTTPException(503, f"лента не построилась: {job.error}")
+    return job
 
 
 def _explain_places(company, hours: int, at: datetime | None, news: list[dict]) -> None:
@@ -257,16 +273,18 @@ def _answer(company, question: str, news: list[dict]) -> dict:
     return {**found, "points": points, "missing": feed.plain(found.get("missing", ""))}
 
 
-def _study(company, news: list[dict], first: list[str]) -> dict:
-    """Разбор влияния новостей `first`: готовый записывается в `impact` новости, остальное модель читает в фоне."""
+def _study(company, news: list[dict], first: list[str], most: int) -> dict:
+    """Разбор влияния новостей `first`: готовый записывается в `impact` новости, из остальных первые `most` модель
+    читает в фоне."""
     with closing(connect()) as conn:
         ready = check.impacts(conn, company, first)
     for entry in news:
         if entry["id"] in ready:
             entry["impact"] = _plain(ready[entry["id"]])
-    unread = [news_id for news_id in first if news_id not in ready]
-    return {"done": len(ready), "total": len(first), "waiting": unread,
-            "running": bool(unread) and check.start("impact", company, first, unread)}
+    wanted, left = first[:most], [news_id for news_id in first[most:] if news_id not in ready]
+    unread = [news_id for news_id in wanted if news_id not in ready]
+    return {"done": len(wanted) - len(unread), "total": len(wanted), "waiting": unread, "left": len(left),
+            "running": bool(unread) and check.start("impact", company, wanted, unread)}
 
 
 def _plain(found: dict) -> dict:

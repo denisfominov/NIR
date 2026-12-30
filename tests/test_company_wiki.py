@@ -26,7 +26,8 @@ def claim(value, rank="normal"):
 def answer(request):
     asked = request.url.params
     if asked.get("generator"):
-        return httpx.Response(200, json={"query": {"pages": PAGES}})
+        carded = "hastemplate" in asked["gsrsearch"]          # второй запрос: только страницы с карточкой компании
+        return httpx.Response(200, json={"query": {"pages": {1: PAGES[1]} if carded else PAGES}})
     if asked.get("titles"):
         return httpx.Response(200, json={"query": {"pages": {"1": {"extract": TEXT}}}})
     if asked["props"] == "labels":
@@ -41,6 +42,11 @@ def answer(request):
                "P856": [claim("https://old.example"), claim("https://polus.example/en/", "preferred")]}
     names = {"labels": {"en": {"value": "Polus"}}, "aliases": {"ru": [{"value": "ПАО «Полюс»"}]}}
     return httpx.Response(200, json={"entities": {"Q2": {"claims": {"P17": []}}, "Q1": {"claims": company, **names}}})
+
+
+def found(request, pages, carded=None):
+    """Ответ поиска: обычный запрос находит `pages`, запрос по карточке компании – `carded`."""
+    return (carded or {}) if "hastemplate" in request.url.params["gsrsearch"] else pages
 
 
 @pytest.fixture
@@ -83,8 +89,60 @@ def test_title_may_say_it_is_a_company():
     pages = {i: {"index": i, "title": title, "extract": f"«Победа» — {what}.", "pageprops": {"wikibase_item": f"Q{i}"}}
              for i, (title, what) in enumerate([("Победа", "успех в бою"), ("Победа (авиакомпания)", "перевозчик")])}
     web = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
-        200, json={"query": {"pages": pages}} if "generator" in request.url.params else {"entities": {}})))
+        200, json={"query": {"pages": found(request, pages)}} if "generator" in request.url.params else
+        {"entities": {}})))
     assert wiki.companies("Победа", web) == [{"title": "Победа (авиакомпания)", "about": "Перевозчик."}]
+
+
+@pytest.mark.parametrize("kind, count", [("Q6881511", 1), ("Q4830453", 1), ("Q43501", 0)])
+def test_small_company_is_known_only_by_its_kind(kind, count):
+    """У «Русской платины» в Викиданных сказано лишь, что это предприятие, а отрасли нет. Третий вид – зоопарк."""
+    page = {"index": 1, "title": "Русская платина", "extract": "Русская платина — группа компаний.",
+            "pageprops": {"wikibase_item": "Q1"}}
+    web = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"query": {"pages": found(request, {1: page})}} if "generator" in request.url.params else
+        {"entities": {"Q1": {"claims": {"P31": [claim({"id": kind})]}}}})))
+    assert len(wiki.companies("Русская платина", web)) == count
+
+
+@pytest.mark.parametrize("about, region, others", [
+    ("Сеть из Перми, магазины открыты с 1990 года.", "Пермский край", []),
+    ("Сеть, магазины стоят в Перми и Самаре.", "", ["Пермский край", "Самарская область"]),
+    ("Сеть магазинов.", "", [])])
+def test_region_comes_from_the_article(client, monkeypatch, about, region, others):  # noqa: F811
+    known = {"title": "Полюс", "url": "https://ru.wikipedia.org/wiki/1", "about": f"«Полюс» — {about}", "names": [],
+             "products": [], "spheres": ["розничная торговля"], "site": ""}
+    monkeypatch.setattr(wiki, "card", lambda title, chosen: known)
+    found = client.get("/api/draft", params={"article": "Полюс"}).json()
+    assert (found["region"], sorted(found["operating_regions"])) == (region, others)
+    assert ("проверьте регион" in found["hint"]) == bool(region)
+
+
+def test_chosen_article_is_opened_as_it_is(monkeypatch):
+    """Поиск показывал «Везёт», а черновик отвечал, что статьи нет: в Викиданных ее объект пустой. У недавней статьи его
+    нет совсем."""
+    monkeypatch.setattr(wiki, "_cards", {})
+    page = {"title": "Везёт (группа компаний)", "extract": "«Везёт» — сервис заказа такси.", "fullurl": "https://w/1"}
+
+    def answer(request):
+        assert request.url.params["titles"] in ("Везёт (группа компаний)", "Нет такой")
+        return httpx.Response(200, json={"query": {"pages": {
+            1: page if request.url.params["titles"] == page["title"] else {"title": "Нет такой", "missing": ""}}}})
+
+    web = httpx.Client(transport=httpx.MockTransport(answer))
+    found = wiki.card(page["title"], web, chosen=True)
+    assert (found["about"], found["url"], found["spheres"]) == (page["extract"], "https://w/1", [])
+    assert wiki.card("Нет такой", web, chosen=True) == {}
+
+
+def test_company_is_found_behind_a_common_word():
+    """По слову «Дымов» обычный поиск находит фамилию, завод виден только среди страниц с карточкой компании."""
+    pages = {i: {"index": i, "title": title, "extract": f"«Дымов» — {what}.", "pageprops": {"wikibase_item": f"Q{i}"}}
+             for i, (title, what) in enumerate([("Дымов", "фамилия"), ("Дымов (компания)", "колбасный завод")])}
+    web = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(
+        200, json={"query": {"pages": found(request, {0: pages[0]}, {1: pages[1]})}}
+        if "generator" in request.url.params else {"entities": {}})))
+    assert wiki.companies("Дымов", web) == [{"title": "Дымов (компания)", "about": "Колбасный завод."}]
 
 
 def test_dash_inside_the_name_is_not_the_end_of_it():
@@ -125,7 +183,7 @@ def test_company_is_called_as_in_the_news(title, name):
 def test_draft_is_built_from_an_article(client, monkeypatch):  # noqa: F811
     known = {"title": "Полюс (компания)", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT, "names": ["Polus"],
              "products": ["хлеб"], "spheres": ["розничная торговля"], "site": "https://p.example"}
-    monkeypatch.setattr(wiki, "card", lambda title: known if title == "Полюс (компания)" else {})
+    monkeypatch.setattr(wiki, "card", lambda title, chosen: known if title == "Полюс (компания)" else {})
     found = client.get("/api/draft", params={"article": "Полюс (компания)"}).json()
     assert (found["id"], found["name"], found["inn"], found["okved"]) == ("new", "Полюс", None, "47")
     assert {source["id"] for source in found["sources"]} == {"industry", "wiki"} and found["topics"]
