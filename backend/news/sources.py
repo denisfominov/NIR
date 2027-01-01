@@ -57,7 +57,7 @@ INDUSTRY = [
 SOURCES += INDUSTRY
 
 # ленты на английском: их заголовки и анонсы переводятся на русский (`backend/news/translate.py`)
-ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et"}
+ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et", "dairynews"}
 
 # названия изданий для ленты: в базе остается `name` из ленты, по нему записи уже сохранены и закэшированы ответы модели
 TITLES = {"cbr": "Банк России", "interfax": "Интерфакс", "tass": "ТАСС", "prime": "ПРАЙМ", "kommersant": "Коммерсантъ",

@@ -9,6 +9,7 @@
 отчета остаются по основному судье, этот показывает, не держатся ли выводы на его строгости.
 """
 
+import csv
 import json
 import sys
 from contextlib import closing
@@ -17,7 +18,7 @@ import numpy as np
 
 from backend.company.load import load_profiles
 from backend.config import get_settings
-from backend.eval import fit, judge, labels, metrics, others, report, service_check
+from backend.eval import fit, judge, labels, metrics, order, others, report, service_check
 from backend.llm.client import make_client
 from backend.match.context import value
 from backend.news.store import connect
@@ -52,6 +53,16 @@ def by_human(saved: dict) -> list[dict]:
             if old is not None and (score := saved["human"].get(f"{name}/{cid}/{news_id}")) is not None]
 
 
+def later(saved: dict) -> list[dict]:
+    """Пары, которые человек оценил уже после калибровки, `data/labels/order.csv`."""
+    held = {row["company"]: row["held"] for row in fit.read()}
+    with order.LABELS.open(encoding="utf-8", newline="") as file:
+        rows = [(f"order/{row['company']}/{row['news_id']}", row) for row in csv.DictReader(file)]
+    return [{"company": row["company"], "held": held[row["company"]], "old": saved["old"][key],
+             "human": int(row["grade"]), "new": step(saved["human"][key])}
+            for key, row in rows if saved["old"].get(key) is not None and key in saved["human"]]
+
+
 def closer(rows: list[dict], draws: int = 3000) -> tuple[float, float, float]:
     """На сколько каппа с человеком у откалиброванного судьи выше, и 95% интервал, бутстреп по компаниям."""
     def gap(found: list[dict]) -> float:
@@ -66,15 +77,19 @@ def closer(rows: list[dict], draws: int = 3000) -> tuple[float, float, float]:
 
 
 def agreement(rows: list[dict]) -> list[str]:
-    lines = ["| Компании, пар | Судья | Каппа с человеком | Найдено важных | Лишних |", "|---" * 5 + "|"]
-    for held, title in ((False, "настройка"), (True, "проверка")):
-        found = [row for row in rows if row["held"] == held]
+    lines = ["| Компании, пар | Судья | Каппа с человеком | Найдено важных | Лишних | Найдено не о компании | Лишних |",
+             "|---" * 7 + "|"]
+    for held, title in (((False,), "настройка"), ((True,), "проверка"), ((False, True), "все")):
+        found = [row for row in rows if row["held"] in held]
         for name, label in JUDGES.items():
             kappa = labels.cohen_kappa([row[name] for row in found], [row["human"] for row in found])
             hits, extra = (sum(row[name] >= metrics.RELEVANT_FROM and (row["human"] >= metrics.RELEVANT_FROM) == right
                                for row in found) for right in (True, False))
             important = sum(row["human"] >= metrics.RELEVANT_FROM for row in found)
-            lines.append(f"| {title}, {len(found)} | {label} | {kappa:.2f} | {hits} из {important} | {extra} |")
+            alien, wrong = (sum(row[name] == 0 and (row["human"] == 0) == right for row in found)
+                            for right in (True, False))
+            lines.append(f"| {title}, {len(found)} | {label} | {kappa:.2f} | {hits} из {important} | {extra} | "
+                         f"{alien} из {sum(row['human'] == 0 for row in found)} | {wrong} |")
     return lines
 
 
@@ -167,11 +182,14 @@ def ask(part: str) -> None:
 
 def write() -> str:
     saved = json.loads(SAVED.read_text(encoding="utf-8"))
-    rows = by_human(saved)
-    diff, low, high = closer([row for row in rows if row["held"]])
+    known = []
+    for rows in (by_human(saved), later(saved)):
+        diff, low, high = closer([row for row in rows if row["held"]])
+        known.append([*agreement(rows), "",
+                      f"На проверке каппа выше на {diff:.2f}, 95% интервал {low:.2f}…{high:.2f}."])
     text = "\n".join(["# Судья, откалиброванный по оценкам человека", "",
                       f"Границы ступеней подобраны на 12 компаниях: {', '.join(map(str, LIMITS))}.", "",
-                      *agreement(rows), "", f"На проверке каппа выше на {diff:.2f}, 95% интервал {low:.2f}…{high:.2f}.",
+                      *known[0], "", "## Новые оценки человека, 24–25.12, после калибровки", "", *known[1],
                       *(["", "## Те же ленты, новые оценки", "", *found] if (found := compared(saved)) else []),
                       *(["", "## Что дает каждая часть M3, test", "", *found] if (found := parts(saved)) else []), ""])
     SAVED.with_suffix(".md").write_text(text, encoding="utf-8")

@@ -14,13 +14,16 @@ Qwen иногда посреди ответа переходит на китай
 """
 
 import argparse
+import math
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
 
 from backend.config import get_settings
+from backend.llm import turn
 from backend.llm.client import MAX_ERRORS_IN_ROW, LLMUnavailable, make_client, parse_json
 from backend.news.sources import ENGLISH
 from backend.news.store import connect, utc_now
@@ -29,13 +32,34 @@ PROMPT = (Path(__file__).parent.parent / "llm" / "prompts" / "translate_v1.md").
 MAX_CHARS = 600
 FALLBACK = "qwen2.5:7b-instruct"
 RECENT_LIMIT = 20      # новостей за один сбор: около 4 минут, меньше интервала сборщика
+ENOUGH = 300           # секунд: если моделью долго занят пользователь, остальное переведет следующий сбор
 REST = timedelta(hours=6)     # сборщик не повторяет неудачный перевод раньше: ответ модели обычно тот же
 
 
+# индийские издания считают в лакхах (сто тысяч) и крорах (десять миллионов)
+UNITS = {"lakh crore": 10 ** 12, "crore": 10 ** 7, "cr": 10 ** 7, "lakh": 10 ** 5}
+SIZES = ((10 ** 12, " трлн"), (10 ** 9, " млрд"), (10 ** 6, " млн"), (10 ** 3, " тыс."))
+NUMBER = r"\d[\d,]*(?:\.\d+)?"
+INDIAN = re.compile(rf"(?:({NUMBER})(\s*(?:-|–|to)\s*))?({NUMBER})\s*(lakh\s+crore|crore|cr|lakh)\b", re.I)
+
+
+def usual_units(text: str) -> str:
+    """Суммы в миллионах и миллиардах вместо крор и лакхов. «Rs 1,650 crore» – 16,5 миллиарда рупий, а модель писала 165
+    миллиардов. С английским «16.5 billion» она тоже ошибалась, поэтому сумма записана сразу по-русски."""
+    def spelled(found: re.Match) -> str:
+        unit = UNITS[" ".join(found[4].lower().split())]
+        first, last = (float(part.replace(",", "")) * unit if part else 0 for part in (found[1], found[3]))
+        size, name = next(((size, name) for size, name in SIZES if last >= size), (1, ""))
+        figure = [f"{value / size:.6g}".replace(".", ",") for value in (first, last)]
+        return (figure[0] + found[2] if found[1] else "") + figure[1] + name
+    return INDIAN.sub(spelled, text)
+
+
 def messages(item) -> list[dict]:
-    text = " ".join(part for part in (item["summary"], item["body"]) if part)[:MAX_CHARS]
+    text = " ".join(part for part in (item["summary"], item["body"]) if part)
+    title, text = usual_units(item["title"]), usual_units(text)[:MAX_CHARS]
     return [{"role": "system", "content": PROMPT},
-            {"role": "user", "content": f"Переведи на русский.\nЗаголовок: {item['title']}\nТекст: {text}"}]
+            {"role": "user", "content": f"Переведи на русский.\nЗаголовок: {title}\nТекст: {text}"}]
 
 
 def untranslated(conn, since: str = "", rest: timedelta = timedelta(0)) -> list[dict]:
@@ -69,15 +93,30 @@ def attempt(client, item) -> tuple[str, str] | None:
     return title, summary
 
 
+def in_turn(client, fallback, item, until: float) -> tuple[str, tuple[str, str] | None] | None:
+    """Модель и ее перевод. Если модель понадобилась пользователю, ответ обрывается и новость переводится снова. None –
+    до момента `until` модель не освободилась."""
+    while turn.wait(until):
+        try:
+            model, result = client.model, attempt(client, item)
+            if result is None and fallback is not None:
+                model, result = fallback.model, attempt(fallback, item)
+            return model, result
+        except turn.Taken:
+            continue
+    return None
+
+
 def translate(conn, client, since: str = "", fallback=None, log=print, limit: int | None = None,
-              rest: timedelta = timedelta(0)) -> dict[str, int]:
-    """Переводит новые зарубежные новости начиная со свежих, при неудаче – запасной моделью."""
+              rest: timedelta = timedelta(0), until: float = math.inf) -> dict[str, int]:
+    """Переводит новые зарубежные новости начиная со свежих, при неудаче – запасной моделью. После `until` по часам
+    `time.monotonic` новый перевод не начинается."""
     done = errors_in_row = 0
     failed = []
     for item in untranslated(conn, since, rest)[:limit]:
-        model, result = client.model, attempt(client, item)
-        if result is None and fallback is not None:
-            model, result = fallback.model, attempt(fallback, item)
+        if (found := in_turn(client, fallback, item, until)) is None:
+            break
+        model, result = found
         if result is None:
             failed.append(item["id"])
             errors_in_row += 1
@@ -102,7 +141,8 @@ def make_clients(fallback: str = FALLBACK):
     settings = get_settings()
     if settings.llm_backend == "off":
         raise LLMUnavailable("языковая модель выключена")
-    return make_client(settings), make_client(settings, fallback) if fallback else None
+    return tuple(make_client(settings, model, tick=turn.stop) if model is not None else None
+                 for model in ("", fallback or None))
 
 
 def translate_recent(conn, hours: int = 24, limit: int = RECENT_LIMIT) -> dict[str, int] | str:
@@ -111,7 +151,8 @@ def translate_recent(conn, hours: int = 24, limit: int = RECENT_LIMIT) -> dict[s
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
     try:
         client, fallback = make_clients()
-        return translate(conn, client, since, fallback, log=lambda _: None, limit=limit, rest=REST)
+        return translate(conn, client, since, fallback, log=lambda _: None, limit=limit, rest=REST,
+                         until=time.monotonic() + ENOUGH)
     except LLMUnavailable as error:
         return str(error)
 

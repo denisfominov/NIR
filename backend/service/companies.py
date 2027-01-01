@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, ValidationError
 from backend import factors, vocabulary
 from backend.company import catalog, checko, document, draft, intro, payments, press, registry, store, wiki
 from backend.company.schema import FACT_GROUPS, CompanyProfile
+from backend.llm import turn
 from backend.llm.client import LLMUnavailable, make_client
 from backend.match.tags import news_text
 from backend.match.text import PhraseMatcher, ambiguous, lemmas
@@ -199,6 +200,7 @@ def distinct(facts: dict[str, list[dict]], known: list[str] = ()) -> dict[str, l
 
 
 @router.get("/api/draft/{inn}")
+@turn.taken()
 def new_company(inn: str):
     """Черновик профиля по записи реестра, данным Чекко, статье Википедии и справочнику отрасли. Он не сохраняется:
     пользователь сначала видит его в форме. `article` и `site` – статья и адрес сайта, которые прочтет модель, `hint` –
@@ -224,7 +226,10 @@ def new_company(inn: str):
         about, silent = reading.result(), ""
     except wiki.WikiError as error:                   # черновик собирается из остальных источников
         about, silent = {}, f"{error} Чтобы добавить описание, сферу и другие названия, откройте форму еще раз. "
+    title = about.get("title", "")
     record, about = draft.with_article(record, about)
+    if title and not about:
+        silent = f"Статья Википедии «{title}» о компании из другой сферы, поэтому в профиле ее нет. "
     if not wiki.clear(record.okved):                  # по коду холдинга «Инарктике» достались бы конкуренты Сбербанка
         record = replace(record, okved="", activity="")
     found, rows = compose(record, about, known.get("facts", {})), money.result()
@@ -235,6 +240,7 @@ def new_company(inn: str):
 
 
 @router.get("/api/draft")
+@turn.taken()
 def company_from_article(article: str = Query(min_length=1, max_length=200)):
     """Черновик профиля по статье Википедии: у торговой марки записи в реестре нет."""
     try:
@@ -277,7 +283,8 @@ def compose(record: registry.Record, about: dict, facts: dict) -> dict:
     if any(facts.values()):                           # подтвержденное контрактами стоит вместо догадок по отрасли
         found["sources"].append(checko.source(record.inn))
         found |= {group: rows for group, rows in facts.items() if rows}
-    kept = drop_common({group: found[group] for group in FACT_GROUPS if group in found})
+    # кирпичному заводу справочник предлагал закупать кирпич: одну фразу ищет один факт, продукция первой
+    kept = distinct(drop_common({group: found[group] for group in FACT_GROUPS if group in found}))
     kept["competitors"] = catalog.competitors([record.okved], [found["name"], *found["aliases"]])
     return found | kept | {"article": about.get("title", ""), "site": about.get("site", "")}
 
@@ -388,6 +395,7 @@ def _texts(body: Site) -> list[tuple[dict, str, str]]:
 
 
 @router.post("/api/site")
+@turn.taken()
 def facts_from_site(body: Site):
     """Факты для профиля из годового отчета, с сайта компании и других страниц о ней, из статьи Википедии и из новостей,
     где компания названа. Модель читает их несколько минут. Слишком общие фразы убираются, а с ними и факты, которые

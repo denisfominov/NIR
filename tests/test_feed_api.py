@@ -779,7 +779,15 @@ def test_sources_show_fresh_news_and_last_error(client):
     assert len(rows) == len(SOURCES) and rows["ТАСС"]["day"] == 3 and rows["ТАСС"]["error"] == ""
     assert rows["ТАСС"]["gaps"] == [["2026-12-23T10:00:00+00:00", "2026-12-23T12:00:00+00:00"]]
     assert rows["Известия"] == {"name": "Известия", "last": "", "day": 0, "error": "HTTP 429", "gaps": [],
-                                "silent": None}
+                                "silent": None, "strange": []}
+
+
+def test_last_news_is_never_from_the_future(client):
+    conn, now = connect(), datetime.now(timezone.utc)
+    with conn:
+        conn.execute("UPDATE news_items SET published_at = ?, fetched_at = ? WHERE source_id = 'tass'",
+                     ((now + timedelta(hours=5)).isoformat(), now.isoformat()))
+    assert {row["name"]: row["last"] for row in client.get("/api/sources").json()}["ТАСС"] == now.isoformat()
 
 
 def test_silent_source_is_named(client, monkeypatch):

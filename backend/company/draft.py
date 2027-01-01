@@ -63,10 +63,12 @@ def from_registry(record: Record) -> dict:
 
 def with_article(record: Record, known: dict) -> tuple[Record, dict]:
     """Запись реестра со сферой из Википедии и сама статья. Код реестра важнее, если по нему видно, чем занимается
-    компания. Когда при этом статья о другой отрасли, она, скорее всего, об одноименной компании и не нужна."""
+    компания. Когда при этом статья о другой отрасли, она, скорее всего, об одноименной компании и не нужна. Хватает
+    согласия слов статьи или модели: сеть супермаркетов «Вкусвилл» модель отнесла к продуктам питания."""
     sphere = wiki.sphere(known) if known else ""
     if wiki.clear(record.okved):
-        same = factors.industry_of(sphere) == factors.industry_of(record.okved)
+        told = {sphere, wiki.sphere(known | {"industry": ""})} if known else {}
+        same = factors.industry_of(record.okved) in map(factors.industry_of, told)
         return record, known if same else {}
     return (replace(record, okved=sphere, activity="") if sphere else record), known
 

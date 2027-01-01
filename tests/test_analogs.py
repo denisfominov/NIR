@@ -6,7 +6,8 @@ import pytest
 from backend.eval import analogs
 from backend.llm.client import LLMUnavailable
 
-DATA = {"tops": {cid: {analogs.OURS: ["n1", "n2"], analogs.WORDS: ["n3", "n1"]} for cid in "аб"},
+DATA = {"named": {"а": ["n1"], "б": []},
+        "tops": {cid: {analogs.OURS: ["n1", "n2"], analogs.WORDS: ["n3", "n1"]} for cid in "аб"},
         "old": {f"{cid}/{news_id}": grade for cid in "аб"
                 for news_id, grade in (("n1", 2), ("n2", 1), ("n3", None))},
         "new": {f"{cid}/{news_id}": score for cid in "аб"
@@ -15,7 +16,13 @@ DATA = {"tops": {cid: {analogs.OURS: ["n1", "n2"], analogs.WORDS: ["n3", "n1"]} 
 
 def test_news_without_an_answer_counts_as_unimportant():
     lines = [line for line in analogs.compared(DATA) if line.startswith(f"| {analogs.WORDS}")]
-    assert [line.split("|")[-3:-1] for line in lines] == [[" 2 из 4 ", " 50% "]] * 2
+    assert [line.split("|")[-4:-1] for line in lines] == [[" 2 из 4 ", " 1 из 1 ", " 50% "]] * 2
+
+
+def test_companies_of_one_industry_count_once():
+    assert analogs.bisect_left(analogs.SECTIONS, 6) == analogs.bisect_left(analogs.SECTIONS, 7)      # нефть и руда
+    header = next(line for line in analogs.compared(DATA) if line.startswith("| Способ"))
+    assert "p, 1 отраслей" in header                      # у обеих компаний примера нет ОКВЭД, отрасль общая
 
 
 def test_judge_is_asked_again_while_the_server_loads_a_model(monkeypatch):

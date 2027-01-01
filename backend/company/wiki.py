@@ -44,7 +44,10 @@ SECTIONS = re.compile(r"деятельн|продук|производств|р�
 TEXT_CHARS = 5000                                     # одна часть для модели
 TIMEOUT, PATIENCE, HURRY = 5, 15, 4                   # секунд на один ответ, на вопрос с повторами и в поиске компании
 SHOWN = 3                                             # статей показывает поиск компании
+KEPT = 500                                            # ответов в памяти: черновик спрашивает то же, что и поиск
 _cards: dict[tuple[str, bool], dict] = {}                          # форма спрашивает о компании несколько раз
+_answers: dict[tuple, dict] = {}
+_closed: dict[str, float] = {}                        # до какого момента справочник просил его не спрашивать
 
 
 class WikiError(RuntimeError):
@@ -52,12 +55,28 @@ class WikiError(RuntimeError):
 
 
 def _ask(http: httpx.Client, url: str, patience: float = PATIENCE, **question) -> dict:
-    """Перегруженный справочник молчит или сообщает об этом в поле `error` с кодом 200, поэтому вопрос повторяется."""
+    """Перегруженный справочник молчит или сообщает об этом в поле `error` с кодом 200, поэтому вопрос повторяется.
+    На частые вопросы он отвечает кодом 429 и числом секунд, раньше которых спрашивать нельзя: ждут все потоки."""
+    key = (url, *sorted(question.items()))
+    if key in _answers:
+        return _answers[key]
     started = time.monotonic()
     for wait in (1, 2, 4, 0):
+        pause = _closed.get(url, 0) - time.monotonic()
+        if time.monotonic() - started + pause > patience:
+            raise WikiError(f"Википедия просит подождать {round(pause)} с.")
+        time.sleep(max(pause, 0))
         try:
-            answer = http.get(url, params={"format": "json", **question}).raise_for_status().json()
+            response = http.get(url, params={"format": "json", **question})
+            if response.status_code == 429:
+                asked = response.headers.get("retry-after", "")
+                _closed[url] = time.monotonic() + (int(asked) if asked.isdigit() else wait)
+                continue
+            answer = response.raise_for_status().json()
             if "error" not in answer:
+                if len(_answers) >= KEPT:
+                    _answers.clear()
+                _answers[key] = answer
                 return answer
         except (httpx.HTTPError, ValueError):
             pass

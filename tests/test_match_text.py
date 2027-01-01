@@ -24,3 +24,10 @@ def test_phrase_inside_a_sentence_keeps_names():
         assert inside(text) == text
     assert inside("Лента откроет магазины") == "лента откроет магазины"
     assert inside("Лента откроет магазины", name="Лента") == "Лента откроет магазины"
+
+
+def test_model_name_in_latin_letters_finds_the_russian_spelling():
+    """«MC-21» из Викиданных записан латиницей и не находил ни одной новости о МС-21."""
+    matcher = PhraseMatcher({"plane": ["MC-21"], "car": ["CX-5"]})
+    assert set(matcher.find("Первый МС-21 передали авиакомпании")) == {"plane"}
+    assert set(matcher.find("Самолет MC-21 и кроссовер CX-5")) == {"plane", "car"}

@@ -51,11 +51,10 @@ def test_slice_takes_one_item_per_duplicate_group_and_window(conn):
 
 
 def test_slice_does_not_see_repeats_after_its_end(conn):
-    # ТАСС дал новость в 12:00, РБК с полным текстом – в 13:00; срез до 12:30 видит одну ленту, а время новости –
-    # время первой публикации, хотя текст берется у РБК
+    # ТАСС дал новость в 12:00, РБК с полным текстом – в 13:00: срез до 12:30 видит одну ленту и только ее текст
     before = load_window(conn, at(14, 0), datetime(2026, 12, 14, 12, 30, tzinfo=timezone.utc))
-    assert [(i["id"], i["group_size"], i["sources"], i["published_at"]) for i in before] == [
-        ("b", 1, ["TASS"], at(14).isoformat())]
+    assert [(i["id"], i["group_size"], i["sources"], i["published_at"], i["body"]) for i in before] == [
+        ("a", 1, ["TASS"], at(14).isoformat(), "")]
     after = load_window(conn, datetime(2026, 12, 14, 12, 30, tzinfo=timezone.utc), at(21, 0))
     assert "b" not in [i["id"] for i in after]                     # новость не переезжает в следующую часть
 

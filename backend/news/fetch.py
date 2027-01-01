@@ -6,9 +6,11 @@
 """
 
 import hashlib
+import re
 from calendar import timegm
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 import feedparser
 import httpx
@@ -17,6 +19,8 @@ from backend.news.sources import SOURCES
 
 TIMEOUT_SECONDS = 8
 RETRIES = 1
+# видео, эфиры и фотогалереи: текста в них нет, и среди 25 таких новостей с оценкой ни одной важной
+NO_TEXT = re.compile(r"iz\.ru/(\d+/)?video/|rbc\.ru/(tv|radio|photoslider|photoreport)/|/gallery/")
 USER_AGENT = "NewsRanking/0.1 (+research prototype)"
 
 
@@ -50,7 +54,11 @@ def parse_feed(source, content, fetched_at):
     items = []
     for entry in feed.entries:
         # у РБК после своей ссылки идут ссылки «по теме», и feedparser берет последнюю из них. Верная стоит и в pdalink
-        url = entry.get("pdalink") or entry.get("link")
+        url = entry.get("pdalink") or entry.get("link") or ""
+        if not (urlsplit(url).path.strip("/") or urlsplit(url).query):      # «Ведомости» дали ссылку https://www.
+            url = ""
+        if NO_TEXT.search(url):
+            continue
         title = entry.get("title", "")
         # у РБК статья лежит в своем поле, а в общем для лент `content` – подпись к фотографии
         body = entry.get("rbc_news_full-text") or (entry["content"][0].get("value", "") if entry.get("content") else "")

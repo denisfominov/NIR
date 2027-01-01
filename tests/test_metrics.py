@@ -89,6 +89,13 @@ def test_permutation_test_sees_consistent_gain():
     assert paired_permutation_test(better, worse, samples=5000) < 0.01
 
 
+def test_permutation_test_moves_a_group_as_one():
+    better, worse = [0.9] * 6, [0.5] * 6
+    alone = paired_permutation_test(better, worse)
+    assert paired_permutation_test(better, worse, groups=list("абвгде")) == alone < 0.05
+    assert paired_permutation_test(better, worse, groups=list("аааббб")) > 0.4    # из двух групп много не узнать
+
+
 def test_permutation_test_without_difference():
     values = [0.3, 0.5, 0.7, 0.4]
     assert paired_permutation_test(values, values, samples=1000) == 1.0

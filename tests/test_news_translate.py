@@ -17,6 +17,12 @@ def raw(id, source, title, summary=""):
             "published_at": t, "fetched_at": t}
 
 
+@pytest.fixture(autouse=True)
+def free(monkeypatch):
+    """Рядом может работать настоящий сервис, тест его не ждет."""
+    monkeypatch.setattr(translate.turn, "busy", lambda: False)
+
+
 class Model:
     model = "fake"
 
@@ -136,3 +142,32 @@ def test_second_process_may_translate_the_same_news(tmp_path):
 
     assert translate.translate(conn, Slow(), log=lambda _: None) == {"translated": 1, "failed": 0}
     assert conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("text, usual", [
+    ("Rs 1,650 crore offering", "Rs 16,5 млрд offering"), ("over Rs 1.67 lakh crore", "over Rs 1,67 трлн"),
+    ("Rs 500-600 crore", "Rs 5-6 млрд"), ("1.5 lakh vehicles", "150 тыс. vehicles"),
+    ("a Rs 7,500 cr outlay", "a Rs 75 млрд outlay"), ("Copper rose 3% to $9,500", "Copper rose 3% to $9,500")])
+def test_indian_units_become_usual_before_translation(text, usual):
+    """Модель переводила «1,650 crore» как 165 миллиардов вместо 16,5."""
+    assert translate.usual_units(text) == usual
+    assert f"Заголовок: {usual}\n" in translate.messages(raw("a", "et", text))[1]["content"]
+
+
+def test_translation_gives_the_model_to_the_user(tmp_path, monkeypatch):
+    """Начатый перевод обрывается и потом делается заново, а если модель не освободилась, новость ждет следующего
+    сбора."""
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw("a", "bbc", "Copper prices rise")])
+    model, taken = Model(), iter([translate.turn.Taken()])
+    answer = model.chat
+
+    def chat(messages):
+        if error := next(taken, None):
+            raise error
+        return answer(messages)
+    model.chat = chat
+    monkeypatch.setattr(translate.turn, "busy", lambda: True)
+    assert translate.translate(conn, model, until=0) == {"translated": 0, "failed": 0}
+    monkeypatch.setattr(translate.turn, "busy", lambda: False)
+    assert translate.translate(conn, model) == {"translated": 1, "failed": 0} and next(taken, None) is None

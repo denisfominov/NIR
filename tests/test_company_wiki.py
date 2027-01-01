@@ -49,9 +49,23 @@ def found(request, pages, carded=None):
     return (carded or {}) if "hastemplate" in request.url.params["gsrsearch"] else pages
 
 
+@pytest.fixture(autouse=True)
+def forgotten():
+    """Ответы и просьбы подождать из прошлого теста не нужны."""
+    for kept in (wiki._cards, wiki._answers, wiki._closed):
+        kept.clear()
+
+
 @pytest.fixture
-def http(monkeypatch):
-    monkeypatch.setattr(wiki, "_cards", {})
+def clock(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(wiki.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: now.__setitem__(0, now[0] + seconds))
+    return now
+
+
+@pytest.fixture
+def http():
     return httpx.Client(transport=httpx.MockTransport(answer))
 
 
@@ -81,7 +95,7 @@ def test_company_is_told_from_other_articles(http):
 def test_search_shows_articles_about_companies(http):
     assert wiki.companies("Полюс", http) == [{"title": "Полюс (компания)", "about": "Российская сеть супермаркетов."}]
     empty = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={})))
-    assert wiki.companies("Полюс", empty) == []
+    assert wiki.companies("Лотос", empty) == []
 
 
 def test_title_may_say_it_is_a_company():
@@ -118,10 +132,9 @@ def test_region_comes_from_the_article(client, monkeypatch, about, region, other
     assert ("проверьте регион" in found["hint"]) == bool(region)
 
 
-def test_chosen_article_is_opened_as_it_is(monkeypatch):
+def test_chosen_article_is_opened_as_it_is():
     """Поиск показывал «Везёт», а черновик отвечал, что статьи нет: в Викиданных ее объект пустой. У недавней статьи его
     нет совсем."""
-    monkeypatch.setattr(wiki, "_cards", {})
     page = {"title": "Везёт (группа компаний)", "extract": "«Везёт» — сервис заказа такси.", "fullurl": "https://w/1"}
 
     def answer(request):
@@ -209,9 +222,7 @@ def test_only_useful_sections_are_read(http):
     assert "Продает хлеб" in text and "Россия" in text and "давно" not in text and "сайт" not in text
 
 
-def test_silence_is_not_a_missing_article(monkeypatch):
-    monkeypatch.setattr(wiki, "_cards", {})
-    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
+def test_silence_is_not_a_missing_article(clock):
     refuses = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(429)))
     with pytest.raises(wiki.WikiError):
         wiki.card("Полюс", refuses)
@@ -227,14 +238,13 @@ def test_draft_is_built_without_wikipedia(client, monkeypatch):  # noqa: F811
     assert found["okved"] == "47.11" and found["hint"].startswith("Википедия не ответила")
 
 
-def test_hanging_wikipedia_does_not_hold_the_form(monkeypatch):
+def test_hanging_wikipedia_does_not_hold_the_form(clock):
     """Каждый запрос ждет ответа пять секунд: после третьего сервис перестает спрашивать."""
-    clock, asked = iter([0, 5, 11, 18]), []
-    monkeypatch.setattr(wiki.time, "monotonic", lambda: next(clock))
-    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
+    asked = []
 
     def hang(request):
         asked.append(request)
+        clock[0] += 5
         raise httpx.ReadTimeout("нет ответа")
     with httpx.Client(transport=httpx.MockTransport(hang)) as slow:
         with pytest.raises(wiki.WikiError):
@@ -242,10 +252,26 @@ def test_hanging_wikipedia_does_not_hold_the_form(monkeypatch):
     assert len(asked) == 3
 
 
-def test_busy_search_is_asked_again(monkeypatch):
+def test_wikipedia_is_not_asked_before_the_time_it_named(clock):
+    """На третий вопрос за минуту Википедия ответила 429 и попросила подождать шесть секунд."""
+    times = []
+
+    def limited(request):
+        times.append(clock[0])
+        return httpx.Response(200, json={"query": {}}) if clock[0] >= 106 else \
+            httpx.Response(429, headers={"retry-after": "6"})
+    http = httpx.Client(transport=httpx.MockTransport(limited))
+    assert wiki._ask(http, wiki.WIKI, titles="Полюс") == {"query": {}} and times == [100, 106]
+    wiki._ask(http, wiki.WIKI, titles="Полюс")
+    assert len(times) == 2                                            # тот же вопрос второй раз не задается
+    wiki._closed[wiki.WIKI] = clock[0] + 60
+    with pytest.raises(wiki.WikiError, match="подождать 60 с"):       # минуту форма не ждет
+        wiki._ask(http, wiki.WIKI, titles="Магнит")
+    assert len(times) == 2
+
+
+def test_busy_search_is_asked_again(clock):
     """Википедия сообщает о перегрузке с кодом 200, раньше это выглядело как «статьи нет»."""
-    monkeypatch.setattr(wiki, "_cards", {})
-    monkeypatch.setattr(wiki.time, "sleep", lambda seconds: None)
     busy = iter([httpx.Response(200, json={"error": {"code": "cirrussearch-too-busy-error"}})])
     http = httpx.Client(transport=httpx.MockTransport(lambda request: next(busy, None) or answer(request)))
     assert wiki.card("Полюс", http)["title"] == "Полюс (компания)"
@@ -259,6 +285,19 @@ def test_registry_code_is_kept_when_it_tells_the_business(http, okved, used, sph
     assert (record.okved, bool(about)) == (sphere, used)
 
 
+@pytest.mark.parametrize("okved, kept", [("47.11", True), ("62.01", False)])
+def test_article_stays_when_its_words_agree_with_the_registry(client, monkeypatch, okved, kept):  # noqa: F811
+    """Сеть супермаркетов модель отнесла к продуктам питания, и описание с сайтом пропадали без объяснения."""
+    known = {"title": "Полюс", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT, "names": [], "products": [],
+             "spheres": ["розничная торговля"], "site": "https://polus.example", "industry": "food_agro"}
+    monkeypatch.setattr(wiki, "card", lambda name: known)
+    monkeypatch.setattr(companies.intro, "read", lambda about: about)
+    monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'ПАО "ПОЛЮС"', "", True, okved))
+    found = client.get("/api/draft/5904038293").json()
+    assert (found["article"], found["okved"]) == ("Полюс" if kept else "", okved)
+    assert ("другой сферы" in found["hint"]) != kept
+
+
 def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F811
     known = {"title": "Полюс (компания)", "url": "https://ru.wikipedia.org/wiki/1", "about": ABOUT,
              "names": ["Polus"], "products": ["хлеб"], "spheres": ["розничная торговля"], "site": "https://p.example"}
@@ -270,6 +309,17 @@ def test_holding_gets_its_business_and_a_hint(client, monkeypatch):  # noqa: F81
     assert found["site"] == "https://p.example"
     assert "wiki" in {source["id"] for source in found["sources"]} and "Polus" in found["aliases"]
     assert found["products"][0] == {"value": "хлеб", "source": "wiki", "terms": ["хлеб"]}
+
+
+def test_factory_does_not_buy_what_it_makes(client, monkeypatch):  # noqa: F811
+    known = {"title": "Полюс", "url": "https://ru.wikipedia.org/wiki/1", "about": "«Полюс» — кирпичный завод.",
+             "names": [], "products": ["кирпич"], "spheres": [], "site": "", "industry": "construction_realty"}
+    monkeypatch.setattr(wiki, "card", lambda name: known)
+    monkeypatch.setattr(registry, "record", lambda inn: registry.Record(inn, 'АО "ПОЛЮС"', "", True, "23.32"))
+    found = client.get("/api/draft/5904038293").json()
+    phrases = [term for group in companies.FACT_GROUPS for fact in found.get(group, []) for term in fact["terms"]]
+    assert found["products"][0]["value"] == "кирпич" and "цемент" in phrases
+    assert len(phrases) == len(set(phrases)) and all(fact["value"] != "кирпич" for fact in found["inputs"])
 
 
 def test_holding_without_known_business_gets_no_guesses(client, monkeypatch):  # noqa: F811

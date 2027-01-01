@@ -30,3 +30,8 @@ def test_clean_all():
     assert [i["title"] for i in items] == ["Rate kept", "Fuel prices"]
     assert items[0]["summary"] == "" and items[0]["has_text"] is False
     assert items[1]["body"] == "" and items[1]["has_text"] is True
+
+
+def test_unseen_signs_do_not_break_words():
+    assert clean_text("Санкт\u2011Петербург, до\u00adрога, бо\u0301льший, 5\u202fтысяч") == \
+        "Санкт-Петербург, дорога, больший, 5 тысяч"

@@ -103,3 +103,11 @@ def test_sources_have_unique_ids_and_https_urls():
     ids = [s["id"] for s in SOURCES]
     assert len(ids) == len(set(ids))
     assert all(s["url"].startswith("https://") for s in SOURCES)
+
+
+def test_videos_and_galleries_are_not_collected():
+    item = "<item><title>Новость {0}</title><link>https://iz.ru/{0}</link></item>"
+    feed = "<rss version='2.0'><channel><title>X</title>" + "".join(
+        map(item.format, ("2054321/video/pozhar", "2054322/2026-12-28/pozhar", "video/pozhar"))) + "</channel></rss>"
+    items, status = fetch_source(SOURCE, get=lambda url: feed.encode())
+    assert [one["url"] for one in items] == ["https://iz.ru/2054322/2026-12-28/pozhar"]

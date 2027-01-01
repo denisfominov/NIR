@@ -55,10 +55,18 @@ def right_inn(inn: str) -> bool:
 
 
 def tidy(title: str) -> str:
-    """Название, как его пишут в новостях: ООО "КЗ "РОСТСЕЛЬМАШ" – «Ростсельмаш». Слова до четырех букв остаются
-    заглавными: обычно это аббревиатуры."""
+    """Название, как его пишут в новостях: ООО "КЗ "РОСТСЕЛЬМАШ" – «Ростсельмаш», «АБРАУ-ДЮРСО» – «Абрау-Дюрсо». Слова
+    до четырех букв остаются заглавными: обычно это аббревиатуры."""
     name = TAIL.sub("", FORMS.sub("", " ".join(re.sub(r"[\"«»„“”]", " ", title).split())))
-    return " ".join(word.capitalize() if len(word) > 4 and word.isupper() else word for word in name.split())
+    return " ".join(_written(word) if len(word) > 4 and word.isupper() else word for word in name.split())
+
+
+def _written(word: str) -> str:
+    """Слово из заглавных букв, как его пишут: через дефис с большой буквы идет каждая часть, кроме предлога."""
+    if "-" not in word:
+        return word.capitalize()
+    return "-".join(part.lower() if part == "НА" else part.capitalize() if len(part) > 3 else part
+                    for part in word.split("-"))
 
 
 def _low(text: str) -> str:

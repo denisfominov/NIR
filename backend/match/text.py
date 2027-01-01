@@ -70,6 +70,16 @@ def lemmas(text: str) -> tuple[str, ...]:
     return tuple(lemma(word) for word in words(text))
 
 
+MODEL = re.compile(r"\b[ABCEHKMOPTXY]{1,3}(?=-?\d)")            # латинские буквы, которые выглядят как русские
+ALIKE = str.maketrans("ABCEHKMOPTXY", "АВСЕНКМОРТХУ")
+
+
+def spellings(phrase: str) -> list[str]:
+    """Фраза и ее вариант с русскими буквами в названии модели: в Викиданных самолет записан как «MC-21» латиницей, а
+    издания пишут кириллицей."""
+    return list(dict.fromkeys((phrase, MODEL.sub(lambda found: found[0].translate(ALIKE), phrase))))
+
+
 class PhraseMatcher:
     """Находит в тексте фразы, заданные по ключам: {ключ: [фраза, ...]}.
 
@@ -83,8 +93,7 @@ class PhraseMatcher:
         self._index: dict[str, list[tuple[tuple[str, ...], str, bool, bool]]] = {}
         for key, items in phrases.items():
             for phrase in items:
-                lemmatized = lemmas(phrase)
-                if lemmatized:
+                for lemmatized in filter(None, map(lemmas, spellings(phrase))):
                     entry = (lemmatized, key, phrase in strict, phrase.isupper() and len(phrase) > 1)
                     self._index.setdefault(lemmatized[0], []).append(entry)
 

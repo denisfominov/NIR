@@ -11,8 +11,9 @@ from backend.news import fulltext, translate
 
 def load_window(conn: sqlite3.Connection, start: datetime, end: datetime) -> list[dict]:
     """Новости с первой публикацией в [start, end), по времени. Новость – группа повторов: текст и ссылка берутся из
-    главной записи, время – по первой записи группы, а число лент считается только по записям до `end`. Так лента
-    на момент `end` не знает о повторах, вышедших позже."""
+    главной записи, время – по первой записи группы, а число лент считается только по записям до `end`. Если главная
+    запись вышла после `end`, вместо нее берется самая ранняя: лента на момент `end` не должна знать ни о поздних
+    повторах, ни об их тексте."""
     # главная запись не раньше первой записи группы, поэтому все, что вышло до start, отсекается индексом по времени
     rows = conn.execute(
         """
@@ -34,6 +35,9 @@ def load_window(conn: sqlite3.Connection, start: datetime, end: datetime) -> lis
     items = []
     for row in rows:
         item = dict(row)
+        if (row["published_at"] or row["fetched_at"]) >= end.isoformat():
+            item |= conn.execute("SELECT * FROM news_items WHERE group_id = ? ORDER BY COALESCE(published_at, "
+                                 "fetched_at), id LIMIT 1", (row["group_id"],)).fetchone()
         item["published_at"] = item.pop("first_seen")
         sources = members.get(item["group_id"]) or [item["source"]]
         item["group_size"], item["sources"] = len(sources), sorted(set(sources))

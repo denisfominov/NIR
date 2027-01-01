@@ -32,6 +32,7 @@ import httpx
 import trafilatura
 from trafilatura.deduplication import LRU_TEST
 
+from backend.news.clean import UNSEEN
 from backend.news.sources import ENGLISH
 from backend.news.store import connect, utc_now
 
@@ -44,9 +45,21 @@ SLOW = {"stroygaz.ru", "pharmvestnik.ru", "www.comnews.ru", "aviation21.ru"}
 TEASERS = ['//div[contains(@class, "region-bottom-content")]']
 PAYWALL = "Станьте нашим подписчиком"        # SeaNews: вместо закрытой статьи страница предлагает подписку
 # под статьями одного издания стоят одни и те же анонсы и реклама: строка из `LINE` знаков и длиннее, которая есть
-# хотя бы в `REPEATED` из последних `RECENT` статей издания, к новости не относится. В первых статьях она остается, по
-# ним и видна
-LINE, REPEATED, RECENT = 30, 5, 200
+# хотя бы в `REPEATED` из последних `RECENT` статей издания, к новости не относится. Строка короче может повториться и
+# случайно, поэтому нужна в `OFTEN` статьях: так находятся рубрики, телефон и адрес редакции. В первых статьях она
+# остается, по ним и видна
+LINE, REPEATED, OFTEN, RECENT = 30, 5, 10, 200
+# строка из одного времени, адреса страницы или почты, телефона, индекса
+NOT_TEXT = re.compile(r"\d{4}-\d\d-\d\dT[\d:+.Z]+|https?://\S+|\S+@\S+\.\w+|[\d\s+().,:-]+")
+# строка о другом материале, подписке, снимке, источнике или авторе, а не о событии новости
+ASIDE = re.compile(r"[\"«•–— -]*(подробнее\b.{0,20}(материал|сюжет|статье|интервью|«ъ»)|читайте (нас|также|рбк|«?ъ)"
+                   r"|по теме\b|другие новости|смотрите также|материалы по теме|подпи(сывайтесь|шитесь|шись)"
+                   r"|фото(графии)?\s?[:/©]|©"
+                   r"|(источник|автор[ы]?( текста( и фото)?)?|теги|корреспондент|реклама|рекламодатель)\s?[:—]|erid\b)"
+                   r".{0,200}", re.I)
+# в начале страницы ПРАЙМ стоят анонс с датой и теги, сама статья начинается с города и даты
+HEADER = re.compile(r"\A.{0,700}?(?=^[А-ЯЁ][А-ЯЁ() ,/-]+, \d{1,2} [а-я]{3}[а-я]* ?[-–—] ?ПРАЙМ)", re.S | re.M)
+FAILED = re.compile(r"(Warning|Fatal error|Parse error|Notice|Deprecated):\s.+? on line \d+", re.S)
 USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per article)"
 
 
@@ -66,11 +79,18 @@ def pending(conn, since: str = "") -> list[dict]:
 
 
 def repeated(conn, source_id: str) -> set[str]:
-    """Служебные строки издания, см. `REPEATED`."""
+    """Служебные строки издания, см. `REPEATED`. Найденные запоминаются: в сохраненных текстах их уже нет, и без списка
+    строка возвращалась бы, как только сменятся последние статьи. Таблица создается здесь, а не миграцией: копии базы
+    для эксперимента открываются только на чтение."""
+    conn.execute("CREATE TABLE IF NOT EXISTS service_lines (source_id TEXT, line TEXT, PRIMARY KEY (source_id, line))")
     rows = conn.execute("SELECT b.text FROM bodies b JOIN news_items i ON i.id = b.item_id WHERE i.source_id = ? AND "
                         "b.text != '' ORDER BY b.fetched_at DESC LIMIT ?", (source_id, RECENT))
-    counts = Counter(line for (text,) in rows for line in set(text.split("\n")) if len(line) >= LINE)
-    return {line for line, count in counts.items() if count >= REPEATED}
+    counts = Counter(line for (text,) in rows for line in set(text.split("\n")))
+    with conn:
+        conn.executemany("INSERT OR IGNORE INTO service_lines VALUES (?, ?)",
+                         [(source_id, line) for line, count in counts.items()
+                          if count >= (REPEATED if len(line) >= LINE else OFTEN)])
+    return {line for (line,) in conn.execute("SELECT line FROM service_lines WHERE source_id = ?", (source_id,))}
 
 
 def without(text: str, lines: set[str]) -> str:
@@ -79,15 +99,16 @@ def without(text: str, lines: set[str]) -> str:
 
 
 def extract(html: str, title: str = "") -> str:
-    """Текст статьи без меню и рекламы. Заголовок и ссылки в начале текста убираются: они уже есть в записи."""
+    """Текст статьи без меню, рекламы и служебных строк. Заголовок в начале текста убирается: он уже есть в записи."""
     # повторы trafilatura ищет по общему кэшу всего процесса: после двух страниц с тем же абзацем третья теряет его.
     # Тогда текст статьи зависит от того, какие страницы скачивались раньше. Кэш сбрасывается, повторы ищутся только
     # внутри страницы
     LRU_TEST.clear()
-    text = trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True,
-                               prune_xpath=TEASERS) or ""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    while lines and (lines[0].startswith("http") or _same_heading(lines[0], title)):
+    text = (trafilatura.extract(html, include_comments=False, include_tables=False, deduplicate=True,
+                                prune_xpath=TEASERS) or "").translate(UNSEEN)
+    lines = [line for line in map(str.strip, HEADER.sub("", text).splitlines())
+             if line and not NOT_TEXT.fullmatch(line) and not ASIDE.fullmatch(line)]
+    while lines and _same_heading(lines[0], title):
         lines.pop(0)
     return "" if lines and lines[0].startswith(PAYWALL) else "\n".join(lines)
 
@@ -125,6 +146,10 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
             for item, (status, html) in zip(batch, pages):
                 text = extract(html, item["title"]) if html else ""      # общий кэш trafilatura: только в одном потоке
                 text = without(text, service[item["source_id"]])
+                if FAILED.match(text):             # сервер сообщил об ошибке с кодом 200: страница скачается позже
+                    status, text = 500, ""
+                elif _same_heading(text, item["title"]):                      # у видео кроме заголовка ничего нет
+                    text = ""
                 with conn:
                     # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается
                     conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "

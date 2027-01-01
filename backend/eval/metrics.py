@@ -55,11 +55,12 @@ def bootstrap_interval(values: Sequence[float], level: float = 0.95, samples: in
 
 
 def paired_permutation_test(first: Sequence[float], second: Sequence[float], samples: int = 10_000,
-                            seed: int = 0) -> float:
+                            seed: int = 0, groups: Sequence | None = None) -> float:
     """Двусторонний p-value для разницы средних двух методов на одних и тех же компаниях.
 
     Для каждой компании берется разница метрик. Если методы равноценны, знак каждой разницы случаен, поэтому
     знаки переворачиваются наугад и считается, как часто средняя разница по модулю не меньше наблюдаемой.
+    С groups знак общий у всех компаний одной группы: так учитывается, что они получают одни и те же новости.
     """
     a = np.asarray(first, dtype=float)
     b = np.asarray(second, dtype=float)
@@ -70,7 +71,10 @@ def paired_permutation_test(first: Sequence[float], second: Sequence[float], sam
     diffs = a - b
     observed = abs(diffs.mean())
     rng = np.random.default_rng(seed)
-    signs = rng.choice([-1.0, 1.0], size=(samples, diffs.size))
+    group = np.arange(diffs.size)
+    if groups is not None:
+        group = np.unique(groups, return_inverse=True)[1]
+    signs = rng.choice([-1.0, 1.0], size=(samples, group.max() + 1))[:, group]
     extreme = np.count_nonzero(np.abs((signs * diffs).mean(axis=1)) >= observed - 1e-12)
     # +1 в числителе и знаменателе: наблюдаемая разметка знаков тоже одна из возможных, p-value не бывает нулевым
     return float((extreme + 1) / (samples + 1))

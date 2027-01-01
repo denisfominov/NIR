@@ -11,6 +11,8 @@ import queue
 import threading
 import time
 
+from backend.llm import turn
+
 ABANDONED = 90        # секунд; из неактивной вкладки браузер опрашивает сервер раз в минуту
 WAIT = 1.0            # столько ждет сам запрос: быстрый расчет отдается сразу, без экрана прогресса
 KEEP = 100            # готовых расчетов в памяти
@@ -57,7 +59,9 @@ LOCK = threading.Lock()
 
 def _work() -> None:
     while True:
-        QUEUE.get().run()
+        job = QUEUE.get()
+        with turn.taken():
+            job.run()
 
 
 threading.Thread(target=_work, daemon=True).start()

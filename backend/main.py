@@ -25,9 +25,10 @@ from pydantic import BaseModel, Field
 
 from backend.company import store
 from backend.config import get_settings
+from backend.llm import turn
 from backend.llm.client import MODEL_OFF, LLMUnavailable, make_client
 from backend.match import context, impact
-from backend.news import fulltext, silence, translate
+from backend.news import fulltext, quality, silence, translate
 from backend.news.sources import SOURCES, TITLES
 from backend.news.store import connect, members
 from backend.service import (
@@ -145,21 +146,22 @@ def health():
 def sources():
     """Откуда берутся новости: сколько новых записей дала каждая лента за сутки, когда вышла последняя, ответила ли
     лента при последнем сборе, за какие часы последних суток новости могли пропасть (`gaps`) и молчит ли она дольше
-    обычного (`silent` – сколько рабочих часов и какой перерыв для нее обычный)."""
+    обычного (`silent` – сколько рабочих часов и какой перерыв для нее обычный). Издания изредка ставят новости время
+    из будущего, тогда берется время сбора. `strange` – что не так с самими новостями издания."""
     day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     with closing(connect()) as conn:
         found = {row[0]: row[1:] for row in conn.execute(
-            "SELECT source_id, MAX(COALESCE(published_at, fetched_at)), SUM(COALESCE(published_at, fetched_at) >= ?) "
-            "FROM news_items GROUP BY source_id", (day,))}
+            "SELECT source_id, MAX(MIN(COALESCE(published_at, fetched_at), fetched_at)), "
+            "SUM(COALESCE(published_at, fetched_at) >= ?) FROM news_items GROUP BY source_id", (day,))}
         run = conn.execute("SELECT errors FROM collect_runs WHERE sources_ok > 0 ORDER BY id DESC LIMIT 1").fetchone()
         gaps = [json.loads(row[0]) for row in conn.execute(
             "SELECT gaps FROM collect_runs WHERE started_at >= ? AND gaps != '{}' ORDER BY id", (day,))]
-        quiet = silence.silent(conn, datetime.now(timezone.utc))
+        quiet, strange = (check(conn, datetime.now(timezone.utc)) for check in (silence.silent, quality.strange))
     failed = json.loads(run["errors"]) if run else {}
     rows = [{"name": TITLES[source["id"]], "last": found.get(source["id"], ("", 0))[0],
              "day": found.get(source["id"], ("", 0))[1], "error": failed.get(source["id"], ""),
-             "gaps": [gap[source["id"]] for gap in gaps if source["id"] in gap], "silent": quiet.get(source["id"])}
-            for source in SOURCES]
+             "gaps": [gap[source["id"]] for gap in gaps if source["id"] in gap], "silent": quiet.get(source["id"]),
+             "strange": strange.get(source["id"], [])} for source in SOURCES]
     return sorted(rows, key=lambda row: -row["day"])
 
 
@@ -298,6 +300,7 @@ def _plain(found: dict) -> dict:
 
 
 @app.get("/api/impact/{company_id}/{news_id}")
+@turn.taken()
 def news_impact(company_id: str, news_id: str):
     """Разбор влияния одной новости по запросу, ответ кэшируется."""
     company = company_or_404(company_id)

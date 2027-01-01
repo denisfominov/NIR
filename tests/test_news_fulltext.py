@@ -80,8 +80,55 @@ def test_line_under_many_articles_of_one_publisher_is_not_part_of_the_news(tmp_p
                          [(str(n), f"Текст {n}\n{teaser}\nАвторы") for n in range(5)])
     lines = fulltext.repeated(conn, "kommersant")
     assert lines == {teaser} and fulltext.repeated(conn, "vedomosti") == set()     # короткие строки остаются
+    with conn:                                                  # в сохраненных текстах строки уже нет, но она известна
+        conn.execute("UPDATE bodies SET text = 'Чистый текст'")
+    assert fulltext.repeated(conn, "kommersant") == {teaser}
     assert fulltext.without(f"Свой текст\n{teaser}", lines) == "Свой текст"
     assert fulltext.without(teaser, lines) == teaser
+
+
+def test_address_of_the_publisher_is_not_part_of_the_news(tmp_path):
+    """Под видео у «Известий» стоят время и адрес редакции: по нему новости находились компаниям из Москвы."""
+    page = PAGE.replace("<p>Компания", "<p>2026-12-27T12:41:19+03:00</p><p>115093</p><p>info@example.org</p>"
+                                       "<p>Москва, Россия</p><p>Компания")
+    text = fulltext.extract(page, "Северсталь подняла цены")
+    assert text.startswith("Москва, Россия\nКомпания") and "115093" not in text and "info" not in text
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw(str(n), "izvestia", f"Новость {n}") for n in range(10)] + [raw("a", "izvestia", "Видео")])
+    with conn:
+        conn.executemany("INSERT INTO bodies VALUES (?, 200, ?, '2026-12-18T12:00:00+00:00')",
+                         [(str(n), f"Москва, Россия\nТекст {n}") for n in range(10)])
+    video = "<html><body><article><p>Москва, Россия</p><p>Видео</p></article></body></html>"
+    assert fulltext.fetch_bodies(conn, fake_http({"a": video}), pause=0) == {"with_text": 0, "without_text": 1}
+
+
+def test_lines_about_other_articles_are_dropped():
+    """«Подробнее – в материале «Почтенный железнодорожник»» находился по слову из чужого заголовка."""
+    aside = ("Подробнее — в материале «Ъ» «Почтенный железнодорожник».", "Читайте РБК в Telegram.",
+             "Источник: mcx.gov.ru", "Подпишитесь на нас в Dzen", "Фото: Северсталь")
+    page = PAGE.replace("</article>", "".join(f"<p>{line}</p>" for line in aside) +
+                        "<p>Читайте условия договора: цена на прокат меняется раз в квартал.</p></article>")
+    text = fulltext.extract(page, "Северсталь подняла цены")
+    assert not any(line in text for line in aside) and "раз в квартал" in text
+
+
+def test_article_of_prime_starts_with_the_city():
+    head = ("<p>Компания повысила цены... | 26.12.2026, ПРАЙМ</p><p>газпром</p><p>металлургия</p>"
+            "<p>МОСКВА, 26 дек - ПРАЙМ. ")
+    text = fulltext.extract(PAGE.replace("<p>Компания", head + "Компания"), "Северсталь подняла цены")
+    assert text.startswith("МОСКВА, 26 дек - ПРАЙМ. Компания повысила цены") and "газпром" not in text
+
+
+def test_server_error_is_not_an_article(tmp_path):
+    """22 декабря ПРАЙМ с кодом 200 отдал десять страниц с ошибкой PHP."""
+    conn = connect(tmp_path / "news.db")
+    save_items(conn, [raw("a", "prime", "Северсталь подняла цены")])
+    broken = "<html><body><p>Warning: require_once(log4php/Logger.php): failed to open stream: No such file or " \
+             "directory in /www/lib/log.php on line 3</p></body></html>"
+    fulltext.fetch_bodies(conn, fake_http({"a": broken}), pause=0)
+    with conn:
+        conn.execute("UPDATE bodies SET fetched_at = '2026-12-18T12:00:00+00:00'")
+    assert fulltext.fetch_bodies(conn, fake_http({"a": PAGE}), pause=0) == {"with_text": 1, "without_text": 0}
 
 
 def test_publisher_that_asks_for_pauses_gives_one_page_per_collection(tmp_path):

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 from backend.company import store
 from backend.config import get_settings
+from backend.llm import turn
 from backend.llm.client import make_client
 from backend.match import context, impact
 from backend.news.store import connect
@@ -47,13 +48,18 @@ def period(company_id: str) -> int:
     return next((hours for company, hours in recent() if company.id == company_id), HOURS)
 
 
+def wanted() -> bool:
+    """Модель нужна пользователю: ждет или идет расчет, собирается черновик профиля."""
+    return jobs.busy() or turn.busy()
+
+
 def give_way(*_) -> None:
-    while jobs.busy():
+    while wanted():
         time.sleep(1)
 
 
 def stop() -> None:
-    if jobs.busy():
+    if wanted():
         raise jobs.Cancelled
 
 
