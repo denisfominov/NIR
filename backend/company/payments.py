@@ -57,7 +57,7 @@ def statement(record: Record, http: httpx.Client | None = None) -> dict:
                    key=lambda one: one["period"], default=None)
         if last is None or int(last["period"]) < date.today().year - YEARS:
             return {}
-        parts = last["typeCorrections"][0]["correction"]
+        parts = last["typeCorrections"][0]["correction"] or {}
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return {}
     rows = {code.removeprefix("current"): value for name in ("balance", "financialResult", "fundsMovement")

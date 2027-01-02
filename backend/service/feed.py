@@ -150,6 +150,7 @@ def _place(quote: str, seen: str, body: str) -> str:
 def _news(item, score: float, why: list[dict], kinds: set[str], doubts=()) -> dict:
     level = next((LEVELS[kind] for kind in LEVELS if kind in kinds), "industry" if kinds else "other")
     news = {"id": item["id"], "title": item["title"], "url": safe_url(item["url"]), "level": level,
+            "original": item.get("title_original", ""),                       # заголовок до перевода
             "summary": _short(item.get("summary", "")), "source": TITLES.get(item.get("source_id", ""), item["source"]),
             "published_at": item["published_at"], "score": round(score, 2), "doubts": list(doubts), "why": []}
     seen = f"{news['title']}\n{news['summary']}"

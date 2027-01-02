@@ -9,8 +9,8 @@ const ABOUT = {
     что близко к профилю по смыслу. Затем языковая модель читает начало каждой новости и решает, о делах ли компании
     событие или слова из профиля стоят в нем случайно. Случайные новости убраны в конец.`,
   impact: `<b>Что новость даст компании.</b> Языковая модель читает до конца первые новости ленты «По профилю» и
-    продумывает последствия: какие возможности и риски они несут, при каком условии и когда, что компания может
-    сделать. Факты и цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели.`,
+    продумывает последствия: какие возможности и риски они несут, при каком условии и когда, что проверить. Факты и
+    цитаты в разборе сверены с профилем и текстом новости, сами выводы – предположения модели, верны они не всегда.`,
   learned: `Порядок считает алгоритм, который обучен на оцененных новостях: на размеченной выборке и на отметках
     «полезно», «средне», «неважно».`,
   search: `Сервис ищет новости, где есть все слова запроса в любой форме. Выше те, что лучше подходят к запросу и связаны
@@ -246,10 +246,13 @@ function outcome({checked, found, news}) {
 }
 
 // что модель делает сейчас: проверяет новости, разбирает первые из них или отвечает на вопрос
-function progress({checked, studied, answer}, stuck) {
+function progress({checked, studied, answer}, stuck, loading) {
   const bar = ({done, total}) => `${done} из ${total} <progress max="${total}" value="${done}"></progress>`;
   if (answer?.running) return "Модель читает найденные новости и отвечает, до минуты…";
-  if (stuck) return "Модель занята или недоступна, часть новостей она еще не прочитала: " + bar(checked ?? studied);
+  if (stuck) return (health.model === false ? "Модель недоступна" : "Модель долго не отвечает") +
+    ", часть новостей стоит в ленте без ее проверки: " + bar(checked ?? studied);
+  if (loading) return "Модель загружается в память, это занимает до минуты. " + (items.length
+    ? "Первые новости готовы, остальные появятся ниже: " : "Новости появятся, когда она их проверит: ") + bar(checked ?? studied);
   if (studied?.running) return `Модель разбирает новости по порядку: ${bar(studied)} На одну уходит 20–40 секунд,
     готовые можно читать.${checked.running ? " Остальные новости она проверит следом." : ""}`;
   if (checked.earlier) return "Профиль изменился, модель проверяет новости заново. Пока лента стоит по прежним ответам: "
@@ -263,11 +266,14 @@ function progress({checked, studied, answer}, stuck) {
 // первые можно читать, пока снизу добавляются следующие
 async function follow(body, get, say, request, company) {
   const ready = ({checked, studied}) => `${checked?.done} ${studied?.done}`;
-  for (let moved = Date.now(), lost = 0;;) {
+  const started = Date.now();
+  for (let moved = started, lost = 0;;) {
     const running = [body.checked, body.studied, body.answer].some(part => part?.running);
-    const stuck = running && (health.model === false || Date.now() - moved > (body.studied?.running ? 9e4 : 2e4));
+    // до первого ответа модель может загружаться в память, непроверенные новости раньше времени не показываются
+    const still = Date.now() - moved, first = moved === started;
+    const stuck = running && (health.model === false || still > (body.studied?.running ? 9e4 : first ? 6e4 : 2e4));
     show(body, company, stuck || !body.checked?.running);
-    say(running ? progress(body, stuck) : outcome(body));
+    say(running ? progress(body, stuck, first && still > 6e3) : outcome(body));
     if (!running) return;
     let answer;
     do {
@@ -431,13 +437,14 @@ const effect = n => impact(n)?.kind !== "none" ? impact(n) : undefined;
 
 // ответ на вопрос: утверждения со ссылками на новости ниже
 function reply({running, error, points, missing}) {
-  if (running) return "";
+  if (running && !points?.length) return "";
   if (error) return `<p class="warn">Ответ не получился: ${esc(error)}</p>`;
   const link = id => `<button class="link" data-go="${esc(id)}">новость ${items.find(n => n.id === id)?.rank}</button>`;
   return (points.length ? `<ol>${points.map(p => `<li>${esc(ended(p.text))} ${link(p.news)}
     <span class="note">«${esc(p.quote)}»</span></li>`).join("")}</ol>`
     : "<p>В новостях за этот период ответа нет.</p>") +
-    (missing ? `<p class="note">Чего не хватило: ${esc(missing)}</p>` : "");
+    (missing ? `<p class="note">Чего не хватило: ${esc(missing)}</p>` : "") +
+    (running ? '<p class="note">Модель дописывает ответ…</p>' : "");
 }
 
 // итог режима «Разбор влияния»: сколько новостей что обещают и последствия главных новостей, по одному на факт профиля.
@@ -455,8 +462,7 @@ function overview() {
     const fact = n => impact(n)[side].fact;
     const found = read.filter(n => impact(n)[side]).sort((a, b) => a.said - b.said || b.context - a.context)
       .filter((n, place, all) => all.findIndex(other => fact(other) === fact(n)) === place).slice(0, 4);
-    return found.length ? `<div><h3>${title}</h3><ol>${found.map(n => `<li>${esc(ended(impact(n)[side].how))}${
-      impact(n).do.filter(step => step.side === side).slice(0, 1).map(step => ` <b>${esc(ended(step.what))}</b>`)}
+    return found.length ? `<div><h3>${title}</h3><ol>${found.map(n => `<li>${esc(ended(impact(n)[side].how))}
       <button class="link" data-go="${esc(n.id)}">новость ${n.rank}</button></li>`).join("")}</ol></div>` : "";
   };
   const more = state.method === "impact" && !searched && items.left ? `<p><button class="link" data-deep="1">Разобрать
@@ -519,7 +525,7 @@ function news(n) {
     <div class="place">${n.rank}</div>
     <div><h3>${link(n.url, underline(n.title, n.why))}</h3>
       <p class="meta">${n.fresh ? "<b>Новая.</b> " : ""}${esc(n.source)}, ${time(n.published_at)}${
-        outlets ? ". Также: " + outlets : ""}${n.unrelated ? ". Модель не нашла связи с компанией"
+        outlets ? ". Также: " + outlets : ""}${n.original ? `. Перевод с английского: «${esc(n.original)}»` : ""}${n.unrelated ? ". Модель не нашла связи с компанией"
         : n.unread ? ". Модель ее еще не проверила" : ""}${n.also ? `. <button class="link"
         data-topic="${esc(n.id)}">Еще ${plural(n.also, "похожая новость", "похожие новости", "похожих новостей")}
         </button>${n.unseen ? ", есть новые" : ""}` : ""}</p>
@@ -538,15 +544,14 @@ function news(n) {
       n.where ? `<p class="note">${esc(n.where)}.</p>` : ""}</div></div>`;
 }
 
-// последствия новости: в каком смысле она о компании, какие в ней возможность и риск и что можно сделать
+// последствия новости: в каком смысле она о компании, какие в ней возможность и риск
 function impactHtml(n) {
   const r = impact(n), note = notes[key(n)] || (waiting.has(n.id) ? "Модель продумает последствия этой новости…" : "");
   if (!r) return note ? `<p class="impact note">${esc(note)}</p>` : "";
   const side = (name, title, s) => s ? `<p><b class="${name}">${title}.</b> ${esc(ended(s.how, s.if))}
     <span class="note">Основание: ${esc(short(s.fact))}, «${esc(short(s.quote, 110))}».</span></p>` : "";
   return `<div class="impact"><p>${esc(ended(r.sense))}</p>${side("opportunity", "Возможность", r.gain)}${
-    side("risk", "Риск", r.loss)}${r.do.length ? `<p><b>Что можно сделать.</b> ${
-      r.do.map(step => esc(ended(step.what))).join(" ")}</p>` : ""}</div>`;
+    side("risk", "Риск", r.loss)}</div>`;
 }
 const verdict = r => `<b class="${r.kind}">${KINDS[r.kind]}</b><p>${r.kind === "none" ? "" :
   `${r.term ? TERMS[r.term] + ".<br>" : ""}Вид события: ${esc(r.type)}.${

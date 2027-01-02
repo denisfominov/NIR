@@ -47,16 +47,24 @@ def _published(entry):
     return None
 
 
+def _link(entry) -> str:
+    """Ссылка на новость или пустая строка, если открыть ее нельзя: «Ведомости» дали https://www."""
+    # у РБК после своей ссылки идут ссылки «по теме», и feedparser берет последнюю из них. Верная стоит и в pdalink
+    url = entry.get("pdalink") or entry.get("link") or ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return ""
+    return url if parts.scheme in ("http", "https") and parts.netloc and (parts.path.strip("/") or parts.query) else ""
+
+
 def parse_feed(source, content, fetched_at):
     feed = feedparser.parse(content)
     if not feed.entries:                                  # лента всегда хранит последние записи, пустой она не бывает
         raise RuntimeError("not a valid RSS feed" if feed.bozo else "empty feed")
     items = []
     for entry in feed.entries:
-        # у РБК после своей ссылки идут ссылки «по теме», и feedparser берет последнюю из них. Верная стоит и в pdalink
-        url = entry.get("pdalink") or entry.get("link") or ""
-        if not (urlsplit(url).path.strip("/") or urlsplit(url).query):      # «Ведомости» дали ссылку https://www.
-            url = ""
+        url = _link(entry)
         if NO_TEXT.search(url):
             continue
         title = entry.get("title", "")

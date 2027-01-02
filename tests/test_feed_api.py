@@ -209,6 +209,14 @@ def test_news_lists_other_outlets_and_time_it_was_saved(client):
     assert {news["source"], news["outlets"][0]["name"]} == {"ТАСС", "Интерфакс"}
 
 
+def test_translated_news_keeps_its_original_title(client):
+    add_news([("e", "CNBC", "Fertilizer prices rise", 3)])
+    with closing(connect()) as conn, conn:
+        conn.execute("INSERT INTO translations VALUES ('e', 'qwen', 'Фосфорные удобрения дорожают', '', '2026-12-29')")
+    found = {news["id"]: (news["title"], news["original"]) for news in client.get("/api/feed/fert").json()["news"]}
+    assert found["e"] == ("Фосфорные удобрения дорожают", "Fertilizer prices rise") and found["b"][1] == ""
+
+
 def test_feed_errors(client):
     assert client.get("/api/feed/none").status_code == 404
     assert client.get("/api/feed/fert", params={"method": "magic"}).status_code == 400
@@ -457,7 +465,7 @@ def test_first_news_are_studied_before_the_rest_are_checked(client, model, monke
     assert [n["id"] for n in body["news"] if n["settled"]] == ["a"]
     gate.set()
     wait(client, method="impact")
-    assert calls == ["проверка", "проверка", "разбор", "разбор", "проверка", "проверка"]   # разбор и шаги
+    assert calls == ["проверка", "проверка", "разбор", "проверка", "проверка"]
 
 
 def test_abandoned_reading_stops_and_starts_again(client, model, monkeypatch):
@@ -657,7 +665,7 @@ def test_check_gives_way_to_the_user(client, model):
 
 
 def test_unfinished_answer_is_dropped_only_when_its_page_is_closed(client, monkeypatch):
-    monkeypatch.setattr(check, "make_client", lambda tick: tick)
+    monkeypatch.setattr(check, "make_client", lambda tick, heard=None: tick)
     job, release = jobs.Job(lambda job: None), threading.Event()
     tick = check.client_for(job)
     try:
@@ -673,7 +681,7 @@ def test_unfinished_answer_is_dropped_only_when_its_page_is_closed(client, monke
         release.set()
 
 
-def test_reading_ahead_starts_the_broken_answer_again(monkeypatch):
+def test_reading_ahead_starts_the_broken_answer_again(client):      # у `client` своя база и своя очередь к модели
     asked, news = [], [{"id": "a"}, {"id": "b"}]
 
     def ask(client, company, item):
@@ -889,6 +897,17 @@ def test_one_event_in_other_words_goes_under_the_first():
     assert feed.similar([egg, same, third], {**vectors, "c": np.array([0.6, 0.8])}) == {"b": "a", "c": "a"}
 
 
+def test_failed_job_does_not_remove_the_one_started_after_it():
+    """Две вкладки ждали один расчет, он не удался. Первая начала его заново, и вторая этот новый расчет не убирает."""
+    again = jobs.Job(lambda job: "готово")
+
+    def work(job):
+        jobs.JOBS["вкладки"] = again
+        raise ValueError("сбой")
+    assert jobs.poll("вкладки", work).error == "сбой"
+    assert jobs.JOBS.pop("вкладки") is again
+
+
 def test_jobs_wait_for_each_other(monkeypatch):
     monkeypatch.setattr(jobs, "WAIT", 0)
     jobs.JOBS.clear()
@@ -981,6 +1000,57 @@ def test_current_price_comes_first_and_past_one_is_dated():
     assert answers("Сколько стоила нефть 24 декабря?", *said)[0][0] == past
     later = ("Цены на нефть слабо изменились", 3, "Цены на нефть слабо изменились")
     assert answers("Почем нефть?", said[1], later)[0] == [("Brent стоит $90,5", "old"), (later[0], "fresh")]
+
+
+@pytest.mark.parametrize("quote, shown", [
+    ("частота покупок", "Оборот сетей в 2026 г. вырос на 12%, потому что выросла частота покупок"),
+    ("вырос на 12%, потому что выросла", "вырос на 12%, потому что выросла"),
+    ("средний чек", "средний чек")])
+def test_short_quote_is_shown_with_its_sentence(quote, shown):
+    """По двум словам не понять, следует ли утверждение из новости. Слишком длинное предложение не показывается."""
+    item = {"id": "a", "title": "Торговля в декабре", "published_at": "2026-12-18T10:30:00+00:00", "body": "",
+            "summary": "Оборот сетей в 2026 г. вырос на 12%, потому что выросла частота покупок. "
+                       + "Средний чек и " * 30}
+    reply = json.dumps({"points": [{"text": "Оборот вырос", "news": 1, "quote": quote}]}, ensure_ascii=False)
+    assert [point["quote"] for point in ask.checked(reply, "Что с оборотом?", [item])["points"]] == [shown]
+
+
+@pytest.mark.parametrize("length, shown", [(20, 0), (75, 0), (120, 1), (-1, 1)])
+def test_finished_statements_are_shown_while_the_answer_is_written(length, shown):
+    """Ответ пишется до полуминуты. Законченное утверждение проверяется сразу, недописанное не показывается."""
+    item = {"id": "a", "title": "Ключевая ставка снижена до 14%", "summary": "", "body": "",
+            "published_at": "2026-12-18T10:30:00+00:00"}
+    points = [{"text": "Ставка снижена", "news": 1, "quote": "ставка снижена"},
+              {"text": "Ставка снижена до 14%", "news": 1, "quote": "ставка снижена до 14%"}]
+    reply = json.dumps({"points": points, "missing": ""}, ensure_ascii=False)
+    found = ask.checked(ask.written(reply[:length]), "Что со ставкой?", [item])
+    assert len(found["points"]) == shown + (length < 0) and found["dropped"] == 0
+
+
+def test_shown_statements_stay_while_the_answer_goes_on(monkeypatch):
+    """Скобка внутри цитаты и последняя скобка ответа не стирают утверждение, которое уже на странице."""
+    item = {"id": "a", "title": "Ставка снижена, цена {нефти} выросла", "summary": "", "body": "",
+            "published_at": "2026-12-18T10:30:00+00:00"}
+    points = [{"text": "Ставка снижена", "news": 1, "quote": "ставка снижена"},
+              {"text": "Нефть подорожала", "news": 1, "quote": "цена {нефти} выросла"}]
+    reply, seen = json.dumps({"points": points, "missing": ""}, ensure_ascii=False), []
+
+    def poll(key, work, wait):
+        job = jobs.Job(work)
+
+        def chat(messages):
+            for length in range(1, len(reply) + 1):
+                job.heard(reply[:length])
+                seen.append(len((job.partial or {"points": []})["points"]))
+            return reply
+        monkeypatch.setattr(check, "make_client",
+                            lambda tick, heard: setattr(job, "heard", heard) or SimpleNamespace(chat=chat))
+        job.result = work(job)
+        return job
+    monkeypatch.setattr(check.jobs, "poll", poll)
+    monkeypatch.setattr(check, "load", lambda conn, ids: [item])
+    check.answer(COMPANY, "Что нового?", ["a"])
+    assert seen == sorted(seen) and set(seen) == {0, 1, 2}
 
 
 def test_month_reviews_answer_only_questions_about_the_past():

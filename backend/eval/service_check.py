@@ -95,6 +95,7 @@ def build(data: dict) -> None:
     client = make_client()
     with closing(connect()) as conn:
         every = load_window(conn, START, END)
+    judge.need(len(every), data.get("news", 1), "22–23.12")
     data["news"], methods = len(every), variants(client)
     for cid, company in load_profiles().items():
         news = [item for item in every if item["id"] not in SEEN.get(cid, ())]

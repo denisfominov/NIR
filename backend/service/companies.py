@@ -236,7 +236,8 @@ def new_company(inn: str):
     text, offers = payments.money(rows)
     if text:
         found |= {"finance": text, "sources": [*found["sources"], payments.statement_source(record, rows["year"])]}
-    return found | {"offers": offers, "hint": silent + _what_to_check(listed, code, record.okved, about)}
+    return found | {"offers": offers,
+                    "hint": (silent + _what_to_check(listed, code, record.okved, about) + _no_goods(found)).strip()}
 
 
 @router.get("/api/draft")
@@ -260,7 +261,7 @@ def company_from_article(article: str = Query(min_length=1, max_length=200)):
     return found | {
         "operating_regions": places if len(places) > 1 else [],
         "hint": f"Название и описание взяты из статьи Википедии «{about['title']}». {sphere} и "
-                f"{'проверьте' if home else 'укажите'} регион."}
+                f"{'проверьте' if home else 'укажите'} регион.{_no_goods(found)}"}
 
 
 def _industry(okved: str) -> str:
@@ -287,6 +288,14 @@ def compose(record: registry.Record, about: dict, facts: dict) -> dict:
     kept = distinct(drop_common({group: found[group] for group in FACT_GROUPS if group in found}))
     kept["competitors"] = catalog.competitors([record.okved], [found["name"], *found["aliases"]])
     return found | kept | {"article": about.get("title", ""), "site": about.get("site", "")}
+
+
+def _no_goods(found: dict) -> str:
+    """У проката машин или проектного института товаров в статье нет, и лента держалась бы на догадках отрасли."""
+    if found.get("products"):
+        return ""
+    return (" Товары и услуги в источниках не названы: впишите в «Продукцию», что компания продает или делает, "
+            "например «аренда автомобилей».")
 
 
 def _what_to_check(listed: str, code: str, okved: str, about: dict) -> str:

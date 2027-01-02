@@ -18,7 +18,7 @@ import time
 from backend.company.load import load_profiles
 from backend.eval import report
 from backend.eval.slice import load_set, weeks
-from backend.llm.client import make_client
+from backend.llm.client import MODEL_OFF, CachedClient, make_client
 from backend.match import context, impact
 from backend.match.score import rank
 from backend.service.feed import NOTICED
@@ -79,6 +79,8 @@ def main() -> None:
     args = parser.parse_args()
     saved = json.loads(SAVED.read_text(encoding="utf-8")) if SAVED.exists() else {}
     client = make_client()
+    if not isinstance(client, CachedClient):
+        raise SystemExit(MODEL_OFF)
     found = measure(client.client, choose())
     print(f"{client.model}, {found['version']}")
     for part, name in (("context", "проверка контекста"), ("impact", "разбор влияния")):

@@ -45,6 +45,7 @@ def test_last_statement_is_read():
         return payments.statement(record, httpx.Client(transport=httpx.MockTransport(answer)))
     assert read([old, last]) == {"year": last["period"], "1600": 7, "2110": 3}
     assert read([old]) == {} and read([]) == {}                       # старая или закрытая отчетность
+    assert read([last | {"typeCorrections": [{"correction": None}]}]) == {}
     assert payments.statement(Record("5904038293", "ООО СТАН", "", True)) == {}
 
 

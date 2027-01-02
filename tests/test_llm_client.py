@@ -116,9 +116,11 @@ def test_answer_in_parts_can_be_broken_off():
         asked.append(json.loads(request.content))
         return httpx.Response(200, text="\n".join(parts))
 
-    ticks = []
-    client = HttpClient("http://x/v1", "m", transport=httpx.MockTransport(answer), tick=lambda: ticks.append(1))
+    ticks, heard = [], []
+    client = HttpClient("http://x/v1", "m", transport=httpx.MockTransport(answer), tick=lambda: ticks.append(1),
+                        heard=heard.append)
     assert client.chat([]) == '{"a": 1}' and asked[0]["stream"] and len(ticks) == len(parts)
+    assert heard == ["", '{"a": ', '{"a": 1}', '{"a": 1}']
 
     def leave():
         raise InterruptedError

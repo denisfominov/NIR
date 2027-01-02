@@ -47,14 +47,14 @@ def impacts(conn, company, ids: list[str]) -> dict[str, dict]:
     return _ready(impact.known, conn, company, ids)
 
 
-def client_for(job):
+def client_for(job, heard=None):
     """Клиент, который не дописывает ответ, если его страницу закрыли, а другая ждет очереди. Разбор новости длится до
     полуминуты, и столько же ждала бы новая страница. Пока страница открыта, ответ дописывается: иначе две вкладки
     прерывали бы друг друга без конца."""
     def tick():
         if not jobs.QUEUE.empty() and time.monotonic() - job.polled > LEFT:
             raise jobs.Cancelled
-    return make_client(tick=tick)
+    return make_client(tick=tick, heard=heard)
 
 
 def read(question: str, company, ids: list[str], job) -> None:
@@ -81,13 +81,22 @@ def start(question: str, company, first: list[str], unread: list[str]) -> bool:
 
 
 def answer(company, question: str, ids: list[str]) -> dict:
-    """Ответ на вопрос по новостям `ids`. Модель пишет его в фоне, до конца расчета `running`."""
+    """Ответ на вопрос по новостям `ids`. Модель пишет его в фоне, до конца расчета `running`. Каждое законченное
+    утверждение проверяется и отдается сразу: весь ответ занимает до полуминуты."""
     def work(job):
         job.label = "Составляю ответ"
         with closing(connect()) as conn:
             news = load(conn, ids)
-        return ask.answer(client_for(job), company, question, news)
+        ended = 0
+
+        def heard(text):
+            nonlocal ended
+            if (now := text.count("}")) > ended:
+                ended, found = now, ask.checked(ask.written(text), question, news)
+                if found["points"]:                      # скобка внутри цитаты: показанное раньше остается
+                    job.partial = found
+        return ask.answer(client_for(job, heard), company, question, news)
     job = jobs.poll(("ask", company.id, hash(company.model_dump_json()), question, *ids), work, wait=0)
     if job.error:
         return {"running": False, "error": job.error}
-    return {"running": job.finished is None, **(job.result or {})}
+    return {"running": job.finished is None, **(job.result or job.partial or {})}

@@ -29,5 +29,7 @@ def test_missing_and_repeated_text_is_noticed(tmp_path):
     assert quality.strange(same, NOW) == {"prime": ["статьи начинаются одинаково: «Получайте новости»"]}
     empty = base(tmp_path, "rbc", "Новость", lambda n: "Текст" if n < 2 else "")
     assert quality.strange(empty, NOW) == {"rbc": ["без текста статьи 10 из 12"]}
-    assert quality.strange(base(tmp_path, "tass", "Новость", lambda n: ""), NOW) == {}      # страницы ТАСС закрыты
+    with empty:
+        empty.execute("DELETE FROM bodies WHERE text = ''")
+    assert quality.strange(empty, NOW) == {}                               # страницы еще не скачивались, как у ТАСС
     assert quality.strange(base(tmp_path, "cbr", "Ставка", lambda n: "", count=3), NOW) == {}

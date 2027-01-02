@@ -132,6 +132,16 @@ def test_region_comes_from_the_article(client, monkeypatch, about, region, other
     assert ("проверьте регион" in found["hint"]) == bool(region)
 
 
+@pytest.mark.parametrize("products, asked", [([], True), (["прокат машин"], False)])
+def test_form_asks_for_goods_the_article_does_not_name(client, monkeypatch, products, asked):  # noqa: F811
+    known = {"title": "Полюс", "url": "https://ru.wikipedia.org/wiki/1", "about": "«Полюс» — сервис проката машин.",
+             "names": [], "products": products, "spheres": ["такси"], "site": ""}
+    monkeypatch.setattr(wiki, "card", lambda title, chosen: known)
+    monkeypatch.setattr(companies.intro, "read", lambda about: about)
+    hint = client.get("/api/draft", params={"article": "Полюс"}).json()["hint"]
+    assert ("впишите в «Продукцию»" in hint) == asked
+
+
 def test_chosen_article_is_opened_as_it_is():
     """Поиск показывал «Везёт», а черновик отвечал, что статьи нет: в Викиданных ее объект пустой. У недавней статьи его
     нет совсем."""

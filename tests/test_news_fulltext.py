@@ -72,6 +72,14 @@ def test_fetches_only_needed_pages_once(tmp_path):
     assert fulltext.pending(conn) == []
 
 
+def test_late_news_gets_its_text_too(tmp_path):
+    conn = connect(tmp_path / "news.db")
+    late = raw("a", "agbz", "Мораторий") | {"published_at": "2026-12-14T12:00:00+00:00"}
+    save_items(conn, [late])
+    assert [item["id"] for item in fulltext.pending(conn, "2026-12-18T00:00:00+00:00")] == ["a"]
+    assert fulltext.pending(conn, "2026-12-19T00:00:00+00:00") == []
+
+
 def test_line_under_many_articles_of_one_publisher_is_not_part_of_the_news(tmp_path):
     conn, teaser = connect(tmp_path / "news.db"), "Роль учетных систем в работе российских магазинов"
     save_items(conn, [raw(str(n), "kommersant", f"Новость {n}") for n in range(7)] + [raw("x", "vedomosti", "Другая")])
@@ -129,6 +137,20 @@ def test_server_error_is_not_an_article(tmp_path):
     with conn:
         conn.execute("UPDATE bodies SET fetched_at = '2026-12-18T12:00:00+00:00'")
     assert fulltext.fetch_bodies(conn, fake_http({"a": PAGE}), pause=0) == {"with_text": 1, "without_text": 0}
+
+
+def test_broken_link_or_page_does_not_stop_the_others(tmp_path, monkeypatch):
+    """Иначе новость с такой ссылкой оставалась бы в очереди, и все следующие сборы падали бы на ней без текстов."""
+    conn = connect(tmp_path / "news.db")
+    links = {"b": "https://site.ru:порт/b", "c": "//kursiv.media/c", "d": "https://пример..рф/d"}
+    save_items(conn, [raw("a", "rbc", "Северсталь подняла цены"), raw("e", "prime", "Страница с ошибкой")] +
+               [raw(i, "kursiv", f"Новость {i}", url=url) for i, url in links.items()])
+    extract = fulltext.extract
+    monkeypatch.setattr(fulltext, "extract", lambda html, title: 1 / 0 if "ошибкой" in title else extract(html, title))
+    found = fulltext.fetch_bodies(conn, fake_http({"a": PAGE, "e": PAGE}), pause=0)
+    assert found == {"with_text": 1, "without_text": 4}
+    answers = conn.execute("SELECT item_id, status FROM bodies ORDER BY item_id").fetchall()
+    assert [tuple(row) for row in answers] == [("a", 200), ("b", 0), ("c", 0), ("d", 0), ("e", 500)]
 
 
 def test_publisher_that_asks_for_pauses_gives_one_page_per_collection(tmp_path):

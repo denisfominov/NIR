@@ -119,7 +119,8 @@ def test_registry_errors_are_explained(monkeypatch):
     ('ООО "КЗ "РОСТСЕЛЬМАШ"', "Ростсельмаш"), ('ПАО "ТМК"', "ТМК"), ('ПАО "ИНТЕР РАО"', "Интер РАО"),
     ('ПАО "ГМК "НОРИЛЬСКИЙ НИКЕЛЬ"', "Норильский Никель"), ('АО "УК "ДОМ"', "УК ДОМ"),
     ('МКПАО "ХЭДХАНТЕР"', "Хэдхантер"), ('ООО "АБРАУ-ДЮРСО"', "Абрау-Дюрсо"),
-    ('ООО "РОСТОВ-НА-ДОНУ-ИНВЕСТ"', "Ростов-на-Дону-Инвест"),
+    ('ООО "РОСТОВ-НА-ДОНУ-ИНВЕСТ"', "Ростов-на-Дону-Инвест"), ('ГУП РК "ВОДА КРЫМА"', "Вода Крыма"),
+    ('АНО "ШКОЛА 21"', "Школа 21"), ('ФГБУ "ГИДРОМЕТЦЕНТР РОССИИ"', "Гидрометцентр России"), ('АО "ТАИФ"', "ТАИФ"),
 ])
 def test_name_from_registry(title, name):
     assert registry.tidy(title) == name
@@ -284,6 +285,15 @@ def test_site_text_reads_page_about_company(monkeypatch):
     assert "токарные станки" in draft.site_text("zavod.example", broken)        # страница о компании не открылась
 
 
+def test_broken_link_on_a_site_does_not_hide_the_text(monkeypatch):
+    monkeypatch.setattr(draft, "_check", lambda url: None)
+    page = f'<html><body><a href="http://[broken">Партнеры</a><a href="/about">О нас</a><p>{SITE}</p></body></html>'
+    assert "токарные станки" in draft.site_text("zavod.example", http(lambda request: httpx.Response(200, html=page)))
+    monkeypatch.undo()
+    with pytest.raises(draft.SiteError, match="Проверьте адрес"):
+        draft.site_text("http://[zavod")
+
+
 @pytest.mark.parametrize("url", ["http://localhost:8000", "http://127.0.0.1", "http://192.168.0.1", "ftp://ya.ru", "x"])
 def test_site_in_local_network_is_not_opened(url):
     with pytest.raises(draft.SiteError):
@@ -353,6 +363,32 @@ def test_topics_of_a_neighbour_industry_are_not_suggested():
     assert "commodities:oil_gas" in catalog.topics("20.15") and "commodities:oil_gas" not in catalog.topics("21.20")
     assert "tourism" in catalog.topics("55.10") and "tourism" not in catalog.topics("56.10")
     assert "healthcare_regulation" in catalog.topics("21.20") and "healthcare_regulation" not in catalog.topics("20.15")
+
+
+def test_broken_profile_does_not_stop_the_service(client, caplog):  # noqa: F811
+    """Запись оборвалась или формат сменился: остальные компании открываются, исправленная – с исходным профилем."""
+    store.folder().mkdir(exist_ok=True)
+    (store.folder() / "own-1.json").write_text('{"id": "own-1", "name": "Обор', encoding="utf-8")
+    (store.folder() / "fert.json").write_text('{"id": "fert"}', encoding="utf-8")
+    assert [one["name"] for one in client.get("/api/companies").json()] == ["Тестагро"]
+    assert client.get("/api/feed/fert").status_code == 200
+    told = [record.args[0] for record in caplog.records if "не прочитан" in record.msg]
+    assert sorted(told) == ["fert.json", "own-1.json"]
+    store.save(COMPANY)
+    assert store.origin("fert") == "edited" and not list(store.folder().glob("*.part"))
+
+
+def test_interrupted_writing_keeps_the_old_file(tmp_path, monkeypatch):
+    saved = tmp_path / "m5.pkl"
+    store.write_whole(saved, b"old")
+
+    def interrupted(path, content):
+        path.open("wb").close()
+        raise OSError("место кончилось")
+    monkeypatch.setattr(type(saved), "write_bytes", interrupted)
+    with pytest.raises(OSError):
+        store.write_whole(saved, b"new")
+    assert saved.read_bytes() == b"old"
 
 
 def test_user_profiles_are_next_to_the_news_database(client, tmp_path):  # noqa: F811

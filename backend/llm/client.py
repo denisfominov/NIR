@@ -52,11 +52,13 @@ class OffClient:
 
 class HttpClient:
     """OpenAI-совместимый сервер. Ответ просится в виде JSON-объекта. С `tick` он приходит по частям, и после каждой
-    части вызывается эта функция. Если она поднимет исключение, соединение закроется и сервер перестанет писать."""
+    части вызывается эта функция. Если она поднимет исключение, соединение закроется и сервер перестанет писать.
+    `heard` получает уже написанную часть ответа."""
 
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 180.0, seed: int = 0,
-                 transport: httpx.BaseTransport | None = None, max_tokens: int = 800, tick=None):
+                 transport: httpx.BaseTransport | None = None, max_tokens: int = 800, tick=None, heard=None):
         self.model = model
+        self.heard = heard
         self.seed = seed
         self.max_tokens = max_tokens
         self.tick = tick
@@ -95,6 +97,8 @@ class HttpClient:
                     raise LLMUnavailable(f"Сервер языковой модели оборвал ответ: {part['error']}")
                 for choice in part.get("choices", []):
                     text += choice["delta"].get("content") or ""
+                if self.heard and part:
+                    self.heard(text)
         return {"message": {"content": text}}
 
     def _again(self, send, body: dict) -> dict:
@@ -174,16 +178,17 @@ class CachedClient:
         return answer
 
 
-def make_client(settings=None, model: str = "", max_tokens: int = 800, timeout: float = 180.0, tick=None):
+def make_client(settings=None, model: str = "", max_tokens: int = 800, timeout: float = 180.0, tick=None,
+                heard=None):
     """Клиент по настройкам. С `off` методы на модели не запускаются, остальные работают как раньше. `model`
-    заменяет модель из настроек (так создается судья для разметки), `tick` описан в `HttpClient`."""
+    заменяет модель из настроек (так создается судья для разметки), `tick` и `heard` описаны в `HttpClient`."""
     settings = settings or get_settings()
     if settings.llm_backend == "off":
         return OffClient()
     if settings.llm_backend != "openai":
         raise ValueError(f"неизвестный LLM_BACKEND={settings.llm_backend!r}, ожидается off или openai")
     client = HttpClient(settings.llm_base_url, model or settings.llm_model, settings.llm_api_key, timeout,
-                        max_tokens=max_tokens, tick=tick)
+                        max_tokens=max_tokens, tick=tick, heard=heard)
     return CachedClient(client, settings.llm_cache_path)
 
 

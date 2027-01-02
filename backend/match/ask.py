@@ -29,6 +29,8 @@ MOST = 4                   # утверждений в ответе
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 AS_OF = re.compile(rf"\bна (\d{{1,2}}) ({'|'.join(MONTHS)})(?: (\d{{4}}) года)?", re.IGNORECASE)
 OLD = 7                    # через сколько дней значение считается прошлым
+SHORT, LONG = 5, 240       # цитата короче пяти слов показывается целым предложением, если оно не длиннее 240 знаков
+WHOLE = re.compile(r"(?<=[.!?…])\s+(?![а-яa-z])|\n+")      # граница предложений, но не «на август 2026 г. показали»
 NAMES = "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь".split()
 STEMS = "|".join(name.rstrip("ьй") for name in NAMES if name != "май")
 DATED = re.compile(rf"\b(?:(?:{STEMS})\w*|ма[йяе]|20\d\d|год[ау]?|вчера)\b", re.IGNORECASE)
@@ -63,6 +65,12 @@ def answer(client, company: CompanyProfile, question: str, items) -> dict:
     return checked(client.chat(messages(company, question, items)), question, items)
 
 
+def written(reply: str) -> str:
+    """Начало ответа, который модель еще пишет, до последнего законченного утверждения."""
+    end = reply.rfind("}")
+    return f"{reply[:end + 1]}]}}" if end > 0 else ""
+
+
 def _source(point: dict, text: str, question: str, items) -> tuple[dict, str] | None:
     """Новость и цитата, на которых держится утверждение. Цитата бывает верной, а номер – от соседней новости: тогда
     берется та из прочитанных, где она стоит дословно."""
@@ -78,10 +86,19 @@ def _source(point: dict, text: str, question: str, items) -> tuple[dict, str] | 
     return None
 
 
+def _sentence(text: str, quote: str, border=SENTENCE) -> str:
+    return next((one for one in border.split(text) if contains(normalize(one), normalize(quote))), "")
+
+
+def _shown(item, quote: str) -> str:
+    """По цитате «частота покупок» не понять, следует ли утверждение из новости: вместо нее показывается предложение."""
+    sentence = _sentence(news_text(item)[1], quote, WHOLE).strip(" .…")
+    return sentence if sentence and len(quote.split()) < SHORT and len(sentence) <= LONG else quote
+
+
 def _past(item, quote: str) -> str:
     """«На 1 июля 2026 года», если к этому дню относится значение в предложении с цитатой, а новость вышла позже."""
-    sentence = next((one for one in SENTENCE.split(_text(item)) if contains(normalize(one), normalize(quote))), "")
-    if not (found := AS_OF.search(sentence)):
+    if not (found := AS_OF.search(_sentence(_text(item), quote))):
         return ""
     published = date.fromisoformat(item["published_at"][:10])
     try:
@@ -118,7 +135,7 @@ def checked(reply: str, question: str, items) -> dict:
             text = f"{text.rstrip('. ')} ({past})"
         if text not in (one["point"]["text"] for one in kept):
             kept.append({"said": said, "past": past, "at": item["published_at"],
-                         "point": {"text": text, "news": item["id"], "quote": quote}})
+                         "point": {"text": text, "news": item["id"], "quote": _shown(item, quote)}})
     if not DATED.search(question):
         kept = _newest_first(kept)
     return {"points": [one["point"] for one in kept], "missing": inside(tidy(raw.get("missing"))), "dropped": dropped}

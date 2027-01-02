@@ -142,6 +142,7 @@ mark { background: none; color: inherit; border-bottom: 2px solid #8fb8c4; }
   #profile { position: static; max-height: none; }
 }
 @media (max-width: 600px) {                          /* факт профиля столбиком: значение, слова, под ними число новостей */
+  .summary { position: static; }                       /* фильтры в несколько строк закрыли бы четверть экрана */
   #sources, .examples { font-size: 13px; hyphens: auto; }
   #sources :is(td, th), .examples :is(td, th) { padding-right: 8px; }
   .facts, .facts thead, .facts tbody, .facts tfoot { display: block; }

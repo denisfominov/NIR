@@ -26,7 +26,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
-from urllib.parse import urlsplit
 
 import httpx
 import trafilatura
@@ -65,7 +64,8 @@ USER_AGENT = "Mozilla/5.0 (compatible; news-ranking research; one request per ar
 
 def pending(conn, since: str = "") -> list[dict]:
     """Новости, у которых нет текста из ленты и страница еще не скачивалась. Если не было сети или сайт был перегружен,
-    страница скачивается еще раз, но не раньше чем через час."""
+    страница скачивается еще раз, но не раньше чем через час. `since` – с какого момента новость собрана, а не когда она
+    вышла: «Аграрный бизнес» после четырех дней молчания отдал все новости сразу, и они остались бы без текста."""
     skip = sorted(ENGLISH | NO_PAGE)
     hour_ago = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
     rows = conn.execute(
@@ -73,7 +73,7 @@ def pending(conn, since: str = "") -> list[dict]:
         f"WHERE (b.item_id IS NULL OR (b.status IN (0, 429) OR b.status >= 500) AND b.fetched_at < ?) "
         f"AND i.body = '' AND i.url != '' AND i.url NOT LIKE '%rbc.ru/photoslider/%' "
         f"AND i.source_id NOT IN ({', '.join('?' * len(skip))}) "
-        f"AND COALESCE(i.published_at, i.fetched_at) >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
+        f"AND i.fetched_at >= ? ORDER BY COALESCE(i.published_at, i.fetched_at)",
         (hour_ago, *skip, since)).fetchall()
     return [dict(row) for row in rows]
 
@@ -120,12 +120,24 @@ def _same_heading(line: str, title: str) -> bool:
 
 
 def download(http: httpx.Client, url: str) -> tuple[int, str]:
-    """Код ответа и страница. При ошибке сети – код 0."""
+    """Код ответа и страница. При ошибке сети и при испорченном адресе – код 0."""
     try:
         response = http.get(url)
         return response.status_code, response.text if response.status_code == 200 else ""
-    except httpx.HTTPError:
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
         return 0, ""
+
+
+def _read(status: int, html: str, title: str, lines: set[str]) -> tuple[int, str]:
+    """Код и текст скачанной страницы без служебных строк `lines`. С кодом 500 страница потом скачается еще раз. Кэш
+    trafilatura общий, поэтому страницы разбираются по одной."""
+    try:
+        text = without(extract(html, title), lines) if html else ""
+    except Exception:                                     # noqa: BLE001 – иначе все сборы падали бы на этой странице
+        return 500, ""
+    if FAILED.match(text):                                # сервер сообщил об ошибке с кодом 200
+        return 500, ""
+    return status, "" if _same_heading(text, title) else text        # у видео кроме заголовка ничего нет
 
 
 def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE_SECONDS, log=print) -> dict:
@@ -133,7 +145,7 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
     записывается, см. `pending`."""
     by_site = {}
     for item in pending(conn, since):
-        site = urlsplit(item["url"]).netloc
+        site = item["url"].partition("//")[2].partition("/")[0]
         if site not in SLOW or site not in by_site:
             by_site.setdefault(site, []).append(item)
     service = {source: repeated(conn, source) for source in {item["source_id"] for items in by_site.values()
@@ -144,12 +156,7 @@ def fetch_bodies(conn, http: httpx.Client, since: str = "", pause: float = PAUSE
             batch = [item for item in batch if item]
             pages = list(pool.map(lambda item: download(http, item["url"]), batch))
             for item, (status, html) in zip(batch, pages):
-                text = extract(html, item["title"]) if html else ""      # общий кэш trafilatura: только в одном потоке
-                text = without(text, service[item["source_id"]])
-                if FAILED.match(text):             # сервер сообщил об ошибке с кодом 200: страница скачается позже
-                    status, text = 500, ""
-                elif _same_heading(text, item["title"]):                      # у видео кроме заголовка ничего нет
-                    text = ""
+                status, text = _read(status, html, item["title"], service[item["source_id"]])
                 with conn:
                     # ту же страницу мог уже записать другой процесс (сборщик и ручной запуск): текст не затирается
                     conn.execute("INSERT INTO bodies VALUES (?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET "
@@ -198,7 +205,7 @@ def client() -> httpx.Client:
 
 
 def fetch_recent(conn, hours: int = 24) -> dict:
-    """Страницы новостей за последние сутки: так сборщик по расписанию сразу дает ленте полный текст."""
+    """Страницы новостей, собранных за последние сутки: так сборщик по расписанию сразу дает ленте полный текст."""
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
     with client() as http:
         return fetch_bodies(conn, http, since, log=lambda *_: None)

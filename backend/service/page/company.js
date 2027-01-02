@@ -122,8 +122,10 @@ $("okved").onchange = async () => {
   usual = now;
   if (params.has("inn") && !known.article && $("description").value === profile.description) $("description").value = "";
   picker("topics", options.topics);
-  if (!params.has("id") && $("okved").value) {
-    const {ok, body} = await api("/api/typical?okved=" + $("okved").value);
+  const okved = $("okved").value;
+  if (!params.has("id") && okved) {
+    const {ok, body} = await api("/api/typical?okved=" + okved);
+    if (okved !== $("okved").value) return;           // сферу успели сменить еще раз
     if (ok) for (const group in body) {
       rows(group).filter(guessed).forEach(row => row.remove());
       const own = new Set(rows(group).map(row => read(row).value.toLowerCase()));
@@ -196,13 +198,15 @@ function read(row) {
 const rows = group => [...$(group).rows].filter(row => read(row).value);
 
 // сколько новостей за три дня находит каждая строка. Слишком общие слова сервис при сохранении уберет из поиска
+let checks = 0;                                       // ответ на прежний запрос может прийти позже нового
 async function check() {
+  const turn = ++checks;
   Object.keys(GROUPS).forEach(ready);
   const all = Object.keys(GROUPS).flatMap(rows), exclude = split($("exclude").value);
   const rivals = rows("competitors"), terms = list => list.flatMap(row => read(row).terms);
   const {ok, body} = await api("/api/phrases", send({names: terms(rivals),
     phrases: [...new Set([...terms(all.filter(row => !rivals.includes(row))), ...exclude])]}));
-  if (!ok) return;
+  if (!ok || turn !== checks) return;
   $("excluded").textContent = exclude.length ? "Новостей с ними за три дня: " +
     exclude.reduce((sum, phrase) => sum + body.counts[phrase], 0) + "." : "";
   for (const row of all) {

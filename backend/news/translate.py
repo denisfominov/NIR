@@ -40,7 +40,7 @@ REST = timedelta(hours=6)     # сборщик не повторяет неуд�
 UNITS = {"lakh crore": 10 ** 12, "crore": 10 ** 7, "cr": 10 ** 7, "lakh": 10 ** 5}
 SIZES = ((10 ** 12, " трлн"), (10 ** 9, " млрд"), (10 ** 6, " млн"), (10 ** 3, " тыс."))
 NUMBER = r"\d[\d,]*(?:\.\d+)?"
-INDIAN = re.compile(rf"(?:({NUMBER})(\s*(?:-|–|to)\s*))?({NUMBER})\s*(lakh\s+crore|crore|cr|lakh)\b", re.I)
+INDIAN = re.compile(rf"(?:({NUMBER})(\s*(?:-|–|to)\s*))?({NUMBER})[\s-]*(lakh\s+crore|crore|cr|lakh)\b", re.I)
 
 
 def usual_units(text: str) -> str:
@@ -63,12 +63,13 @@ def messages(item) -> list[dict]:
 
 
 def untranslated(conn, since: str = "", rest: timedelta = timedelta(0)) -> list[dict]:
-    """Зарубежные новости без перевода, кроме тех, что не удалось перевести за последнее время `rest`."""
+    """Зарубежные новости, собранные после `since` и не переведенные, кроме тех, что не удалось перевести за последнее
+    время `rest`. По времени выхода отбирать нельзя: CGTN отдает часть новостей позже чем через сутки."""
     marks = ", ".join("?" * len(ENGLISH))
     rows = conn.execute(
         f"SELECT i.* FROM news_items i LEFT JOIN translations t ON t.item_id = i.id "
         f"WHERE (t.item_id IS NULL OR t.title = '' AND t.created_at <= ?) "
-        f"AND i.source_id IN ({marks}) AND COALESCE(i.published_at, i.fetched_at) >= ? "
+        f"AND i.source_id IN ({marks}) AND i.fetched_at >= ? "
         "ORDER BY COALESCE(i.published_at, i.fetched_at) DESC, i.id",
         ((datetime.now(timezone.utc) - rest).isoformat(), *sorted(ENGLISH), since)).fetchall()
     return [dict(row) for row in rows]
@@ -146,7 +147,7 @@ def make_clients(fallback: str = FALLBACK):
 
 
 def translate_recent(conn, hours: int = 24, limit: int = RECENT_LIMIT) -> dict[str, int] | str:
-    """Перевод новостей за последние сутки для ленты: его вызывает сборщик после каждого сбора. Без модели сбор
+    """Перевод новостей, собранных за последние сутки: его вызывает сборщик после каждого сбора. Без модели сбор
     продолжается, новости остаются на английском до следующего запуска."""
     since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat(timespec="seconds")
     try:

@@ -16,13 +16,17 @@ from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
 from backend import vocabulary
+from backend.match.text import ambiguous
 
 BFO = "https://bo.nalog.gov.ru"
 EGRUL = "https://egrul.nalog.ru"
 ROWS = 20                                             # строк в ответе каждого реестра
 LIMIT = 10                                            # строк в ответе сервиса
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; news-ranking research)", "Accept": "application/json"}
-FORMS = re.compile(r"^(?:(?:(?:МК)?(?:ООО|ПАО|АО)|ОАО|ЗАО|НАО|ФГУП|ГУП|МУП)\s+)?"
+LEGAL = r"(?:(?:МК)?(?:ООО|ПАО|АО)|ОАО|ЗАО|НАО|ФГУП|ГУП|МУП|АНО|НКО|СПК|(?:ФГ|Г|М)(?:Б|К|А)(?:О?У\w?))"
+# «ГУП РК "ВОДА КРЫМА"»: между формой и названием в кавычках стоит регион
+BEFORE = re.compile(rf"^{LEGAL}\s+[^\"«„“]{{1,25}}(?=[\"«„“])", re.I)
+FORMS = re.compile(rf"^(?:{LEGAL}\s+)?"
                    r"(?:(?:ТД|КЗ|УК|ГК|ГМК|НПО|НПП|НПК|ПО|ПКФ|АК|СЗ)\s+(?=\S{4}))?")
 TAIL = re.compile(r"\s+(?:СЗ|ИМ\.?\s.+)$", re.I)     # «ПИК СЗ», «Татнефть им. В.Д. Шашина»: в новостях так не пишут
 COMMON = {"республика", "область", "край", "автономная", "народная", "федеральная", "территория"}
@@ -56,9 +60,12 @@ def right_inn(inn: str) -> bool:
 
 def tidy(title: str) -> str:
     """Название, как его пишут в новостях: ООО "КЗ "РОСТСЕЛЬМАШ" – «Ростсельмаш», «АБРАУ-ДЮРСО» – «Абрау-Дюрсо». Слова
-    до четырех букв остаются заглавными: обычно это аббревиатуры."""
-    name = TAIL.sub("", FORMS.sub("", " ".join(re.sub(r"[\"«»„“”]", " ", title).split())))
-    return " ".join(_written(word) if len(word) > 4 and word.isupper() else word for word in name.split())
+    до четырех букв остаются заглавными, обычно это аббревиатуры. Слово из четырех букв, которое есть в словаре, пишется
+    как слово: «Вода Крыма»."""
+    bare = " ".join(re.sub(r"[\"«»„“”]", " ", BEFORE.sub("", title)).split())
+    name = TAIL.sub("", FORMS.sub("", bare))
+    return " ".join(_written(word) if word.isupper() and (len(word) > 4 or len(word) == 4 and ambiguous(word)) else word
+                    for word in name.split())
 
 
 def _written(word: str) -> str:

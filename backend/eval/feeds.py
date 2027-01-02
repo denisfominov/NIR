@@ -12,7 +12,7 @@ from collections import Counter
 from datetime import datetime, timedelta
 
 from backend.company.load import load_profiles
-from backend.eval import metrics, report
+from backend.eval import judge, metrics, report
 from backend.llm.client import make_client
 from backend.match import context
 from backend.match.score import rank
@@ -49,8 +49,9 @@ def write(rows: dict[str, tuple], sources: Counter, at: datetime, count: int, ad
 
 def main() -> None:
     conn, client = connect(), make_client()
-    now = datetime.fromisoformat(conn.execute("SELECT MAX(finished_at) FROM collect_runs WHERE sources_ok > 0")
-                                 .fetchone()[0])
+    last = conn.execute("SELECT MAX(finished_at) FROM collect_runs WHERE sources_ok > 0").fetchone()[0]
+    judge.need(int(last is not None), 1, "последний сбор")
+    now = datetime.fromisoformat(last)
     items = load_window(conn, now - timedelta(days=DAYS), now)
     names, by_id = {source["name"] for source in INDUSTRY}, {item["id"]: item for item in items}
     added = {item["id"] for item in items if set(item["sources"]) <= names}

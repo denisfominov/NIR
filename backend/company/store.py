@@ -5,11 +5,13 @@
 возвращается исходный.
 """
 
+import logging
 from datetime import date, timedelta
+from functools import cache
 from pathlib import Path
 
 from backend.company import catalog
-from backend.company.load import load_profiles
+from backend.company.load import load_profile, load_profiles
 from backend.company.schema import FACT_GROUPS, CompanyProfile, Fact, Source
 from backend.config import get_settings
 
@@ -21,7 +23,23 @@ def folder() -> Path:
 
 
 def profiles() -> dict[str, CompanyProfile]:
-    return {key: with_competitors(company) for key, company in (load_profiles() | load_profiles(folder())).items()}
+    return {key: with_competitors(company) for key, company in (load_profiles() | _own()).items()}
+
+
+def _own() -> dict[str, CompanyProfile]:
+    """Правки пользователя. Файл, который не читается, пропускается: иначе не открылась бы ни одна компания."""
+    found = {}
+    for path in sorted(folder().glob("*.json")):
+        try:
+            found[path.stem] = load_profile(path)
+        except ValueError as error:
+            _warn(path.name, str(error))
+    return found
+
+
+@cache                                                    # профили читаются при каждом запросе, писать хватит один раз
+def _warn(name: str, error: str) -> None:
+    logging.getLogger("uvicorn.error").warning("профиль %s не прочитан: %s", name, error)
 
 
 def with_competitors(company: CompanyProfile) -> CompanyProfile:
@@ -62,9 +80,16 @@ def check(raw: dict) -> CompanyProfile:
     return CompanyProfile.model_validate({**raw, "sources": sources})
 
 
+def write_whole(path: Path, content: bytes) -> None:
+    """Файл заменяется целиком: сбой посреди записи не испортит прежний."""
+    part = path.with_suffix(".part")
+    part.write_bytes(content)
+    part.replace(path)
+
+
 def save(company: CompanyProfile) -> None:
     folder().mkdir(exist_ok=True)
-    (folder() / f"{company.id}.json").write_text(company.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    write_whole(folder() / f"{company.id}.json", (company.model_dump_json(indent=2) + "\n").encode())
 
 
 def remove(company_id: str) -> None:

@@ -40,6 +40,15 @@ def load_news(conn: sqlite3.Connection, news_id: str) -> dict | None:
     return translate.apply(conn, fulltext.apply(conn, [dict(row)]))[0]
 
 
+def need(have: int, total: int, what: str) -> None:
+    """Останавливает расчет, если в базе не все нужные новости: иначе готовый результат молча заменила бы пустая
+    таблица."""
+    if have < total:
+        lost = f"{total - have} новостей из {total}" if have else "нужных новостей"
+        raise SystemExit(f"в базе нет {lost} ({what}), файлы не изменены. Нужна база, на которой сделан расчет "
+                         "(NEWS_DB_PATH)")
+
+
 def messages(company, news: dict, week: str = "", chars: int = BODY_CHARS) -> list[dict]:
     facts = "\n".join(fact.text for fact in profile_facts(company))
     body = (news.get("full") if chars > BODY_CHARS else "") or news.get("body") or ""

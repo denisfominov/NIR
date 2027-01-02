@@ -27,7 +27,7 @@ def strange(conn: sqlite3.Connection, now: datetime) -> dict[str, list[str]]:
     """{источник: замечания}. Изданий без замечаний в ответе нет."""
     rows = defaultdict(list)
     for source, title, text in conn.execute(
-            "SELECT i.source_id, i.title, COALESCE(NULLIF(i.body, ''), b.text, '') FROM news_items i "
+            "SELECT i.source_id, i.title, COALESCE(NULLIF(i.body, ''), b.text) FROM news_items i "
             "LEFT JOIN bodies b ON b.item_id = i.id WHERE i.fetched_at BETWEEN ? AND ?",
             ((now - timedelta(days=DAYS)).isoformat(), now.isoformat())):
         rows[source].append((title, text))
@@ -36,10 +36,11 @@ def strange(conn: sqlite3.Connection, now: datetime) -> dict[str, list[str]]:
         if len(items) < ENOUGH or source in ENGLISH:
             continue
         texts = [text for _, text in items if text]
+        asked = sum(text is not None for _, text in items)               # у остальных страница еще не скачивалась
         if sum(not RUSSIAN.search(title) for title, _ in items) > MOST * len(items):
             found[source].append("заголовки не на русском, перевода нет")
-        if source not in NO_PAGE and len(texts) < (1 - MOST) * len(items):
-            found[source].append(f"без текста статьи {len(items) - len(texts)} из {len(items)}")
+        if source not in NO_PAGE and asked >= ENOUGH and len(texts) < (1 - MOST) * asked:
+            found[source].append(f"без текста статьи {asked - len(texts)} из {asked}")
         line, count = Counter(text.split("\n")[0] for text in texts).most_common(1)[0] if texts else ("", 0)
         if count >= ENOUGH and count > MOST * len(texts):
             found[source].append(f"статьи начинаются одинаково: «{line[:60]}»")

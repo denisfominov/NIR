@@ -75,10 +75,10 @@ def with_article(record: Record, known: dict) -> tuple[Record, dict]:
 
 def _check(url: str) -> None:
     """Адрес из формы открывает сервер, поэтому внутренние адреса сети не принимаются."""
-    parts = urlsplit(url)
     try:
+        parts = urlsplit(url)
         known = socket.getaddrinfo(parts.hostname, None) if parts.scheme in ("http", "https") else []
-    except (OSError, UnicodeError):
+    except (OSError, ValueError):                         # имени нет или адрес испорчен: «http://[abc»
         known = []
     if not known or not all(ipaddress.ip_address(row[4][0]).is_global for row in known):
         raise SiteError("Такого сайта нет. Проверьте адрес.")
@@ -102,15 +102,24 @@ def _page(http: httpx.Client, url: str) -> tuple[str, str]:
     raise SiteError("Сайт слишком много раз перенаправляет запрос.")
 
 
+def _whole(links, url: str) -> set[str]:
+    """Полные адреса ссылок страницы `url`. Испорченная ссылка не мешает остальным."""
+    found = set()
+    for link in links:
+        with suppress(ValueError):
+            found.add(urljoin(url, str(link)).partition("#")[0])
+    return found
+
+
 def _menu(html: str, url: str) -> set[str]:
     """Адреса, на которые ссылается страница."""
-    return {urljoin(url, str(link)).partition("#")[0] for link in trafilatura.load_html(html).xpath("//a/@href")}
+    return _whole(trafilatura.load_html(html).xpath("//a/@href"), url)
 
 
 def _map(http: httpx.Client, url: str) -> set[str]:
     """Адреса из карты сайта: они нужны, если меню рисует скрипт и ссылок в странице нет."""
     with suppress(httpx.HTTPError, SiteError):
-        return set(re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", _page(http, urljoin(url, "/sitemap.xml"))[0]))
+        return _whole(re.findall(r"<loc>\s*([^<\s]+)\s*</loc>", _page(http, urljoin(url, "/sitemap.xml"))[0]), url)
     return set()
 
 
@@ -185,14 +194,14 @@ def site_text(url: str, http: httpx.Client | None = None) -> str:
                 break
     except httpx.HTTPStatusError as error:
         raise SiteError(f"Сайт не отдает страницы программам (код {error.response.status_code}).") from error
-    except (httpx.HTTPError, AttributeError) as error:
+    except (httpx.HTTPError, httpx.InvalidURL, AttributeError, ValueError) as error:
         if "CERTIFICATE" in str(error):
             raise SiteError("Сервис не доверяет сертификату сайта. Откройте сайт в браузере и вставьте текст о "
                             "компании в форму.") from error
         raise SiteError("Сайт не открылся. Проверьте адрес.") from error
     pages = []
     for link in dict.fromkeys(links or [urljoin(url, path) for path in TYPICAL]):
-        with suppress(httpx.HTTPError, SiteError):
+        with suppress(httpx.HTTPError, httpx.InvalidURL, SiteError, ValueError):
             pages.append(_page(http, link)[0])
     texts = [(trafilatura.extract(page, favor_recall=True, include_comments=False) or "")[:PAGE_CHARS]
              for page in (*pages, html)]

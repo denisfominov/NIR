@@ -10,13 +10,12 @@ export const ended = (text, condition = "") => (text.replace(/[\s.]+$/, "") +
   (condition && !text.includes(", если ") ? ", если " + condition.replace(/[\s.]+$/, "") : "") + ".").replace(/^./, first => first.toUpperCase());
 // разбор строками «подпись, текст», одинаково для письма, мессенджера и Word
 const lines = r => [["Возможность.", r.gain], ["Риск.", r.loss]].filter(([, side]) => side)
-  .map(([title, side]) => [title, ended(side.how, side.if)]).concat(r.do.map(step => ["Что сделать.", ended(step.what)]),
-    r.check ? [["Проверить:", r.check]] : []);
+  .map(([title, side]) => [title, ended(side.how, side.if)]).concat(r.check ? [["Проверить:", r.check]] : []);
 
 // `feed` – что взять из ленты: новости, оценку влияния новости, запрос новой оценки, номер ленты, название и период
 export function digestActions(feed) {
   const say = text => { $("panel-note").textContent = text; };
-  const digest = () => ({...feed.title(), entries: feed.news().map(n => ({title: n.title, url: n.url, source: n.source,
+  const digest = () => ({...feed.title(), entries: feed.news().map(n => ({title: n.title, url: n.url, source: n.source + (n.original ? ", перевод с английского" : ""),
     published_at: n.published_at, reasons: n.why.map(w => short(w.reason)),
     impact: feed.impact(n) ? {kind: KINDS[feed.impact(n).kind], lines: lines(feed.impact(n))} : null}))});
   say(START);

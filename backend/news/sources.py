@@ -54,7 +54,9 @@ INDUSTRY = [
     {"id": "dairynews", "name": "DairyNews", "url": "https://dairynews.today/rss/", "country": "RU"},
     {"id": "newretail", "name": "New Retail", "url": "https://new-retail.ru/rss/", "country": "RU"},
 ]
-SOURCES += INDUSTRY
+# robots.txt этих сайтов запрещает читать их ленты, с 29.12.2026 они не собираются. Прежние новости остаются в базе
+CLOSED = {"dprom", "dairynews"}
+SOURCES += [source for source in INDUSTRY if source["id"] not in CLOSED]
 
 # ленты на английском: их заголовки и анонсы переводятся на русский (`backend/news/translate.py`)
 ENGLISH = {"eu_council", "bbc", "cnbc", "oilprice", "scmp", "cgtn", "et", "dairynews"}

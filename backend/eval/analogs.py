@@ -88,6 +88,7 @@ def grade() -> None:
         for cid, tops in data["tops"].items():
             for news_id in dict.fromkeys(one for top in tops.values() for one in top):
                 key, item = f"{cid}/{news_id}", judge.load_news(conn, news_id)
+                judge.need(int(item is not None), 1, "22–23.12")
                 if data["old"].get(key) is None:
                     known = old[cid].get(news_id)
                     data["old"][key] = known if known is not None else patient(

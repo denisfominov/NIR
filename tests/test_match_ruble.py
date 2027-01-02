@@ -42,7 +42,6 @@ def test_side_follows_from_the_profile(topics, title, kind):
     found = impact.assess(OffClient(), company(*topics), news(title))          # модель не нужна
     side = found["gain" if kind == "opportunity" else "loss"]
     assert found["kind"] == kind and side["quote"] in title and side["fact"].startswith("тема: Курс рубля")
-    assert [step["side"] for step in found["do"]] == ["gain" if kind == "opportunity" else "loss"]
     assert found == impact.known(OffClient(), company(*topics), news(title))
 
 

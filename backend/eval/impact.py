@@ -1,7 +1,6 @@
 """Отличает ли разбор влияния важные новости от остальных. Пишет `results/impact.md`.
 
     uv run python -m backend.eval.impact                # нужна языковая модель, до двух часов
-    uv run python -m backend.eval.impact --steps        # действия у важных новостей, `results/steps.md`, 10 минут
 
 В режиме «Разбор влияния» модель продумывает, на чем компания выиграет и на чем потеряет, и ставит силу влияния от 0 до
 3 (`backend/match/impact.py`). Правильность самого рассуждения здесь не проверяется, только то, что заметное влияние
@@ -10,7 +9,6 @@
 записаны в журнал (`data/labels/README.md`) до запуска.
 """
 
-import argparse
 import random
 from collections import Counter
 from contextlib import closing
@@ -50,11 +48,11 @@ def assess(pairs, client, conn) -> dict[tuple[str, str], tuple[str, int]]:
     """Что модель ответила о каждой паре: вид и сила влияния."""
     companies = load_profiles()
     found: dict[tuple[str, str], tuple[str, int]] = {}
+    items = {news: item for _, news in pairs if (item := judge.load_news(conn, news))}
+    judge.need(len(items), len({news for _, news in pairs}), SET)
     for number, (company, news) in enumerate(pairs, 1):
-        item = judge.load_news(conn, news)
-        if item:
-            answer = impact.ask(client, companies[company], item)
-            found[company, news] = answer["kind"], answer["strength"]
+        answer = impact.ask(client, companies[company], items[news])
+        found[company, news] = answer["kind"], answer["strength"]
         if number % 20 == 0:
             print(f"{number} из {len(pairs)}", flush=True)
     return found
@@ -76,34 +74,7 @@ def table(pairs, found) -> list[str]:
     return lines
 
 
-def steps(client, conn) -> str:
-    """Какие действия сервис предлагает компании по важным новостям. Полезны ли они, решает человек по списку."""
-    companies, rows, given, analysed = load_profiles(), [], 0, 0
-    for company, news, grade in choose():
-        item = judge.load_news(conn, news) if grade >= RELEVANT_FROM else None
-        if item is None:
-            continue
-        answer = impact.assess(client, companies[company], item)
-        analysed += any(answer[side] for side in impact.SIDES)
-        given += bool(answer["do"])
-        rows += [f"| {companies[company].name} | {item['title'].replace('|', '/')} | {impact.SIDES[step['side']]} | "
-                 f"{step['what']} |" for step in answer["do"]]
-    text = "\n".join([
-        "# Что сервис предлагает сделать", "",
-        f"Важные новости {SET} по оценке судьи. Возможность или риск найдены у {analysed}, действие показано у "
-        f"{given}. В остальных случаях модель ничего не предложила или ответ не прошел проверку.",
-        "", "| Компания | Новость | К чему относится | Действие |", "|---|---|---|---|", *rows, ""])
-    (report.RESULTS / "steps.md").write_text(text, encoding="utf-8")
-    return text
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--steps", action="store_true", help="только действия у важных новостей")
-    if parser.parse_args().steps:
-        with closing(connect()) as conn:
-            print(steps(make_client(), conn))
-        return
     judged, human = choose(), by_human()
     pairs = list(dict.fromkeys((company, news) for company, news, _ in judged + human))
     with closing(connect()) as conn:

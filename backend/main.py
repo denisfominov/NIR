@@ -134,7 +134,8 @@ def health():
         fresh = conn.execute("SELECT COUNT(DISTINCT COALESCE(group_id, id)) FROM news_items "
                              "WHERE COALESCE(published_at, fetched_at) >= ?", (day,)).fetchone()[0]
         dense = _dense_from(conn)
-        quiet = [TITLES[source] for source in silence.silent(conn, datetime.now(timezone.utc)) if source in TITLES]
+        late = silence.silent(conn, datetime.now(timezone.utc))
+        quiet = [TITLES[source["id"]] for source in SOURCES if source["id"] in late]
     with closing(feedback.connect()) as saved:
         marks = feedback.marks(saved)
     return {"status": "ok", "last_collected": last, "news_last_day": fresh, "dense_from": dense,
@@ -295,7 +296,6 @@ def _plain(found: dict) -> dict:
     found = found | {"check": re.sub(r"^проверить[,:]?\s+", "", found.get("check") or "", flags=re.I)}
     sides = {side: {name: text if name == "quote" else feed.plain(text) for name, text in found[side].items()}
              for side in impact.SIDES if found[side]}
-    sides["do"] = [step | {"what": feed.plain(step["what"])} for step in found["do"]]
     return {name: feed.plain(value) if isinstance(value, str) else value for name, value in found.items()} | sides
 
 

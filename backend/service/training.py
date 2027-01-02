@@ -44,7 +44,7 @@ def current_model() -> Path:
         for path in (model_path(), report.RESULTS / "m5.pkl", first):
             if path.exists():
                 return path
-        first.write_bytes(pickle.dumps({"training": learned.train(*m5.saved_data())}))
+        store.write_whole(first, pickle.dumps({"training": learned.train(*m5.saved_data())}))
     return first
 
 
@@ -87,7 +87,7 @@ def train(db: Path | None = None, embedder=None) -> tuple[learned.Training, int]
         X[:, learned.FEATURES.index("близость M2")] = 0
     marked_X, marked_y, companies = feedback_data(db, embedder)
     training = learned.train(np.vstack([X, marked_X]), np.concatenate([y, marked_y]).astype(int), groups + companies)
-    model_path().write_bytes(pickle.dumps({"training": training}))
+    store.write_whole(model_path(), pickle.dumps({"training": training}))
     return training, len(marked_y) // 2
 
 

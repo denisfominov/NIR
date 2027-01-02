@@ -88,9 +88,15 @@ def blamed(facts: list[str], reason: str) -> list[str]:
 def fact_weights(conn, company_id: str) -> dict[str, float]:
     """Множители к весам фактов профиля: 1 – отметок нет или они средние, ближе к 2 – новости по факту полезны,
     ближе к 0 – неважны. Это удвоенное сглаженное среднее отметок факта."""
+    return weights_of([(blamed(json.loads(row["facts"]), row["reason"]), row["grade"])
+                       for row in marks(conn, company_id)])
+
+
+def weights_of(marked: list[tuple[list[str], str]]) -> dict[str, float]:
+    """Множители фактов по отметкам: факты новости и ее отметка."""
     grades = defaultdict(list)
-    for row in marks(conn, company_id):
-        for fact in blamed(json.loads(row["facts"]), row["reason"]):
-            grades[fact].append(GRADES[row["grade"]])
+    for facts, grade in marked:
+        for fact in facts:
+            grades[fact].append(GRADES[grade])
     return {fact: 2 * (PRIOR * GRADES["medium"] + sum(found)) / (PRIOR + len(found))
             for fact, found in grades.items()}

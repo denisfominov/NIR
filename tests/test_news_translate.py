@@ -87,12 +87,14 @@ def test_bad_answers_go_to_the_fallback_and_a_dead_server_stops_the_run(tmp_path
 def test_collector_translates_fresh_news_and_survives_without_model(tmp_path, monkeypatch):
     conn = connect(tmp_path / "news.db")
     now = datetime.now(timezone.utc)
-    news = [{**raw(f"n{i}", "bbc", f"Copper {i}"), "published_at": (now - timedelta(hours=i)).isoformat()}
-            for i in (1, 2, 3, 30)]
-    save_items(conn, news)
+    ago = {hours: (now - timedelta(hours=hours)).isoformat(timespec="seconds") for hours in (0, 1, 2, 30, 40)}
+    news = [{**raw(f"n{i}", "bbc", f"Copper {i}"), "published_at": ago[i], "fetched_at": ago[0]} for i in (1, 2, 30)]
+    save_items(conn, [*news, {**raw("old", "bbc", "Copper"), "published_at": ago[40], "fetched_at": ago[40]}])
     monkeypatch.setattr(translate, "make_clients", lambda: (Model(), None))
     assert translate.translate_recent(conn, limit=2) == {"translated": 2, "failed": 0}
     assert {row["item_id"] for row in conn.execute("SELECT item_id FROM translations")} == {"n1", "n2"}
+    # n30 вышла больше суток назад, но пришла только что: CGTN так отдает часть новостей
+    assert translate.translate_recent(conn) == {"translated": 1, "failed": 0}
 
     def off():
         raise LLMUnavailable("модель выключена")
@@ -103,7 +105,7 @@ def test_collector_translates_fresh_news_and_survives_without_model(tmp_path, mo
 def test_collector_does_not_repeat_a_failed_translation_every_time(tmp_path, monkeypatch):
     conn = connect(tmp_path / "news.db")
     now = datetime.now(timezone.utc)
-    save_items(conn, [{**raw("a", "bbc", "broken answer"), "published_at": now.isoformat()}])
+    save_items(conn, [{**raw("a", "bbc", "broken answer"), "fetched_at": now.isoformat()}])
     model = Model()
     monkeypatch.setattr(translate, "make_clients", lambda: (model, None))
     assert translate.translate_recent(conn) == {"translated": 0, "failed": 1}
@@ -146,7 +148,8 @@ def test_second_process_may_translate_the_same_news(tmp_path):
 
 @pytest.mark.parametrize("text, usual", [
     ("Rs 1,650 crore offering", "Rs 16,5 млрд offering"), ("over Rs 1.67 lakh crore", "over Rs 1,67 трлн"),
-    ("Rs 500-600 crore", "Rs 5-6 млрд"), ("1.5 lakh vehicles", "150 тыс. vehicles"),
+    ("Rs 500-600 crore", "Rs 5-6 млрд"), ("Rs 93-crore fraud", "Rs 930 млн fraud"),
+    ("1.5 lakh vehicles", "150 тыс. vehicles"),
     ("a Rs 7,500 cr outlay", "a Rs 75 млрд outlay"), ("Copper rose 3% to $9,500", "Copper rose 3% to $9,500")])
 def test_indian_units_become_usual_before_translation(text, usual):
     """Модель переводила «1,650 crore» как 165 миллиардов вместо 16,5."""

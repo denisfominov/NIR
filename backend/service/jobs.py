@@ -24,11 +24,12 @@ class Cancelled(Exception):
 
 class Job:
     """Один расчет. `work` получает его первым аргументом, пишет в `total` объем работы, в `label`, чем она занята, и
-    вызывает `step`."""
+    вызывает `step`. В `partial` может лежать готовая часть результата."""
 
     def __init__(self, work):
         self.done, self.total, self.label = 0, 0, ""
         self.result, self.error, self.cancelled, self.finished = None, "", False, None
+        self.partial = None
         self.polled = time.monotonic()
         self.work, self.ready = work, threading.Event()
 
@@ -95,5 +96,7 @@ def poll(key: tuple, work, max_age: float = math.inf, wait: float | None = None)
         job.polled = time.monotonic()
     job.ready.wait(WAIT if wait is None else wait)
     if job.error:
-        JOBS.pop(key, None)
+        with LOCK:                                        # из другой вкладки расчет уже могли начать заново
+            if JOBS.get(key) is job:
+                del JOBS[key]
     return job
